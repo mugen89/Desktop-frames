@@ -22,6 +22,18 @@ Windows 10 or 11, 64-bit; no administrator rights needed.
   tabs of one frame, like Fences 6 tabs. Folder frames and desktop item frames can be mixed. Click a tab (or
   turn the mouse wheel over the tabs, or `Ctrl+Tab`) to switch; `Shift`+drag a tab to move it along the title
   bar, or pull it out to make it a frame of its own again.
+- **Sorting rules** – like Fences' rules: give a desktop item frame patterns such as `*.pdf; Invoice*` (or pick
+  a group: documents, images, installers, shortcuts, folders …) and new desktop items that match go into it by
+  themselves. *Sort now* files the icons already on the desktop.
+- **Quick-hide** – double-click an empty spot of the desktop to hide all frames (and, as an option, the other
+  desktop icons); double-click again to bring them back. Also from the tray icon or a shortcut.
+- **Peek** – a shortcut (`Ctrl+Alt+Space` by default) brings all frames above your open windows, on a dimmed
+  screen; click anywhere else, press `Esc` or the shortcut again to go back.
+- **Layouts** – save the arrangement (frames, what they hold, desktop icon positions) under a name and restore it
+  later, from *Settings → Layouts* or the tray menu. Frames also remember where they were for each monitor
+  setup: plug a monitor in or out and they go back to their places for those monitors.
+- **Crash-safe** – if DeskFrames is ever ended unexpectedly, the next start shows the icons it had hidden again
+  (and tells you). *Bring back missing desktop icons* in the tray does the same on request.
 - **× to remove a frame** – the close button at the right of the title bar (it asks first; a desktop item
   frame gives its icons back to the desktop, where the frame was).
 - **Navigate inside the frame** – double-click a folder (or a shortcut to a folder) to open it in place;
@@ -124,6 +136,11 @@ Installed copies see the new release on their next check. Drafts and pre-release
 | Reorder / pull out a tab | `Shift`+drag the tab along the title bar / away from it; or right-click the tab → *Move tab left / right*, *Move tab to its own frame* |
 | New tab | frame menu → *New tab* (it asks for a folder or desktop icons, like a new frame) |
 | Remove a tab | right-click the tab → *Remove tab*; the **×** asks whether to remove the tab or the whole frame |
+| Sort new desktop items into a frame | *Settings → Folder* (desktop item frame) → *Sorting rules*; *Sort now* for the icons already there (also tray → *Desktop icons*) |
+| Hide / show all frames | double-click an empty spot of the desktop (quick-hide), tray → *Hide all frames*, or a shortcut |
+| Frames above all windows | *Peek*: `Ctrl+Alt+Space` (change it in *Settings → Desktop & behavior*), or tray → *Peek*; `Esc` ends it |
+| Save / restore an arrangement | *Settings → Layouts*, or tray → *Layouts* |
+| Desktop icons missing | tray → *Desktop icons* → *Bring back missing desktop icons* (or `F5` on the desktop) |
 | Rename a frame | `F2` with nothing selected, or frame menu → *Rename frame…* |
 | Remove a frame | the **×** at the right of the title bar, or frame menu → *Remove frame* |
 | Open item / folder | double-click (folders open inside the frame) |
@@ -140,13 +157,31 @@ The settings window has a page per topic. **Appearance**, **Title bar**, **Icons
 **Folder** apply to the frame picked at the top (or to *All frames* at once); every change shows live.
 For a desktop item frame the **Folder** page shows how many icons it holds and can put them all back.
 **Desktop & behavior** holds the global options: lock, snapping, hover-to-expand, the right-drag
-gesture, keeping icons out from under frames, icon layout backup and start with Windows.
+gesture, keeping icons out from under frames, icon layout backup, quick-hide and Peek (with their shortcuts)
+and start with Windows. **Layouts** saves and restores arrangements and turns per-monitor-setup places on or off.
 **About** shows the version, the project page, the settings file and **Updates**.
 The notification-area (tray) icon has the most used global options and *Exit*.
 
-> If Stardock Fences is still running, both programs react to right-drags on the desktop. Turn off one
-> of them (DeskFrames: tray → *Draw frames by right-dragging on the desktop*). Don't pull icons that sit
-> inside a Stardock fence into a desktop item frame: Fences keeps moving its icons back.
+> If Stardock Fences is still running, both programs react to right-drags and to double-clicks on the desktop
+> (drawing, quick-hide). Turn off one of them (DeskFrames: *Settings → Desktop & behavior*). Don't pull icons
+> that sit inside a Stardock fence into a desktop item frame: Fences keeps moving its icons back.
+
+### Sorting rules
+
+A desktop item frame's rules are file name patterns separated by `;` – `*` and `?` are wildcards, case does not
+matter – plus `[folders]` for any folder. *Add a group* fills in common sets (documents, images, videos, music,
+archives, installers, shortcuts, screenshots, folders). When a new item appears on the desktop (saved,
+downloaded, created by an installer), the first frame whose rules match takes it. Items you drag out of a frame
+stay on the desktop: rules only act on new items – and on *Sort now*, which files every icon on the desktop
+that matches.
+
+### Quick-hide and Peek
+
+Quick-hide is a switch: all frames disappear (their icons stay hidden), and with *Quick-hide also hides the other
+desktop icons* the rest of the desktop icons too – for a clean desktop or a screen share. It is not remembered:
+DeskFrames always starts with everything shown. Peek is the opposite: the frames come above every window for a
+moment, so you can open something without minimizing anything; opening an item ends it. Shortcuts that another
+program already uses are reported in the settings.
 
 ### Tabs
 
@@ -172,8 +207,10 @@ the icons that a frame holds just outside the visible desktop (to the right of t
 does not store that position, which is what keeps this safe:
 
 - **Nothing can get lost.** If DeskFrames is closed, its frames' icons are put back on the desktop where the
-  frames were. If it ever stops unexpectedly, press **F5** on the desktop (or sign out and in): every icon
-  comes back.
+  frames were. If it ever stops unexpectedly, the next start shows the icons it had hidden (it keeps a list of
+  them), and **F5** on the desktop (or signing out and in) brings every icon back anyway.
+- **Only its own icons.** DeskFrames only ever moves back the icons it hid itself. Other programs that keep icons
+  off-screen the same way – or a second DeskFrames with another settings file – are left alone.
 - **Desktop refreshes.** A refresh (F5, Explorer restarting, and on some systems every new file on the
   desktop) shows parked icons again for a moment; DeskFrames notices (it watches the desktop icon list) and
   hides them again within a fraction of a second.
@@ -208,6 +245,9 @@ Tests: `tests\build_tests.bat` builds two scripted test drivers (the app sources
   JSON parsing, redirects, error answers, checksum / size / version-resource checks, cancelling (run
   `build.bat` first; it serves the built setup). `online` also asks the real GitHub API; `ui` saves pictures of
   *Settings → About* in each update state. No setup is ever started.
+- `features_test.exe <empty folder>` checks quick-hide, Peek, shortcuts, sorting rules, saved layouts, frame
+  places per monitor setup and the crash marker in an isolated configuration (Peek dims the screen for a
+  moment); `desktop` also hides the real desktop icons for a moment and sorts test files on the real desktop.
 
 ## Command line (DeskFrames.exe)
 
@@ -227,8 +267,14 @@ Tests: `tests\build_tests.bat` builds two scripted test drivers (the app sources
   item frame has `Kind=desktop` and one `Item=<full path or ::{CLSID}>` line per icon it holds (in their
   manual order; `SortBy=manual`). The tabs of a frame share a `Group=<id>`, with `Tab=<position>` and
   `ActiveTab=1` on the tab that is shown.
+  A desktop item frame's sorting rules are `Rules=*.pdf; Invoice*`.
   `[General]` also keeps the update state: `CheckForUpdates`, `LastUpdateCheck` (seconds since 1970),
-  `UpdateNotified` (newest version announced) and `LastVersion` (shows *DeskFrames was updated* once).
+  `UpdateNotified` (newest version announced) and `LastVersion` (shows *DeskFrames was updated* once); and
+  `QuickHide`, `QuickHideIcons`, `QuickHideHotkey`, `PeekHotkey` (e.g. `Ctrl+Alt+Space`, empty = none),
+  `MonitorLayouts` and `MonitorSetup`.
+- Same folder: `layouts\` (saved layouts: `<name>.layout.ini` + `<name>.icons.txt`, and
+  `monitors-<id>.ini` with the frame places per monitor setup), `parked-icons.txt` (the desktop icons DeskFrames
+  has hidden) and `running.marker` (exists while DeskFrames runs; left behind = it did not end normally).
 - Desktop icon layouts (same folder): `desktop-icons.txt` (*Save* in settings) and
   `desktop-icons-before-deskframes.txt` (written once, before DeskFrames moves an icon for the first time)
 - Downloaded updates: `%TEMP%\DeskFrames-update` (cleared at the next start and by the uninstaller).
@@ -262,8 +308,11 @@ src\app\                  the application
                           swatches, choice cards, buttons, flat combo boxes
   updater.*               update check and download (WinHTTP, GitHub releases API, SHA-256 and
                           version checks, starts the setup with /update)
+  rules.*                 sorting rules of desktop item frames (patterns, groups, desktop files)
+  layouts.*               saved layouts and frame places per monitor setup
+  hotkeys.*               global shortcuts (Peek, quick-hide): parsing and the choices in settings
 src\setup\                installer / uninstaller / updater wizard (single exe)
-tests\                    scripted test drivers (tabs, manual order, drawing around icons; updater) and
-                          their build script
+tests\                    scripted test drivers (tabs, manual order, drawing around icons; updater;
+                          quick-hide, Peek, rules, layouts, crash marker) and their build script
 tools\release.ps1         publishes a GitHub release with the setup attached
 ```

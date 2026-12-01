@@ -5,6 +5,9 @@
 #include "desktopicons.h"
 #include "settings_window.h"
 #include "updater.h"
+#include "hotkeys.h"
+#include "rules.h"
+#include "layouts.h"
 #include "resource.h"
 #include <ctime>
 
@@ -24,11 +27,23 @@ const int kColorPresetCount = (int)(sizeof(kColorPresets) / sizeof(kColorPresets
 
 namespace {
 
-enum CtrlTimer : UINT_PTR { TmrSave = 1, TmrZCheck, TmrZSoon, TmrSync, TmrSyncVerify, TmrUpdate };
+enum CtrlTimer : UINT_PTR { TmrSave = 1, TmrZCheck, TmrZSoon, TmrSync, TmrSyncVerify, TmrUpdate, TmrMonitors };
 enum TrayCmd : UINT {
     CmdNewFrame = 1, CmdNewDesktopFrame, CmdSettings, CmdToggleVisible, CmdLock, CmdDrawToCreate, CmdHoverExpand, CmdSnap,
-    CmdPushIcons, CmdAutostart, CmdSaveIcons, CmdRestoreIcons, CmdOpenConfig, CmdAbout, CmdExit, CmdUpdate
+    CmdPushIcons, CmdAutostart, CmdSaveIcons, CmdRestoreIcons, CmdOpenConfig, CmdAbout, CmdExit, CmdUpdate,
+    CmdPeek, CmdRecoverIcons, CmdSortDesktop, CmdLayouts,
+    CmdLayoutFirst = 1000   // + index: restore that saved layout
 };
+
+constexpr int kHotkeyBase = 0x4446;   // RegisterHotKey ids: base + App::HotkeyId
+
+// Quick-hide may hide the desktop's icon view; if DeskFrames ever crashes, it must not stay hidden.
+std::atomic<HWND> g_hiddenDesktopList{nullptr};
+
+LONG WINAPI CrashFilter(EXCEPTION_POINTERS*) {
+    if (HWND lv = g_hiddenDesktopList.load()) ShowWindow(lv, SW_SHOWNA);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 constexpr UINT kFirstUpdateCheckMs = 45 * 1000;        // after start: let the desktop settle first
 constexpr UINT kUpdateTimerMs = 60 * 60 * 1000;        // then look every hour whether a check is due
@@ -98,7 +113,28 @@ bool App::Init(HINSTANCE inst) {
     m_glyphFont = CheckGlyphFont();
     if (!m_workers.Start(2, m_ctrl)) return false;
     m_cfg.Load();
+    deskicons::SetParkedListFile(Config::Directory() + L"\\parked-icons.txt");   // the icons DeskFrames hid
+
+    // The running marker exists while DeskFrames runs. Left behind, the last run did not end normally
+    // (crash, ended by force): desktop icons it hid may still be hidden - bring them back first.
+    const std::wstring marker = RunningMarker();
+    m_crashed = GetFileAttributesW(marker.c_str()) != INVALID_FILE_ATTRIBUTES;
+    SHCreateDirectoryExW(nullptr, Config::Directory().c_str(), nullptr);
+    HANDLE mf = CreateFileW(marker.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (mf != INVALID_HANDLE_VALUE) {
+        const std::string pid = std::to_string(GetCurrentProcessId());
+        DWORD written = 0;
+        WriteFile(mf, pid.data(), (DWORD)pid.size(), &written, nullptr);
+        CloseHandle(mf);
+    }
+    SetUnhandledExceptionFilter(&CrashFilter);
+
     RefreshDesktopWindows();
+    if (m_crashed) {
+        Log(L"the last run did not end normally: checking the desktop icons");
+        m_desktopFramesUsed = true;                 // the first sync puts back icons that no frame holds
+        ShowDesktopIcons(m_desk.listView, true);    // quick-hide may have hidden them
+    }
     m_ready = true;
 
     for (const auto& fs : m_cfg.frames) {
@@ -106,11 +142,22 @@ bool App::Init(HINSTANCE inst) {
         f->Create();
         m_frames.push_back(std::move(f));   // kept even if creation failed so its settings are not lost
     }
+    // Started with other monitors than last time: frames go where they were with these monitors.
+    m_monitorSetup = layouts::MonitorSetup();
+    if (m_cfg.global.monitorLayouts && !m_cfg.global.monitorSetup.empty() && m_cfg.global.monitorSetup != m_monitorSetup) {
+        std::vector<layouts::FramePlace> places;
+        if (layouts::LoadPlaces(m_monitorSetup, places)) ApplyPlaces(places);
+    }
     UpdateManagedSnapshot();
 
     const bool firstRun = !m_cfg.global.welcomed;
     AddTrayIcon();
-    if (firstRun) {
+    if (m_crashed) {
+        ShowBalloon(Balloon::Info, L"DeskFrames was not closed properly",
+                    L"Desktop icons that it had hidden are shown again. Your frames are as they were.");
+        m_cfg.global.welcomed = true;
+        SaveSoon();
+    } else if (firstRun) {
         m_cfg.global.welcomed = true;
         ShowBalloon(Balloon::Welcome, L"DeskFrames is running",
                     L"Right-click and drag on an empty part of the desktop to draw a frame. Right-click this icon for options.");
@@ -127,7 +174,8 @@ bool App::Init(HINSTANCE inst) {
     }
     update::Updater::Get().Init(m_ctrl, [this](update::Change c) { OnUpdateChanged(c); });
     SetTimer(m_ctrl, TmrUpdate, kFirstUpdateCheckMs, nullptr);
-    if (m_cfg.global.drawToCreate) m_gesture.Start(m_ctrl);
+    UpdateDesktopHook();
+    RegisterHotkeys();
     m_fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, &App::WinEventProc, 0, 0,
                                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     SetTimer(m_ctrl, TmrZCheck, 2000, nullptr);
@@ -149,10 +197,13 @@ int App::Run() {
 }
 
 void App::Shutdown() {
+    EndPeek();
     m_shuttingDown = true;
     m_stopping = true;   // ends the icon watcher (worker thread)
     update::Updater::Get().Shutdown();   // stops a running check or download
     SettingsWindow::Close();
+    if (m_ctrl)
+        for (int i = 0; i < HotkeyCount; ++i) UnregisterHotKey(m_ctrl, kHotkeyBase + i);
     if (m_fgHook) { UnhookWinEvent(m_fgHook); m_fgHook = nullptr; }
     if (m_listHook) { UnhookWinEvent(m_listHook); m_listHook = nullptr; }
     if (m_desktopNotify) { SHChangeNotifyDeregister(m_desktopNotify); m_desktopNotify = 0; }
@@ -165,12 +216,23 @@ void App::Shutdown() {
         KillTimer(m_ctrl, TmrSync);
         KillTimer(m_ctrl, TmrSyncVerify);
         KillTimer(m_ctrl, TmrUpdate);
+        KillTimer(m_ctrl, TmrMonitors);
     }
     SaveNow();
     if (m_ready) ReleaseAllForExit();   // icons held by frames come back to the desktop while DeskFrames is not running
+    if (m_hiddenList) {                 // quick-hide: the other desktop icons too
+        ShowDesktopIcons(m_hiddenList, true);
+        m_hiddenList = nullptr;
+        g_hiddenDesktopList = nullptr;
+    }
     for (auto& f : m_frames) f->Destroy();
     m_frames.clear();
+    if (m_peekOverlay) {
+        DestroyWindow(m_peekOverlay);
+        m_peekOverlay = nullptr;
+    }
     m_workers.Stop();
+    if (m_ready) DeleteFileW(RunningMarker().c_str());   // ended normally
     if (m_ctrl) {
         NOTIFYICONDATAW nid{};
         nid.cbSize = sizeof(nid);
@@ -305,6 +367,11 @@ void App::RefreshDesktopWindows() {
     if (m_ready && m_desk.listView != m_hookedList) {   // new desktop (Explorer restarted): watch it, re-hide icons
         HookDesktopList();
         RequestIconSync(1500);
+        if (m_quickHidden) {   // the new desktop shows its icons: show the frames as well
+            m_hiddenList = nullptr;
+            g_hiddenDesktopList = nullptr;
+            SetQuickHidden(false);
+        }
     }
 }
 
@@ -421,7 +488,7 @@ void App::PlaceAboveDesktop(HWND hwnd) {
 }
 
 void App::EnsureZOrder() {
-    if (m_inZOrder || m_shuttingDown || !m_ready) return;
+    if (m_inZOrder || m_shuttingDown || !m_ready || m_peeking) return;   // (Peek keeps them above the windows)
     HWND host = DesktopHost();
     if (!host) return;
     m_inZOrder = true;
@@ -453,6 +520,8 @@ void CALLBACK App::WinEventProc(HWINEVENTHOOK, DWORD event, HWND, LONG, LONG, DW
     if (event != EVENT_SYSTEM_FOREGROUND) return;
     App& app = Get();
     if (app.m_shuttingDown || !app.m_ctrl) return;
+    // Another program came to the front (e.g. something opened from a frame): Peek is over.
+    if (app.m_peeking) app.EndPeek();
     // "Show desktop" raises the desktop window; keep the frames directly above it.
     app.EnsureZOrder();
     SetTimer(app.m_ctrl, TmrZSoon, 250, nullptr);
@@ -487,6 +556,9 @@ void App::OnDeskDrag(WPARAM phase, POINT pt) {
         break;
     case DesktopGesture::Click:
         DesktopGesture::ReplayRightClick();   // plain right click: let the desktop show its menu
+        break;
+    case DesktopGesture::DoubleClick:         // on an empty spot of the desktop: quick-hide
+        if (m_cfg.global.quickHide && !m_frames.empty()) SetQuickHidden(!m_quickHidden);
         break;
     default:
         break;
@@ -529,7 +601,8 @@ Frame* App::CreateFrame(const RECT& rc, const std::wstring& folder, FrameKind ki
     Frame* p = f.get();
     m_frames.push_back(std::move(f));
     if (kind == FrameKind::DesktopItems) m_desktopFramesUsed = true;
-    if (!m_framesVisible) SetFramesVisible(true);
+    if (m_quickHidden) SetQuickHidden(false);
+    else if (!m_framesVisible) SetFramesVisible(true);
     EnsureZOrder();
     SaveSoon();
     RequestIconSync();
@@ -654,9 +727,16 @@ void App::SetFramesVisible(bool visible) {
 
 void App::SetDrawToCreate(bool on) {
     m_cfg.global.drawToCreate = on;
-    if (on) m_gesture.Start(m_ctrl);
-    else m_gesture.Stop();
+    UpdateDesktopHook();
     SaveSoon();
+}
+
+void App::UpdateDesktopHook() {
+    m_gesture.SetEnabled(m_cfg.global.drawToCreate);
+    m_gesture.SetDoubleClickEnabled(m_cfg.global.quickHide);
+    const bool needed = m_cfg.global.drawToCreate || m_cfg.global.quickHide;
+    if (needed && !m_gesture.Running()) m_gesture.Start(m_ctrl);
+    else if (!needed && m_gesture.Running()) m_gesture.Stop();
 }
 
 void App::SetPushIcons(bool on) {
@@ -690,7 +770,15 @@ void App::SaveNow() {
         }
         m_cfg.frames.push_back(s);
     }
+    m_cfg.global.monitorSetup = m_monitorSetup;   // the monitors these frame places belong to
     m_cfg.Save();
+    // Frame places per monitor setup - not while a monitor change is still being handled (the frames are
+    // still placed for the old monitors then).
+    if (m_cfg.global.monitorLayouts && !m_monitorSetup.empty() && layouts::MonitorSetup() == m_monitorSetup) {
+        std::vector<layouts::FramePlace> places;
+        for (const auto& s : m_cfg.frames) places.push_back(layouts::FramePlace{s.id, s.rect, s.collapsed});
+        layouts::SavePlaces(m_monitorSetup, places);
+    }
 }
 
 // =============================================================================================
@@ -1129,10 +1217,18 @@ void App::OnDesktopItemCreated(const std::wstring& name) {
         if (f->HoldsItem(folded)) return;   // already held (expected by name)
         if (f->AdoptWindowOpen(now) && (!best || f->AdoptWindowStart() > best->AdoptWindowStart())) best = f.get();
     }
-    if (!best) return;
-    best->AddItem(name);
-    best->ExtendAdoptWindow();
-    Log(L"frame %d: adopted new desktop item \"%s\"", best->Id(), name.c_str());
+    if (best) {   // dropped onto / created in a frame a moment ago
+        best->AddItem(name);
+        best->ExtendAdoptWindow();
+        Log(L"frame %d: adopted new desktop item \"%s\"", best->Id(), name.c_str());
+    } else {      // a new desktop item: the frames' sorting rules decide
+        const DWORD attrs = GetFileAttributesW(name.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) return;   // e.g. ~$ temp files
+        best = RuleTarget(name, attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY));
+        if (!best) return;
+        best->AddItem(name);
+        Log(L"frame %d: sorting rule took new desktop item \"%s\"", best->Id(), name.c_str());
+    }
     best->OnItemsChanged();
     UpdateManagedSnapshot();
     RequestIconSync(150);
@@ -1250,6 +1346,8 @@ void App::ShowBalloon(Balloon kind, const std::wstring& title, const std::wstrin
     nid.dwInfoFlags = NIIF_INFO;
     wcsncpy_s(nid.szInfoTitle, title.c_str(), _TRUNCATE);
     wcsncpy_s(nid.szInfo, text.c_str(), _TRUNCATE);
+    m_lastBalloon = title;
+    Log(L"notification: %s", title.c_str());
     if (Shell_NotifyIconW(NIM_MODIFY, &nid)) m_balloon = kind;
 }
 
@@ -1290,6 +1388,340 @@ void App::OnUpdateChanged(update::Change change) {
     SettingsWindow::OnUpdateChanged();
 }
 
+// =============================================================================================
+// Quick-hide, Peek, shortcuts
+// =============================================================================================
+void App::SetQuickHidden(bool hidden) {
+    if (hidden == m_quickHidden) return;
+    if (m_peeking) EndPeek();
+    if (hidden) {
+        DesktopHost();   // (refreshes the desktop windows if Explorer restarted)
+        m_quickHidden = true;
+        SetFramesVisible(false);
+        HWND lv = m_desk.listView;
+        if (m_cfg.global.quickHideIcons && lv && IsWindowVisible(lv)) {
+            g_hiddenDesktopList = lv;   // (shown again even if DeskFrames crashes)
+            ShowDesktopIcons(lv, false);
+            m_hiddenList = lv;
+        }
+        Log(L"quick-hide: on");
+        if (!m_cfg.global.quickHideTipShown) {   // the first time, say how to get everything back
+            m_cfg.global.quickHideTipShown = true;
+            SaveSoon();
+            std::wstring how = m_cfg.global.quickHide ? L"Double-click an empty spot of the desktop again"
+                                                      : L"Use the DeskFrames icon in the notification area";
+            const hotkeys::Combo key = hotkeys::Parse(m_cfg.global.quickHideKey);
+            if (key.Valid()) how += L" or press " + hotkeys::Display(key);
+            ShowBalloon(Balloon::Info, m_hiddenList ? L"Frames and icons hidden" : L"Frames hidden", how + L" to show them.");
+        }
+    } else {
+        m_quickHidden = false;
+        if (m_hiddenList) {
+            ShowDesktopIcons(m_hiddenList, true);
+            m_hiddenList = nullptr;
+            g_hiddenDesktopList = nullptr;
+        }
+        SetFramesVisible(true);
+        Log(L"quick-hide: off");
+    }
+}
+
+void App::SetQuickHideOptions(bool doubleClick, bool icons) {
+    m_cfg.global.quickHide = doubleClick;
+    m_cfg.global.quickHideIcons = icons;
+    UpdateDesktopHook();
+    if (m_quickHidden && !icons && m_hiddenList) {   // hidden right now: follow the new option
+        ShowDesktopIcons(m_hiddenList, true);
+        m_hiddenList = nullptr;
+        g_hiddenDesktopList = nullptr;
+    } else if (m_quickHidden && icons && !m_hiddenList && m_desk.listView && IsWindowVisible(m_desk.listView)) {
+        g_hiddenDesktopList = m_desk.listView;
+        ShowDesktopIcons(m_desk.listView, false);
+        m_hiddenList = m_desk.listView;
+    }
+    SaveSoon();
+}
+
+LRESULT CALLBACK App::PeekProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:   // a click anywhere but on a frame
+        Get().EndPeek();
+        return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) {
+            Get().EndPeek();
+            return 0;
+        }
+        break;
+    case WM_WINDOWPOSCHANGING:   // being activated must not lift the veil above the frames
+        if (!Get().m_allowZ) reinterpret_cast<WINDOWPOS*>(lp)->flags |= SWP_NOZORDER;
+        return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(wp) != WA_INACTIVE && Get().m_peeking) Get().PlaceVeil();
+        break;
+    default:
+        break;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+// The veil goes directly below the lowest frame: above every window, under every frame.
+void App::PlaceVeil() {
+    if (!m_peekOverlay) return;
+    HWND lowest = nullptr;
+    for (HWND w = GetTopWindow(nullptr); w; w = GetWindow(w, GW_HWNDNEXT))
+        if (IsFrameWindow(w) && IsWindowVisible(w)) lowest = w;
+    if (!lowest) return;
+    m_allowZ = true;
+    SetWindowPos(m_peekOverlay, lowest, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    m_allowZ = false;
+}
+
+void App::StartPeek() {
+    if (m_peeking || !m_ready || m_frames.empty()) return;
+    m_peeking = true;
+    m_peekShowedFrames = m_quickHidden;
+    if (m_quickHidden) SetFramesVisible(true);   // for the Peek only
+    if (!m_peekOverlay) {
+        WNDCLASSEXW wc{sizeof(wc)};
+        if (!GetClassInfoExW(m_inst, L"DeskFrames.Peek", &wc)) {
+            wc = WNDCLASSEXW{sizeof(wc)};
+            wc.lpfnWndProc = &App::PeekProc;
+            wc.hInstance = m_inst;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+            wc.lpszClassName = L"DeskFrames.Peek";
+            RegisterClassExW(&wc);
+        }
+        // A dark veil over everything, under the frames; clicking it (or Esc) ends the Peek.
+        m_peekOverlay = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, L"DeskFrames.Peek", L"DeskFrames Peek",
+                                        WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, m_inst, nullptr);
+        if (m_peekOverlay) SetLayeredWindowAttributes(m_peekOverlay, 0, 110, LWA_ALPHA);
+    }
+    if (m_peekOverlay) {
+        m_allowZ = true;
+        SetWindowPos(m_peekOverlay, HWND_TOPMOST, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
+                     GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN), SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        m_allowZ = false;
+        // In front, so Esc reaches it - and Windows only lets the foreground program put windows on top.
+        ForceForeground(m_peekOverlay);
+    }
+    auto raiseFrames = [this]() {
+        bool all = true;
+        m_allowZ = true;   // frames above the veil
+        for (auto& f : m_frames) {
+            if (!f->Hwnd() || !f->IsShown()) continue;
+            SetWindowPos(f->Hwnd(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            all &= (GetWindowLongW(f->Hwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        }
+        m_allowZ = false;
+        return all;
+    };
+    if (!raiseFrames()) {   // not in front yet: once more
+        if (m_peekOverlay) ForceForeground(m_peekOverlay);
+        if (!raiseFrames()) {
+            Log(L"peek: Windows did not let the frames come in front of the windows");
+            EndPeek();   // never leave the veil over frames that stayed behind it
+            return;
+        }
+    }
+    PlaceVeil();
+    Log(L"peek: on");
+}
+
+void App::EndPeek() {
+    if (!m_peeking) return;
+    m_peeking = false;
+    m_allowZ = true;
+    for (auto& f : m_frames)
+        if (f->Hwnd()) SetWindowPos(f->Hwnd(), HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    m_allowZ = false;
+    if (m_peekOverlay) ShowWindow(m_peekOverlay, SW_HIDE);
+    if (m_peekShowedFrames && m_quickHidden) SetFramesVisible(false);
+    m_peekShowedFrames = false;
+    EnsureZOrder();   // back down to the desktop
+    Log(L"peek: off");
+}
+
+void App::SetHotkey(int which, const std::wstring& text) {
+    if (which == HotkeyPeek) m_cfg.global.peekKey = text;
+    else if (which == HotkeyQuickHide) m_cfg.global.quickHideKey = text;
+    else return;
+    RegisterHotkeys();
+    SaveSoon();
+}
+
+void App::RegisterHotkeys() {
+    if (!m_ctrl) return;
+    const std::wstring keys[HotkeyCount] = {m_cfg.global.peekKey, m_cfg.global.quickHideKey};
+    for (int i = 0; i < HotkeyCount; ++i) UnregisterHotKey(m_ctrl, kHotkeyBase + i);
+    for (int i = 0; i < HotkeyCount; ++i) {
+        m_hotkeyTaken[i] = false;
+        const hotkeys::Combo c = hotkeys::Parse(keys[i]);
+        if (!c.Valid()) continue;
+        if (!RegisterHotKey(m_ctrl, kHotkeyBase + i, c.mods | MOD_NOREPEAT, c.vk)) {
+            m_hotkeyTaken[i] = true;
+            Log(L"shortcut %s: taken by another program (%lu)", keys[i].c_str(), GetLastError());
+        }
+    }
+}
+
+// =============================================================================================
+// Sorting rules
+// =============================================================================================
+Frame* App::RuleTarget(const std::wstring& name, bool isFolder) const {
+    const size_t slash = name.find_last_of(L"\\/");
+    const std::wstring file = slash == std::wstring::npos ? name : name.substr(slash + 1);
+    for (const auto& f : m_frames)
+        if (f->IsDesktopFrame() && !f->Settings().rules.empty() && rules::Matches(f->Settings().rules, file, isFolder)) return f.get();
+    return nullptr;
+}
+
+int App::SortDesktopNow() {
+    const auto held = ManagedSnapshot();
+    std::vector<std::pair<Frame*, std::vector<std::wstring>>> plan;
+    int n = 0;
+    for (const auto& item : rules::DesktopFiles()) {
+        if (held->count(shell::FoldKey(item.path))) continue;   // already in a frame
+        Frame* to = RuleTarget(item.path, item.folder);
+        if (!to) continue;
+        auto it = std::find_if(plan.begin(), plan.end(), [to](const auto& p) { return p.first == to; });
+        if (it == plan.end()) {
+            plan.emplace_back(to, std::vector<std::wstring>());
+            it = plan.end() - 1;
+        }
+        it->second.push_back(item.path);
+        ++n;
+    }
+    for (auto& [frame, names] : plan) AssignDesktopItems(frame, names);
+    Log(L"rules: sorted %d desktop item(s) into %zu frame(s)", n, plan.size());
+    return n;
+}
+
+// =============================================================================================
+// Layouts
+// =============================================================================================
+bool App::SaveLayoutAs(const std::wstring& name, std::wstring& error) {
+    if (!layouts::ValidName(name, &error)) return false;
+    SaveNow();
+    if (!m_cfg.SaveTo(layouts::ConfigFile(name))) {
+        error = L"The layout could not be saved in " + layouts::Dir() + L".";
+        return false;
+    }
+    deskicons::SaveLayout(layouts::IconsFile(name));   // (a moment of cross-process calls; the user is waiting anyway)
+    Log(L"layout \"%s\" saved", name.c_str());
+    return true;
+}
+
+bool App::RestoreSavedLayout(const std::wstring& name, std::wstring& error) {
+    Config saved;
+    if (!saved.LoadFrom(layouts::ConfigFile(name))) {
+        error = L"The layout could not be read.";
+        return false;
+    }
+    if (_wcsicmp(name.c_str(), layouts::kBeforeRestore) != 0) {   // so this restore can be undone
+        std::wstring ignored;
+        SaveLayoutAs(layouts::kBeforeRestore, ignored);
+    }
+    ReplaceFrames(std::move(saved.frames));
+    const std::wstring icons = layouts::IconsFile(name);
+    RunOnWorker([icons]() {   // icons that no frame holds go back to their saved places
+        const int n = deskicons::RestoreLayout(icons, HeldIcons());
+        Log(L"layout: %d desktop icon(s) moved back", n);
+        RunOnUi([]() { App::Get().RequestIconSync(0); });
+    }, true);
+    Log(L"layout \"%s\" restored", name.c_str());
+    return true;
+}
+
+void App::ReplaceFrames(std::vector<FrameSettings> list) {
+    if (m_peeking) EndPeek();
+    if (m_quickHidden) SetQuickHidden(false);
+    m_frames.clear();   // (destroys the windows)
+    int maxId = 0;
+    for (auto& s : list) {
+        maxId = std::max({maxId, s.id, s.group});
+        auto f = std::make_unique<Frame>(s);
+        f->Create();
+        m_frames.push_back(std::move(f));
+    }
+    m_cfg.global.nextId = std::max(m_cfg.global.nextId, maxId + 1);
+    m_desktopFramesUsed = true;   // icons that the old frames held come back if no frame holds them now
+    UpdateManagedSnapshot();
+    EnsureZOrder();
+    SaveSoon();
+    OnFramesChanged();
+    RequestIconSync();
+}
+
+void App::SetMonitorLayouts(bool on) {
+    m_cfg.global.monitorLayouts = on;
+    SaveSoon();
+}
+
+void App::OnMonitorsChanged() {
+    const std::wstring now = layouts::MonitorSetup();
+    if (now.empty() || now == m_monitorSetup) return;
+    Log(L"monitors: %s -> %s", m_monitorSetup.c_str(), now.c_str());
+    m_monitorSetup = now;
+    std::vector<layouts::FramePlace> places;
+    if (m_cfg.global.monitorLayouts && layouts::LoadPlaces(now, places)) ApplyPlaces(places);   // seen these monitors before
+    else EnsureFramesOnScreen();
+    SaveSoon();
+}
+
+void App::ApplyPlaces(const std::vector<layouts::FramePlace>& places) {
+    for (auto& f : m_frames) {
+        auto it = std::find_if(places.begin(), places.end(), [&](const layouts::FramePlace& p) { return p.id == f->Id(); });
+        if (it != places.end()) f->SetGeometry(it->rect, it->collapsed);
+    }
+    EnsureFramesOnScreen();   // frames made since then
+    RequestIconSync();
+}
+
+void App::EnsureFramesOnScreen() {
+    for (auto& f : m_frames) {
+        const RECT r = f->Settings().rect;
+        const UINT dpi = MonitorDpi(POINT{r.left, r.top});
+        const RECT title{r.left, r.top, r.right, r.top + Px(28, dpi)};   // the title band must be reachable
+        if (MonitorFromRect(&title, MONITOR_DEFAULTTONULL)) continue;
+        const RECT wa = WorkAreaFromRect(r);
+        const int w = std::min(RcW(r), RcW(wa)), h = std::min(RcH(r), RcH(wa));
+        const int x = Clamp((int)r.left, (int)wa.left, (int)wa.right - w), y = Clamp((int)r.top, (int)wa.top, (int)wa.bottom - h);
+        f->SetGeometry(RECT{x, y, x + w, y + h}, f->Settings().collapsed);
+    }
+}
+
+// =============================================================================================
+// Crash safety
+// =============================================================================================
+std::wstring App::RunningMarker() const { return Config::Directory() + L"\\running.marker"; }
+
+void App::RecoverDesktopIcons(bool report) {
+    if (m_quickHidden) SetQuickHidden(false);
+    RefreshDesktopWindows();
+    if (m_desk.listView && !IsWindowVisible(m_desk.listView)) ShowDesktopIcons(m_desk.listView, true);
+    m_desktopFramesUsed = true;   // a pass also when no frame holds icons: parked icons come back
+    const bool push = m_cfg.global.pushIcons && m_framesVisible;
+    std::vector<RECT> frames = VisibleFrameRects();
+    std::vector<RECT> others = OtherDesktopWindows();
+    const std::wstring snapshot = Config::Directory() + L"\\desktop-icons-before-deskframes.txt";
+    RunOnWorker([frames, others, push, snapshot, report]() {
+        const int n = deskicons::Sync(frames, others, push, HeldIcons(), snapshot);
+        Log(L"icons: recovery pass moved %d", n);
+        if (!report) return;
+        RunOnUi([n]() {
+            const std::wstring text = n < 0    ? std::wstring(L"The desktop icons could not be read. Press F5 on the desktop to show them all.")
+                                      : n == 0 ? std::wstring(L"All desktop icons are where they belong.")
+                                      : n == 1 ? std::wstring(L"1 desktop icon was put where it belongs.")
+                                               : std::to_wstring(n) + L" desktop icons were put where they belong.";
+            App::Get().ShowBalloon(Balloon::Info, L"Desktop icons checked", text);
+        });
+    }, true);
+}
+
 void App::ShowTrayMenu(POINT pt) {
     HMENU m = CreatePopupMenu();
     if (!m) return;
@@ -1302,7 +1734,21 @@ void App::ShowTrayMenu(POINT pt) {
     AppendMenuW(m, MF_STRING, CmdNewFrame, L"&New frame…");
     AppendMenuW(m, MF_STRING, CmdNewDesktopFrame, L"New des&ktop items frame");
     AppendMenuW(m, MF_STRING, CmdSettings, L"&Settings…");
-    AppendMenuW(m, MF_STRING | (m_frames.empty() ? MF_GRAYED : 0), CmdToggleVisible, m_framesVisible ? L"&Hide all frames" : L"Show all &frames");
+    const UINT noFrames = m_frames.empty() ? MF_GRAYED : 0;
+    std::wstring hideText = m_quickHidden ? L"Show &frames again" : L"&Hide all frames (quick-hide)";
+    const hotkeys::Combo hideKey = hotkeys::Parse(g.quickHideKey), peekKey = hotkeys::Parse(g.peekKey);
+    if (hideKey.Valid()) hideText += L"\t" + hotkeys::Display(hideKey);
+    AppendMenuW(m, MF_STRING | noFrames, CmdToggleVisible, hideText.c_str());
+    std::wstring peekText = L"&Peek: frames above all windows";
+    if (peekKey.Valid()) peekText += L"\t" + hotkeys::Display(peekKey);
+    AppendMenuW(m, MF_STRING | noFrames, CmdPeek, peekText.c_str());
+    HMENU lay = CreatePopupMenu();
+    const std::vector<std::wstring> saved = layouts::Names();
+    for (size_t i = 0; i < saved.size() && i < 50; ++i) AppendMenuW(lay, MF_STRING, CmdLayoutFirst + (UINT)i, saved[i].c_str());
+    if (saved.empty()) AppendMenuW(lay, MF_STRING | MF_GRAYED, 0, L"No saved layouts yet");
+    AppendMenuW(lay, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(lay, MF_STRING, CmdLayouts, L"Save or manage layouts…");
+    AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(lay), L"La&youts");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (g.locked ? MF_CHECKED : 0), CmdLock, L"&Lock frames");
     AppendMenuW(m, MF_STRING | (g.drawToCreate ? MF_CHECKED : 0), CmdDrawToCreate, L"&Draw frames by right-dragging on the desktop");
@@ -1313,7 +1759,10 @@ void App::ShowTrayMenu(POINT pt) {
     HMENU icons = CreatePopupMenu();
     AppendMenuW(icons, MF_STRING, CmdSaveIcons, L"&Save current layout");
     AppendMenuW(icons, MF_STRING, CmdRestoreIcons, L"&Restore saved layout");
-    AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(icons), L"Desktop &icon layout");
+    AppendMenuW(icons, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(icons, MF_STRING, CmdSortDesktop, L"Sort into frames by their &rules");
+    AppendMenuW(icons, MF_STRING, CmdRecoverIcons, L"Bring back &missing desktop icons");
+    AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(icons), L"Desktop &icons");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, CmdOpenConfig, L"Open settings f&older");
     AppendMenuW(m, MF_STRING, CmdAbout, L"&About DeskFrames");
@@ -1327,7 +1776,21 @@ void App::ShowTrayMenu(POINT pt) {
     case CmdNewFrame: NewFrameInteractive(nullptr); break;
     case CmdNewDesktopFrame: NewDesktopFrame(); break;
     case CmdSettings: OpenSettings(m_frames.empty() ? 0 : m_frames.front()->Id()); break;
-    case CmdToggleVisible: SetFramesVisible(!m_framesVisible); break;
+    case CmdToggleVisible: SetQuickHidden(!m_quickHidden); break;
+    case CmdPeek: StartPeek(); break;
+    case CmdLayouts: OpenSettings(m_frames.empty() ? 0 : m_frames.front()->Id(), SettingsWindow::PageLayouts); break;
+    case CmdRecoverIcons: RecoverDesktopIcons(true); break;
+    case CmdSortDesktop: {
+        const bool anyRules = std::any_of(m_frames.begin(), m_frames.end(),
+                                          [](const std::unique_ptr<Frame>& f) { return f->IsDesktopFrame() && !f->Settings().rules.empty(); });
+        const int n = anyRules ? SortDesktopNow() : 0;
+        ShowBalloon(Balloon::Info, L"Desktop icons sorted",
+                    !anyRules ? std::wstring(L"No frame has sorting rules yet. Add them in Settings → Folder for a desktop item frame.")
+                    : n == 0  ? std::wstring(L"No icon on the desktop matches a frame's sorting rules.")
+                    : n == 1  ? std::wstring(L"1 icon went into its frame.")
+                              : std::to_wstring(n) + L" icons went into their frames.");
+        break;
+    }
     case CmdLock: m_cfg.global.locked = !m_cfg.global.locked; SaveSoon(); break;
     case CmdDrawToCreate: SetDrawToCreate(!m_cfg.global.drawToCreate); break;
     case CmdHoverExpand: m_cfg.global.hoverExpand = !m_cfg.global.hoverExpand; SaveSoon(); break;
@@ -1345,7 +1808,19 @@ void App::ShowTrayMenu(POINT pt) {
     case CmdAbout:
     case CmdUpdate: OpenSettings(m_frames.empty() ? 0 : m_frames.front()->Id(), SettingsWindow::PageAbout); break;
     case CmdExit: PostQuitMessage(0); break;
-    default: break;
+    default:
+        if (cmd >= CmdLayoutFirst && cmd - CmdLayoutFirst < saved.size()) {
+            const std::wstring& name = saved[cmd - CmdLayoutFirst];
+            const std::wstring ask = L"Restore the layout “" + name + L"”?\n\nYour frames are replaced by the ones saved in it, and the "
+                                     L"desktop icons go back to their saved places. The current layout is kept as “" +
+                                     layouts::kBeforeRestore + L"”.";
+            ForceForeground(m_ctrl);
+            if (MessageBoxW(nullptr, ask.c_str(), DF_PRODUCT_NAME, MB_OKCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND) == IDOK) {
+                std::wstring error;
+                if (!RestoreSavedLayout(name, error)) MessageBoxW(nullptr, error.c_str(), DF_PRODUCT_NAME, MB_OK | MB_ICONWARNING);
+            }
+        }
+        break;
     }
 }
 
@@ -1440,7 +1915,7 @@ LRESULT App::OnCtrlMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DF_ACTIVATEINSTANCE:   // DeskFrames.exe started again (or with /settings)
-        if (!m_framesVisible) SetFramesVisible(true);
+        if (m_quickHidden) SetQuickHidden(false);
         if (m_frames.empty() && !wp) NewFrameInteractive(nullptr);
         else OpenSettings(m_frames.empty() ? 0 : m_frames.front()->Id());
         return 0;
@@ -1464,12 +1939,23 @@ LRESULT App::OnCtrlMessage(UINT msg, WPARAM wp, LPARAM lp) {
             if (m_cfg.global.autoUpdate && UpdateCheckDue() && !up.Busy()) up.Check(false);
             SetTimer(m_ctrl, TmrUpdate, kUpdateTimerMs, nullptr);
         }
+        else if (wp == TmrMonitors) { KillTimer(m_ctrl, TmrMonitors); OnMonitorsChanged(); }
+        return 0;
+    case WM_HOTKEY:
+        if (wp == (WPARAM)(kHotkeyBase + HotkeyPeek)) {
+            if (m_peeking) EndPeek();
+            else StartPeek();
+        } else if (wp == (WPARAM)(kHotkeyBase + HotkeyQuickHide) && !m_frames.empty()) {
+            SetQuickHidden(!m_quickHidden);
+        }
         return 0;
     case WM_DISPLAYCHANGE:
+        if (m_peeking) EndPeek();
         RefreshDesktopWindows();
         SetTimer(m_ctrl, TmrZSoon, 500, nullptr);
         m_syncFirstAsked = 0;
-        SetTimer(m_ctrl, TmrSync, 2000, nullptr);   // Explorer rearranges the desktop first
+        SetTimer(m_ctrl, TmrSync, 2000, nullptr);       // Explorer rearranges the desktop first
+        SetTimer(m_ctrl, TmrMonitors, 2500, nullptr);   // monitors plugged in or out: frames to their places
         return 0;
     case WM_SETTINGCHANGE:
         if (wp == SPI_SETICONTITLELOGFONT || wp == SPI_SETNONCLIENTMETRICS) OnFontsChanged();
@@ -1478,7 +1964,10 @@ LRESULT App::OnCtrlMessage(UINT msg, WPARAM wp, LPARAM lp) {
         SaveNow();
         return TRUE;
     case WM_ENDSESSION:
-        if (wp) SaveNow();
+        if (wp) {   // signing out: Explorer shows every icon again by itself - not a crash
+            SaveNow();
+            DeleteFileW(RunningMarker().c_str());
+        }
         return 0;
     case WM_CLOSE:   // sent by the installer/uninstaller and "DeskFrames.exe /exit"
         PostQuitMessage(0);

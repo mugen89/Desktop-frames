@@ -18,6 +18,7 @@ struct FrameSettings {
     FrameKind kind = FrameKind::Folder;
     std::wstring folder;                 // root folder (parsing name); empty = not chosen yet
     std::vector<std::wstring> items;     // DesktopItems: parsing names of the desktop items it holds
+    std::wstring rules;                  // DesktopItems: sorting rules, e.g. "*.pdf; Invoice*" (see rules.h)
     std::wstring title;                  // custom title; empty = folder name
     RECT rect{};                         // expanded window rect, physical screen pixels
 
@@ -92,6 +93,17 @@ struct GlobalSettings {
     int64_t lastUpdateCheck = 0;  // last successful check, seconds since 1970 (UTC)
     std::wstring updateNotified;  // newest version the tray has already announced
     std::wstring lastVersion;     // version that ran last (shows "updated to ..." once after an update)
+
+    // Quick-hide and Peek
+    bool quickHide = true;              // double-click an empty spot of the desktop hides/shows all frames
+    bool quickHideIcons = true;         // ... and the other desktop icons too
+    bool quickHideTipShown = false;     // the "double-click again to show them" notification was shown
+    std::wstring quickHideKey;          // global shortcut ("Ctrl+Alt+D"), empty = none
+    std::wstring peekKey = L"Ctrl+Alt+Space";   // shows all frames above the windows
+
+    // Layouts
+    bool monitorLayouts = true;         // remember frame places per monitor setup
+    std::wstring monitorSetup;          // the monitor setup the frame places in this file belong to
 };
 
 class Config {
@@ -102,8 +114,10 @@ public:
     static std::wstring Directory();
     static std::wstring FilePath();
     static void SetFilePathOverride(const std::wstring& path);   // "/config <file>" (testing, portable use)
-    bool Load();
-    bool Save() const;
+    bool Load() { return LoadFrom(FilePath()); }
+    bool Save() const { return SaveTo(FilePath()); }
+    bool LoadFrom(const std::wstring& path);   // also used for saved layouts
+    bool SaveTo(const std::wstring& path) const;
 };
 
 const wchar_t* ViewModeName(ViewMode v);

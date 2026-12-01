@@ -2337,7 +2337,10 @@ void Frame::OnKeyDown(WPARAM vk) {
         return;
     }
     case VK_DELETE: InvokeOnSelection("delete"); return;
-    case VK_ESCAPE: SelectAll(false); return;
+    case VK_ESCAPE:
+        if (App::Get().Peeking() && SelectedIndices().empty()) { App::Get().EndPeek(); return; }   // Esc ends Peek
+        SelectAll(false);
+        return;
     case VK_TAB: if (ctrl && IsTabbed()) App::Get().SwitchTabBy(this, shift ? -1 : 1); return;   // Ctrl+(Shift+)Tab
     case VK_PRIOR: case VK_NEXT:
         if (ctrl && IsTabbed()) { App::Get().SwitchTabBy(this, vk == VK_PRIOR ? -1 : 1); return; }

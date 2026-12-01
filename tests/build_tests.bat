@@ -14,6 +14,12 @@ rem  build\test\update_test.exe <empty work folder> [local|online|all]
 rem    local (default) update check, download and verification against a test server on 127.0.0.1
 rem          (reads build\DeskFramesSetup.exe and build\bin\DeskFrames.exe: run build.bat first).
 rem    online / all  also asks the real GitHub API. No setup is ever started.
+rem
+rem  build\test\features_test.exe <empty work folder> [safe|desktop]
+rem    safe (default) quick-hide, Peek, shortcuts, sorting rules, saved layouts, frame places per monitor setup and
+rem          the crash marker, in an isolated config (Peek darkens the screen for a moment).
+rem    desktop  also hides the real desktop icons for a moment and sorts test files created on the real desktop
+rem          (deleted at the end) - back up the icon layout first.
 rem ===========================================================================
 setlocal EnableExtensions
 cd /d "%~dp0.."
@@ -37,10 +43,12 @@ set "SRCS="
 for %%f in (src\app\*.cpp) do if /i not "%%~nxf"=="main.cpp" call set "SRCS=%%SRCS%% "%%f""
 rc /nologo /I src\common /I res /fo "%OBJ%\app.res" src\app\app.rc || exit /b 1
 cl %CFLAGS% /Fo"%OBJ%\app\\" /c %SRCS% || exit /b 1
-cl %CFLAGS% /Fo"%OBJ%\tests\\" /c tests\tabs_test.cpp tests\update_test.cpp || exit /b 1
+cl %CFLAGS% /Fo"%OBJ%\tests\\" /c tests\tabs_test.cpp tests\update_test.cpp tests\features_test.cpp || exit /b 1
 set "LFLAGS=/nologo /SUBSYSTEM:CONSOLE /MANIFEST:EMBED /MANIFESTINPUT:src\app\app.manifest"
 link %LFLAGS% /OUT:"%OUT%\tabs_test.exe" "%OBJ%\app\*.obj" "%OBJ%\tests\tabs_test.obj" "%OBJ%\app.res" %LIBS% || exit /b 1
 link %LFLAGS% /OUT:"%OUT%\update_test.exe" "%OBJ%\app\*.obj" "%OBJ%\tests\update_test.obj" "%OBJ%\app.res" %LIBS% || exit /b 1
+link %LFLAGS% /OUT:"%OUT%\features_test.exe" "%OBJ%\app\*.obj" "%OBJ%\tests\features_test.obj" "%OBJ%\app.res" %LIBS% || exit /b 1
 echo.
 echo Built %OUT%\tabs_test.exe
 echo Built %OUT%\update_test.exe
+echo Built %OUT%\features_test.exe

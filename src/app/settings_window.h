@@ -4,7 +4,7 @@
 
 class SettingsWindow {
 public:
-    enum Page : int { PageAppearance = 0, PageTitle, PageIcons, PageFolder, PageBehavior, PageAbout, PageCount };
+    enum Page : int { PageAppearance = 0, PageTitle, PageIcons, PageFolder, PageBehavior, PageLayouts, PageAbout, PageCount };
 
     static void Show(int frameId, int page = -1);   // frameId 0 = all frames; page -1 = keep the current page
     static void Close();

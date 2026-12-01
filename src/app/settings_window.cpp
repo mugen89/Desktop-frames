@@ -4,6 +4,9 @@
 #include "shell.h"
 #include "ui.h"
 #include "updater.h"
+#include "hotkeys.h"
+#include "rules.h"
+#include "layouts.h"
 #include "resource.h"
 
 namespace {
@@ -22,6 +25,9 @@ enum CtlId : int {
     IdTitleEdit = 1400, IdFolderEdit, IdBrowse, IdOpenExplorer, IdRemoveFrame, IdNewFrame, IdNewDesktopFrame, IdReturnAll,
     IdLock = 1500, IdSnap, IdHoverExpand, IdDrawToCreate, IdPushIcons, IdSaveIcons, IdRestoreIcons, IdAutostart,
     IdOpenConfig = 1600, IdProjectPage, IdCheckUpdates, IdInstallUpdate, IdCancelUpdate, IdReleasePage, IdAutoUpdate,
+    IdQuickHide = 1700, IdQuickHideIcons, IdQuickHideKey, IdPeekKey, IdRecoverIcons,
+    IdRules = 1800, IdRuleGroup, IdSortNow,
+    IdLayoutName = 1900, IdLayoutSave, IdLayoutList, IdLayoutRestore, IdLayoutDelete, IdMonitorLayouts,
 };
 
 const int kTitleSizes[] = {0, 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28};
@@ -30,7 +36,7 @@ const int kLabelSizes[] = {0, 8, 9, 10, 11, 12, 14, 16, 18, 20};
 struct NavItem { const wchar_t* text; wchar_t glyph; };
 const NavItem kNav[] = {
     {L"Appearance", 0xE790}, {L"Title bar", 0xE8D2}, {L"Icons & text", 0xE8B9},
-    {L"Folder", 0xE8B7}, {L"Desktop & behavior", 0xE7F4}, {L"About", 0xE946},
+    {L"Folder", 0xE8B7}, {L"Desktop & behavior", 0xE7F4}, {L"Layouts", 0xE81E}, {L"About", 0xE946},
 };
 const wchar_t* const kSubtitles[] = {
     L"Background color, transparency and shape of your frames.",
@@ -38,6 +44,7 @@ const wchar_t* const kSubtitles[] = {
     L"Icon size, labels, sorting and what a frame lists.",
     L"What a frame shows - a folder or icons from the desktop - and the name in its title bar.",
     L"How frames behave on the desktop. These options apply to all frames.",
+    L"Save your frames and desktop icons as a layout, and keep frames in place when monitors change.",
     L"Version, updates and tips.",
 };
 
@@ -205,6 +212,8 @@ public:
     HICON iconBig = nullptr, iconSmall = nullptr;
     int updateKey = -1, updateSec = -1, updateRow = -1;   // About page: what the Updates card was built for
     bool updateRefreshPosted = false;
+    std::vector<std::wstring> peekChoices, hideChoices;   // shortcut combos: config text per entry
+    std::vector<std::wstring> layoutNames;                // Layouts page: the saved layouts in the list
 
     int P(int v) const { return MulDiv(v, (int)dpi, 96); }
 
@@ -218,9 +227,13 @@ public:
     void BuildIcons();
     void BuildFolder();
     void BuildBehavior();
+    void BuildLayouts();
     void BuildAbout();
     void BuildUpdates();
     void RefreshUpdates();
+    void CommitRules();
+    void SaveLayout();
+    HWND HotkeyCombo(int id, const std::wstring& current, std::vector<std::wstring>& choices);
     void FillFrameCombo();
     void LoadValues();
     void Layout();
@@ -457,6 +470,7 @@ void Impl::BuildPage() {
     case SettingsWindow::PageIcons: BuildIcons(); break;
     case SettingsWindow::PageFolder: BuildFolder(); break;
     case SettingsWindow::PageBehavior: BuildBehavior(); break;
+    case SettingsWindow::PageLayouts: BuildLayouts(); break;
     default: BuildAbout(); break;
     }
     LoadValues();
@@ -599,6 +613,24 @@ void Impl::BuildFolder() {
     fr.rows.push_back(MakeRow(RowKind::Control, L"", tab ? L"This frame is a tab: removing it keeps the other tabs" : L"",
                               {Add(ui::CreateButton(panel, IdOpenExplorer, L"Open in Explorer"), IdOpenExplorer),
                                Add(ui::CreateButton(panel, IdRemoveFrame, tab ? L"Remove tab" : L"Remove frame"), IdRemoveFrame)}));
+    if (folderPageForDesktop) {   // (Sec() may move the sections: `fr` is not used below this point)
+        // Sorting rules (like Fences' rules): new desktop items that match go into this frame by themselves.
+        Section& ru = Sec(L"Sorting rules");
+        Row r = MakeRow(RowKind::Edit, L"Keep these here", L"For new desktop items", {});
+        r.edit = EditCtl(IdRules);
+        r.editW = 400;
+        SendMessageW(r.edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"e.g. *.pdf; *.docx; Invoice*"));
+        ru.rows.push_back(std::move(r));
+        std::vector<std::wstring> groups{L"Add a group…"};
+        for (const auto& g : rules::Groups()) groups.push_back(g.name);
+        Row add = MakeRow(RowKind::Control, L"Add a group of file types", L"Documents, images, installers, shortcuts, folders …",
+                          {Combo(IdRuleGroup, groups)});
+        add.ctlW = 200;
+        ru.rows.push_back(std::move(add));
+        ru.rows.push_back(MakeRow(RowKind::Control, L"Icons already on the desktop",
+                                  L"Moves the ones that match a frame's rules into that frame",
+                                  {Add(ui::CreateButton(panel, IdSortNow, L"Sort now"), IdSortNow)}));
+    }
     Section& nf = Sec(L"New frame");
     nf.rows.push_back(MakeRow(RowKind::Control, L"Show a folder",
                               L"You can also right-click and drag on an empty part of the desktop",
@@ -625,9 +657,107 @@ void Impl::BuildBehavior() {
     dk.rows.push_back(MakeRow(RowKind::Control, L"Desktop icon layout", L"Save the icon positions, or put them back later",
                               {Add(ui::CreateButton(panel, IdSaveIcons, L"Save"), IdSaveIcons),
                                Add(ui::CreateButton(panel, IdRestoreIcons, L"Restore"), IdRestoreIcons)}));
+    dk.rows.push_back(MakeRow(RowKind::Control, L"Desktop icons missing?",
+                              L"Shows icons that are still hidden although no frame holds them (e.g. after a crash)",
+                              {Add(ui::CreateButton(panel, IdRecoverIcons, L"Bring them back"), IdRecoverIcons)}));
+    Section& qh = Sec(L"Quick-hide and Peek");
+    qh.rows.push_back(MakeRow(RowKind::Control, L"Double-click an empty spot of the desktop to hide or show all frames",
+                              L"Quick-hide, like in Fences - also from the tray icon",
+                              {Add(ui::CreateToggle(panel, IdQuickHide, true), IdQuickHide)}));
+    qh.rows.push_back(MakeRow(RowKind::Control, L"Quick-hide also hides the other desktop icons",
+                              L"Off: only the frames and the icons they hold disappear",
+                              {Add(ui::CreateToggle(panel, IdQuickHideIcons, true), IdQuickHideIcons)}));
+    const GlobalSettings& g = App::Get().Global();
+    Row hk = MakeRow(RowKind::Control, L"Quick-hide shortcut", L" ", {HotkeyCombo(IdQuickHideKey, g.quickHideKey, hideChoices)});
+    hk.ctlW = 200;
+    qh.rows.push_back(std::move(hk));
+    Row pk = MakeRow(RowKind::Control, L"Peek shortcut", L" ", {HotkeyCombo(IdPeekKey, g.peekKey, peekChoices)});
+    pk.ctlW = 200;
+    qh.rows.push_back(std::move(pk));
     Section& st = Sec(L"Startup");
     st.rows.push_back(MakeRow(RowKind::Control, L"Start DeskFrames when I sign in", L"",
                               {Add(ui::CreateToggle(panel, IdAutostart, false), IdAutostart)}));
+}
+
+// A shortcut choice list; `choices` gets the config text of every entry (the current one is added if it is
+// not one of the usual choices).
+HWND Impl::HotkeyCombo(int id, const std::wstring& current, std::vector<std::wstring>& choices) {
+    choices = hotkeys::Choices();
+    const std::wstring cur = hotkeys::ToConfig(hotkeys::Parse(current));
+    if (!cur.empty() && std::find(choices.begin(), choices.end(), cur) == choices.end()) choices.push_back(cur);
+    std::vector<std::wstring> texts;
+    for (const auto& c : choices) texts.push_back(hotkeys::Display(hotkeys::Parse(c)));
+    return Combo(id, texts);
+}
+
+void Impl::BuildLayouts() {
+    Section& sv = Sec(L"Saved layouts");
+    Row save = MakeRow(RowKind::Edit, L"Save the current layout", L"Frames and desktop icons",
+                       {Add(ui::CreateButton(panel, IdLayoutSave, L"Save", true), IdLayoutSave)});
+    save.edit = EditCtl(IdLayoutName);
+    save.editW = 240;
+    SendMessageW(save.edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Name, e.g. Work"));
+    SendMessageW(save.edit, EM_LIMITTEXT, 60, 0);
+    sv.rows.push_back(std::move(save));
+    layoutNames = layouts::Names();
+    std::vector<std::wstring> names = layoutNames;
+    if (names.empty()) names.push_back(L"(none yet)");
+    Row list = MakeRow(RowKind::Control, L"Restore a layout", L"Replaces the current frames",
+                       {Combo(IdLayoutList, names), Add(ui::CreateButton(panel, IdLayoutRestore, L"Restore"), IdLayoutRestore),
+                        Add(ui::CreateButton(panel, IdLayoutDelete, L"Delete"), IdLayoutDelete)});
+    list.ctlW = 220;
+    sv.rows.push_back(std::move(list));
+    Section& mon = Sec(L"Monitors");
+    mon.rows.push_back(MakeRow(RowKind::Control, L"Remember where frames are for each monitor setup",
+                               L"Frames return to their places when you plug a monitor in or out",
+                               {Add(ui::CreateToggle(panel, IdMonitorLayouts, true), IdMonitorLayouts)}));
+    Section& tip = Sec(L"Tip");
+    tip.rows.push_back(MakeRow(RowKind::Text, L"Layouts in the tray menu",
+                               L"Right-click the DeskFrames icon in the notification area → Layouts to switch between saved "
+                               L"layouts without opening the settings.", {}));
+}
+
+void Impl::CommitRules() {
+    HWND e = C(IdRules);
+    if (!e || target == 0) return;
+    wchar_t buf[2048] = {};
+    GetWindowTextW(e, buf, ARRAYSIZE(buf));
+    const std::wstring text = rules::Normalize(buf);
+    if (text != buf) SetWindowTextW(e, text.c_str());
+    if (text == Cur().rules) return;
+    Update([text](FrameSettings& s) { s.rules = text; });
+}
+
+void Impl::SaveLayout() {
+    HWND e = C(IdLayoutName);
+    if (!e) return;
+    wchar_t buf[256] = {};
+    GetWindowTextW(e, buf, ARRAYSIZE(buf));
+    std::wstring name = buf;
+    while (!name.empty() && iswspace(name.back())) name.pop_back();
+    while (!name.empty() && iswspace(name.front())) name.erase(0, 1);
+    std::wstring error;
+    if (!layouts::ValidName(name, &error)) {
+        MessageBoxW(hwnd, error.c_str(), DF_PRODUCT_NAME, MB_OK | MB_ICONWARNING);
+        SetFocus(e);
+        return;
+    }
+    const bool exists = std::any_of(layoutNames.begin(), layoutNames.end(), [&](const std::wstring& n) { return _wcsicmp(n.c_str(), name.c_str()) == 0; });
+    if (exists && MessageBoxW(hwnd, (L"Replace the saved layout “" + name + L"”?").c_str(), DF_PRODUCT_NAME,
+                              MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+        return;
+    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    const bool ok = App::Get().SaveLayoutAs(name, error);
+    SetCursor(old);
+    if (!ok) {
+        MessageBoxW(hwnd, error.c_str(), DF_PRODUCT_NAME, MB_OK | MB_ICONWARNING);
+        return;
+    }
+    BuildPage();   // the list shows it now
+    if (HWND list = C(IdLayoutList))
+        for (size_t i = 0; i < layoutNames.size(); ++i)
+            if (_wcsicmp(layoutNames[i].c_str(), name.c_str()) == 0) SendMessageW(list, CB_SETCURSEL, i, 0);
+    InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 void Impl::BuildAbout() {
@@ -854,6 +984,8 @@ void Impl::LoadValues() {
     case SettingsWindow::PageFolder:
         if (HWND e = C(IdTitleEdit)) SetWindowTextW(e, target ? s.title.c_str() : L"");
         if (HWND e = C(IdFolderEdit)) SetWindowTextW(e, target ? s.folder.c_str() : L"");
+        if (HWND e = C(IdRules)) SetWindowTextW(e, target ? s.rules.c_str() : L"");
+        SetCombo(IdRuleGroup, 0);
         if (C(IdReturnAll)) {
             const size_t n = s.items.size();
             SetRowDesc(IdReturnAll, n == 0 ? std::wstring(L"None yet - drag icons from the desktop into the frame")
@@ -868,6 +1000,26 @@ void Impl::LoadValues() {
         SetVal(IdDrawToCreate, g.drawToCreate ? 1 : 0);
         SetVal(IdPushIcons, g.pushIcons ? 1 : 0);
         SetVal(IdAutostart, IsAutostartEnabled() ? 1 : 0);
+        SetVal(IdQuickHide, g.quickHide ? 1 : 0);
+        SetVal(IdQuickHideIcons, g.quickHideIcons ? 1 : 0);
+        for (int which : {(int)App::HotkeyPeek, (int)App::HotkeyQuickHide}) {
+            const bool peek = which == App::HotkeyPeek;
+            const std::vector<std::wstring>& choices = peek ? peekChoices : hideChoices;
+            const std::wstring cur = hotkeys::ToConfig(hotkeys::Parse(peek ? g.peekKey : g.quickHideKey));
+            const auto it = std::find(choices.begin(), choices.end(), cur);
+            SetCombo(peek ? IdPeekKey : IdQuickHideKey, it == choices.end() ? 0 : (int)(it - choices.begin()));
+            std::wstring desc = peek ? L"All frames above your windows until you click elsewhere"
+                                     : L"Hides or shows all frames, like the double-click";
+            if (App::Get().HotkeyTaken(which)) desc = L"Another program uses this shortcut - choose another";
+            SetRowDesc(peek ? IdPeekKey : IdQuickHideKey, desc);
+        }
+        break;
+    case SettingsWindow::PageLayouts:
+        SetVal(IdMonitorLayouts, g.monitorLayouts ? 1 : 0);
+        SetCombo(IdLayoutList, 0);
+        Enable(IdLayoutList, !layoutNames.empty());
+        Enable(IdLayoutRestore, !layoutNames.empty());
+        Enable(IdLayoutDelete, !layoutNames.empty());
         break;
     case SettingsWindow::PageAbout:
         SetVal(IdAutoUpdate, g.autoUpdate ? 1 : 0);
@@ -883,7 +1035,7 @@ void Impl::LoadValues() {
         if (resetLink) EnableWindow(resetLink, haveFrames);
         if (page == SettingsWindow::PageFolder) {
             const bool single = target != 0 && haveFrames;
-            for (int id : {IdTitleEdit, IdFolderEdit, IdBrowse, IdOpenExplorer, IdRemoveFrame}) Enable(id, single);
+            for (int id : {IdTitleEdit, IdFolderEdit, IdBrowse, IdOpenExplorer, IdRemoveFrame, IdRules, IdRuleGroup}) Enable(id, single);
             Enable(IdReturnAll, single && !s.items.empty());
             Enable(IdNewFrame, true);
             Enable(IdNewDesktopFrame, true);
@@ -1400,6 +1552,76 @@ void Impl::OnCommand(int id, int code, HWND from) {
     case IdSaveIcons: if (clicked) app.SaveIconLayout(hwnd); break;
     case IdRestoreIcons: if (clicked) app.RestoreIconLayout(hwnd); break;
     case IdAutostart: if (changed) SetAutostart(v != 0); break;
+    case IdRecoverIcons: if (clicked) app.RecoverDesktopIcons(true); break;
+    case IdQuickHide: if (changed) app.SetQuickHideOptions(v != 0, app.Global().quickHideIcons); break;
+    case IdQuickHideIcons: if (changed) app.SetQuickHideOptions(app.Global().quickHide, v != 0); break;
+    case IdQuickHideKey:
+    case IdPeekKey: {
+        const std::vector<std::wstring>& choices = id == IdPeekKey ? peekChoices : hideChoices;
+        if (code == CBN_SELCHANGE && v >= 0 && v < (int)choices.size()) {
+            app.SetHotkey(id == IdPeekKey ? App::HotkeyPeek : App::HotkeyQuickHide, choices[v]);
+            LoadValues();   // shows whether another program has that shortcut
+            InvalidateRect(panel, nullptr, FALSE);
+        }
+        break;
+    }
+    // ---- sorting rules
+    case IdRules:
+        if (code == EN_KILLFOCUS) CommitRules();
+        if (code == EN_SETFOCUS || code == EN_KILLFOCUS) InvalidateRect(panel, nullptr, FALSE);
+        break;
+    case IdRuleGroup:
+        if (code == CBN_SELCHANGE && v > 0 && v <= (int)rules::Groups().size() && target) {
+            const std::wstring text = rules::AddPatterns(Cur().rules, rules::Groups()[v - 1].patterns);
+            Update([text](FrameSettings& s) { s.rules = text; });
+            if (HWND e = C(IdRules)) SetWindowTextW(e, text.c_str());
+            SetCombo(IdRuleGroup, 0);
+        }
+        break;
+    case IdSortNow:
+        if (clicked) {
+            CommitRules();
+            const bool anyRules = std::any_of(app.Frames().begin(), app.Frames().end(), [](const std::unique_ptr<Frame>& f) {
+                return f->IsDesktopFrame() && !f->Settings().rules.empty();
+            });
+            const int n = anyRules ? app.SortDesktopNow() : 0;
+            const std::wstring msg = !anyRules ? std::wstring(L"No frame has sorting rules yet. Type some above, e.g. *.pdf")
+                                     : n == 0  ? std::wstring(L"No icon on the desktop matches a frame's sorting rules.")
+                                     : n == 1  ? std::wstring(L"1 icon went into its frame.")
+                                               : std::to_wstring(n) + L" icons went into their frames.";
+            MessageBoxW(hwnd, msg.c_str(), DF_PRODUCT_NAME, MB_OK | MB_ICONINFORMATION);
+            LoadValues();
+            InvalidateRect(panel, nullptr, FALSE);
+        }
+        break;
+    // ---- layouts
+    case IdLayoutSave: if (clicked) SaveLayout(); break;
+    case IdLayoutName:
+        if (code == EN_SETFOCUS || code == EN_KILLFOCUS) InvalidateRect(panel, nullptr, FALSE);
+        break;
+    case IdLayoutRestore:
+    case IdLayoutDelete: {
+        const int sel = ComboSel(IdLayoutList);
+        if (!clicked || sel < 0 || sel >= (int)layoutNames.size()) break;
+        const std::wstring name = layoutNames[sel];
+        if (id == IdLayoutDelete) {
+            if (MessageBoxW(hwnd, (L"Delete the saved layout “" + name + L"”?").c_str(), DF_PRODUCT_NAME, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) break;
+            layouts::Remove(name);
+            BuildPage();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
+        const std::wstring ask = L"Restore the layout “" + name + L"”?\n\nYour frames are replaced by the ones saved in it, and the desktop "
+                                 L"icons go back to their saved places. The current layout is kept as “" +
+                                 std::wstring(layouts::kBeforeRestore) + L"”.";
+        if (MessageBoxW(hwnd, ask.c_str(), DF_PRODUCT_NAME, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) break;
+        std::wstring error;
+        if (!app.RestoreSavedLayout(name, error)) MessageBoxW(hwnd, error.c_str(), DF_PRODUCT_NAME, MB_OK | MB_ICONWARNING);
+        BuildPage();   // ("Before the last restore" is in the list now)
+        InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    }
+    case IdMonitorLayouts: if (changed) app.SetMonitorLayouts(v != 0); break;
     case IdOpenConfig:
         if (clicked) {
             const std::wstring dir = Config::Directory();
@@ -1492,7 +1714,8 @@ LRESULT CALLBACK Impl::MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(wp) != WA_INACTIVE && self->panel && !self->loading) {
             // Pick up changes made elsewhere (Ctrl+wheel zoom, frame menus) without rebuilding the page.
             HWND focus = GetFocus();
-            if (!focus || (focus != self->C(IdTitleEdit) && focus != self->C(IdFolderEdit))) self->LoadValues();
+            if (!focus || (focus != self->C(IdTitleEdit) && focus != self->C(IdFolderEdit) && focus != self->C(IdRules)))
+                self->LoadValues();
         }
         break;
     case WM_APP_UPDATESTATE:
@@ -1502,7 +1725,10 @@ LRESULT CALLBACK Impl::MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
         if (LOWORD(wp) == IDCANCEL) { DestroyWindow(h); return 0; }       // Esc
         if (LOWORD(wp) == IDOK) {                                        // Enter
-            if (GetFocus() == self->C(IdFolderEdit)) self->CommitFolder();
+            HWND focus = GetFocus();
+            if (focus == self->C(IdFolderEdit)) self->CommitFolder();
+            else if (focus == self->C(IdRules)) self->CommitRules();
+            else if (focus == self->C(IdLayoutName)) self->SaveLayout();
             return 0;
         }
         break;

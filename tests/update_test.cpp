@@ -476,7 +476,7 @@ static void TestLocalFlow(const std::wstring& work, const std::wstring& setupExe
     for (auto& c : cases) {
         ClearDir(dl);
         srv.Set("/cdn/abc123", c.route);
-        api(ReleaseJson("v1.4.0", {c.asset}));
+        api(ReleaseJson("v99.0.0", {c.asset}));   // (always newer than this build: the setup decides)
         opt.currentVersion = W(c.current);
         update::Updater::SetTestOptions(opt);
         RunCheck();

@@ -14,9 +14,14 @@ namespace deskicons {
 using KeySet = std::unordered_set<std::wstring>;                  // shell::FoldKey'd parsing names
 using ManagedFn = std::function<std::shared_ptr<const KeySet>()>;   // icons held by frames (read under the icon lock)
 
+// The icons DeskFrames parked are listed in this file (<settings folder>\parked-icons.txt). Only they ever
+// come back by themselves - after a crash too. Icons that other programs keep off-screen the same way
+// (Stardock Fences does that with the icons of its fences) are never moved.
+void SetParkedListFile(const std::wstring& file);
+
 // One pass over the desktop icons:
 //  - visible icons that a frame holds (managed) are parked outside the desktop;
-//  - parked icons that no frame holds any more come back to the first free spots;
+//  - icons DeskFrames parked that no frame holds any more come back to the first free spots;
 //  - with `push`, other icons whose grid cell is under one of `frames` move to the nearest free cell.
 // Destinations never lie under `frames` or `avoid` (other desktop-level windows, screen coordinates).
 // Before the first move ever, the layout is saved to `snapshotFile` (if it does not exist yet).

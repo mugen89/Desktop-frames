@@ -1,6 +1,14 @@
 # DeskFrames – ideas for expanding the program
 
+> The current, complete list of upgrades is [possible-features.md](possible-features.md). This file is kept for
+> its *Done in round …* history.
+
 Effort is a rough guess: **S** = an evening, **M** = a round, **L** = several rounds.
+
+## Done in round 6
+
+- **Quick-hide**, **Peek**, **sorting rules**, **saved layouts** and frame places per monitor setup, and crash
+  safety for hidden icons (only the icons DeskFrames hid ever come back). See `possible-features.md`.
 
 ## Done in round 5
 

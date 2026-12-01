@@ -81,7 +81,7 @@ std::wstring I(int v) { return std::to_wstring(v); }
 void CopyStyle(const FrameSettings& from, FrameSettings& to) {
     const int id = to.id;
     const FrameKind kind = to.kind;
-    std::wstring folder = std::move(to.folder), title = std::move(to.title);
+    std::wstring folder = std::move(to.folder), title = std::move(to.title), rules = std::move(to.rules);
     std::vector<std::wstring> items = std::move(to.items);
     const RECT rect = to.rect;
     const bool collapsed = to.collapsed;
@@ -92,6 +92,7 @@ void CopyStyle(const FrameSettings& from, FrameSettings& to) {
     to.kind = kind;
     to.folder = std::move(folder);
     to.items = std::move(items);
+    to.rules = std::move(rules);
     to.title = std::move(title);
     to.rect = rect;
     to.collapsed = collapsed;
@@ -155,10 +156,10 @@ std::wstring Config::FilePath() {
     return g_configOverride.empty() ? Directory() + L"\\" DF_CONFIG_FILE : g_configOverride;
 }
 
-bool Config::Load() {
+bool Config::LoadFrom(const std::wstring& path) {
     frames.clear();
     global = GlobalSettings{};
-    HANDLE h = CreateFileW(FilePath().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER size{};
     GetFileSizeEx(h, &size);
@@ -212,6 +213,13 @@ bool Config::Load() {
             else if (key == L"LastUpdateCheck") global.lastUpdateCheck = std::max<int64_t>(0, _wcstoi64(tv.c_str(), nullptr, 10));
             else if (key == L"UpdateNotified") global.updateNotified = tv;
             else if (key == L"LastVersion") global.lastVersion = tv;
+            else if (key == L"QuickHide") global.quickHide = ParseBool(tv);
+            else if (key == L"QuickHideIcons") global.quickHideIcons = ParseBool(tv);
+            else if (key == L"QuickHideTipShown") global.quickHideTipShown = ParseBool(tv);
+            else if (key == L"QuickHideHotkey") global.quickHideKey = tv;
+            else if (key == L"PeekHotkey") global.peekKey = tv;
+            else if (key == L"MonitorLayouts") global.monitorLayouts = ParseBool(tv);
+            else if (key == L"MonitorSetup") global.monitorSetup = tv;
             continue;
         }
         if (!cur) continue;
@@ -223,6 +231,7 @@ bool Config::Load() {
             if (!tv.empty() && !dup) f.items.push_back(tv);
         }
         else if (key == L"Folder") f.folder = tv;
+        else if (key == L"Rules") f.rules = tv;
         else if (key == L"Title") f.title = tv;
         else if (key == L"Rect") ParseRect(tv, f.rect);
         else if (key == L"Color") ParseColor(tv, f.color);
@@ -270,7 +279,7 @@ bool Config::Load() {
     // A desktop item belongs to one frame only (the first one that lists it).
     std::vector<std::wstring> seen;
     for (auto& f : frames) {
-        if (f.kind != FrameKind::DesktopItems) { f.items.clear(); continue; }
+        if (f.kind != FrameKind::DesktopItems) { f.items.clear(); f.rules.clear(); continue; }
         f.items.erase(std::remove_if(f.items.begin(), f.items.end(), [&](const std::wstring& k) {
                           const bool dup = std::any_of(seen.begin(), seen.end(),
                                                        [&](const std::wstring& s) { return _wcsicmp(s.c_str(), k.c_str()) == 0; });
@@ -307,7 +316,7 @@ bool Config::Load() {
     return true;
 }
 
-bool Config::Save() const {
+bool Config::SaveTo(const std::wstring& path) const {
     std::wstring out;
     out += L"; DeskFrames configuration - written automatically\r\n";
     out += L"[General]\r\n";
@@ -322,12 +331,21 @@ bool Config::Save() const {
     out += L"LastUpdateCheck=" + std::to_wstring(global.lastUpdateCheck) + L"\r\n";
     if (!global.updateNotified.empty()) out += L"UpdateNotified=" + global.updateNotified + L"\r\n";
     if (!global.lastVersion.empty()) out += L"LastVersion=" + global.lastVersion + L"\r\n";
+    out += L"QuickHide=" + B(global.quickHide) + L"\r\n";
+    out += L"QuickHideIcons=" + B(global.quickHideIcons) + L"\r\n";
+    out += L"QuickHideTipShown=" + B(global.quickHideTipShown) + L"\r\n";
+    out += L"QuickHideHotkey=" + global.quickHideKey + L"\r\n";
+    out += L"PeekHotkey=" + global.peekKey + L"\r\n";
+    out += L"MonitorLayouts=" + B(global.monitorLayouts) + L"\r\n";
+    if (!global.monitorSetup.empty()) out += L"MonitorSetup=" + global.monitorSetup + L"\r\n";
     for (const auto& f : frames) {
         out += L"\r\n[Frame" + I(f.id) + L"]\r\n";
         out += std::wstring(L"Kind=") + kKindKeys[Clamp((int)f.kind, 0, (int)FrameKind::Count - 1)] + L"\r\n";
         out += L"Folder=" + f.folder + L"\r\n";
-        if (f.kind == FrameKind::DesktopItems)
+        if (f.kind == FrameKind::DesktopItems) {
             for (const auto& it : f.items) out += L"Item=" + it + L"\r\n";
+            if (!f.rules.empty()) out += L"Rules=" + f.rules + L"\r\n";
+        }
         out += L"Title=" + f.title + L"\r\n";
         out += L"Rect=" + I(f.rect.left) + L"," + I(f.rect.top) + L"," + I(RcW(f.rect)) + L"," + I(RcH(f.rect)) + L"\r\n";
         out += L"Color=" + ColorStr(f.color) + L"\r\n";
@@ -365,9 +383,8 @@ bool Config::Save() const {
     }
     const std::string bytes = WideToUtf8(out);
 
-    const std::wstring dir = Directory();
-    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-    const std::wstring path = FilePath();
+    const size_t slash = path.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) SHCreateDirectoryExW(nullptr, path.substr(0, slash).c_str(), nullptr);
     const std::wstring tmp = path + L".tmp";
     HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;

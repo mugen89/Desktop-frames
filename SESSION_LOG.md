@@ -276,3 +276,89 @@ Not verified:
 _Add notes here while testing: what to change, bugs, ideas._
 
 -
+
+## Session 4 – 2026-12-01 (round 6)
+
+### Round 6 – quick-hide, sorting rules, crash safety, layouts, Peek (version 1.4.0)
+Request: items 1–5 of the top picks in `possible-features.md` (written this session from a Fences 6 comparison),
+and more detail on item 6 (code signing + winget).
+
+Built:
+- **Quick-hide**:
+  - the mouse hook reports a double-click on an empty spot of the desktop; `DoubleClickTracker` uses the
+    system's double-click time and rectangle, and the clicks are never swallowed;
+  - all frames hide; with *also hide the other desktop icons* the desktop list view is hidden as well;
+  - the hidden list view is not stored anywhere: Explorer shows it again when it restarts, an unhandled-exception
+    filter shows it again on a crash, and the next start does too;
+  - tray toggle and an optional shortcut; a first-time notification explains how to get everything back.
+- **Peek**:
+  - a shortcut (`PeekHotkey`, default `Ctrl+Alt+Space`; Win+Space is avoided because it switches the keyboard
+    layout) or the tray menu;
+  - a dark topmost veil over the virtual screen, with all frames topmost above it;
+  - Esc, a click on the veil, the shortcut again, or another program coming to the front ends it;
+  - quick-hidden frames are shown during Peek and hidden again after;
+  - shortcuts that another program already holds are reported in the settings.
+- **Sorting rules** (`rules.*`, `Rules=` per desktop item frame):
+  - wildcard patterns plus `[folders]`, and groups (documents, images, videos, music, archives, installers,
+    shortcuts, screenshots, folders);
+  - new desktop items are filed by the first matching frame (hidden and system files are skipped);
+  - *Sort now* files the loose icons; *Settings → Folder* has a *Sorting rules* section.
+- **Layouts** (`layouts.*`, new *Settings → Layouts* page and a tray submenu):
+  - named layouts in `<settings>\layouts`: `<name>.layout.ini` (config format) + `<name>.icons.txt`;
+  - a restore replaces the frames, moves the icons back and keeps the previous state as "Before the last
+    restore";
+  - frame places per monitor setup (`monitors-<hash>.ini`, keyed by the monitors' rects and DPI) are saved
+    only while the setup is unchanged, applied 2.5 s after a display change, and applied at start when the
+    monitors differ from last time; frames off every monitor are moved onto one.
+- **Crash safety**:
+  - `running.marker` exists while DeskFrames runs; if it is left behind, the next start shows hidden icons
+    again and says so;
+  - signing out deletes it (Explorer resets the icons anyway);
+  - *Bring back missing desktop icons* is in the tray and the settings.
+- **Ownership of hidden icons** (found by the tests, see below): `parked-icons.txt` lists the icons DeskFrames
+  parked. Only those ever come back by themselves; icons that other programs (or another DeskFrames instance)
+  keep off-screen are never touched.
+- Config: `Config::LoadFrom/SaveTo` (any file); new `[General]` keys (`QuickHide`, `QuickHideIcons`,
+  `QuickHideTipShown`, `QuickHideHotkey`, `PeekHotkey`, `MonitorLayouts`, `MonitorSetup`) and `Rules=`.
+- `possible-features.md`: 1–5 marked done; a detailed plan for code signing (Certum Open Source ~€69/yr,
+  SignPath Foundation free, Azure Artifact Signing not available to individuals outside the US/Canada; EV gives no
+  SmartScreen advantage since 2024) and winget (manifest values, wingetcreate, review).
+
+Found while testing:
+- The user installed DeskFrames 1.3.0 from the release (`D:\Programs\Desktop Frames\DeskFrames`), running since
+  06:13 with one desktop item frame holding 40 icons (parked).
+- The 1.3.0 logic treated *every* parked icon that its own frames do not hold as its own leftover and brought it
+  back. So the isolated test instances (desktop frames in their config) brought the user's 40 parked icons back
+  to the desktop, and the user's DeskFrames parked them again – the parking slots got reshuffled (28 of 41
+  differences in the icon layout; the user's frame still lists the same icons, its config was not touched).
+- A desktop-phase test used broad rules (`[folders]`, `*.png`) with *Sort now* and took 11 of the user's
+  icons into the test frame for a few seconds.
+- Fixed: ownership list (above); tests now use rules that only match test files, broad rules only for an instant
+  without message processing, and *Sort now* must move exactly the one test file.
+- Peek in the test (a background process) could not always bring frames above the veil (Windows only lets the
+  foreground program do that, and activating the veil raised it above the frames): `ForceForeground`, a check,
+  `PlaceVeil()` puts the veil right under the lowest frame, the veil never changes its own z-order, and Peek ends
+  rather than leaving the veil over frames.
+
+Verified:
+- `features_test` (new) 64/64 in the default phase (5 runs in a row), 69/69 with `desktop` (quick-hide with the real
+  icons, a rule taking a new test file, *Sort now* moving exactly 1); `tabs_test all` 68/68; `update_test all`
+  58/58.
+- With the fix, the desktop icon layout before/after the full run: 0 differences for the 40 parked icons; the one
+  visible icon (the `DeskFrames.lnk` shortcut of the user's install) moved one cell – the user was using the
+  desktop at the time, so it was not "restored".
+- Pictures of the new settings sections (Behavior: Quick-hide and Peek; Layouts; Folder: Sorting rules).
+
+Published on the user's request: committed, pushed and released as **v1.4.0** with `tools\release.ps1` (the
+user's installed 1.3.0 offers it as an update).
+
+Not verified:
+- a real double-click on the desktop (the hook's click detection is unit-tested; the app handling through the
+  same message the hook posts);
+- a real monitor being plugged in or out (simulated by changing the stored setup);
+- Peek from a real key press (the shortcut's message was sent to the app).
+
+### User testing notes (round 7 input)
+_Add notes here while testing: what to change, bugs, ideas._
+
+-

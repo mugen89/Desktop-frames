@@ -133,6 +133,68 @@ bool LoadDesk(Desk& d, bool needGrid) {
 std::mutex g_iconLock;   // serializes icon operations across worker threads
 std::vector<PidlPtr> g_held;   // item ids of the held icons found by the last Sync (under g_iconLock)
 
+// The icons DeskFrames itself parked (folded keys, under g_iconLock). Only these ever come back by
+// themselves: other programs park icons the same way (Stardock Fences hides the icons of its fences
+// off-screen too) and must be left alone. Kept in a file, so icons parked by a run that crashed are
+// brought back by the next one.
+std::wstring g_oursFile;
+KeySet g_ours;
+bool g_oursLoaded = false;
+
+void LoadOurs() {
+    if (g_oursLoaded) return;
+    g_oursLoaded = true;
+    g_ours.clear();
+    if (g_oursFile.empty()) return;
+    HANDLE h = CreateFileW(g_oursFile.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::string bytes;
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(h, &size) && size.QuadPart > 0 && size.QuadPart < (8 << 20)) {
+        bytes.resize((size_t)size.QuadPart);
+        DWORD read = 0;
+        if (!ReadFile(h, bytes.data(), (DWORD)bytes.size(), &read, nullptr)) read = 0;
+        bytes.resize(read);
+    }
+    CloseHandle(h);
+    size_t pos = 0;
+    while (pos < bytes.size()) {
+        size_t eol = bytes.find('\n', pos);
+        if (eol == std::string::npos) eol = bytes.size();
+        std::string line = bytes.substr(pos, eol - pos);
+        pos = eol + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (line.empty() || line[0] == ';') continue;
+        const int n = MultiByteToWideChar(CP_UTF8, 0, line.data(), (int)line.size(), nullptr, 0);
+        std::wstring key((size_t)std::max(0, n), L'\0');
+        if (n > 0) MultiByteToWideChar(CP_UTF8, 0, line.data(), (int)line.size(), key.data(), n);
+        if (!key.empty()) g_ours.insert(key);
+    }
+}
+
+void SaveOurs() {
+    if (g_oursFile.empty()) return;
+    if (g_ours.empty()) {
+        DeleteFileW(g_oursFile.c_str());
+        return;
+    }
+    std::string out = "; Desktop icons that DeskFrames has hidden (moved off-screen) - written automatically\r\n";
+    for (const auto& k : g_ours) {
+        const int n = WideCharToMultiByte(CP_UTF8, 0, k.data(), (int)k.size(), nullptr, 0, nullptr, nullptr);
+        std::string s((size_t)std::max(0, n), '\0');
+        if (n > 0) WideCharToMultiByte(CP_UTF8, 0, k.data(), (int)k.size(), s.data(), n, nullptr, nullptr);
+        out += s + "\r\n";
+    }
+    const std::wstring tmp = g_oursFile + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    const BOOL ok = WriteFile(h, out.data(), (DWORD)out.size(), &written, nullptr) && written == out.size();
+    FlushFileBuffers(h);
+    CloseHandle(h);
+    if (!ok || !MoveFileExW(tmp.c_str(), g_oursFile.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) DeleteFileW(tmp.c_str());
+}
+
 // Icons that were just put back on the desktop. Explorer may re-apply its own (older) positions once
 // more right after a desktop change; for a few seconds Sync puts these icons back where they were placed.
 struct Placed {
@@ -399,15 +461,29 @@ int Sync(const std::vector<RECT>& frames, const std::vector<RECT>& avoid, bool p
     for (const Placed& p : g_placed) placedAt[p.key] = p.pt;
     std::vector<size_t> toPark, toUnpark, toPush, toReplace;
     std::unordered_set<int64_t> usedCells, usedSlots;
+    LoadOurs();
+    bool oursChanged = false;
+    KeySet present;
+    size_t foreign = 0;
     g_held.clear();
     for (size_t i = 0; i < d.icons.size(); ++i) {
         const Icon& ic = d.icons[i];
         const bool parked = d.Parked(ic.pos);
+        if (!ic.key.empty()) present.insert(ic.key);
         if (isHeld(ic)) {
             g_held.push_back(ClonePidl(ic.pidl.get()));
-            if (parked) usedSlots.insert(parking.SlotOf(d, ic.pos));
-            else toPark.push_back(i);
+            if (parked) {
+                usedSlots.insert(parking.SlotOf(d, ic.pos));
+                if (!ic.key.empty() && g_ours.insert(ic.key).second) oursChanged = true;   // a frame has it: ours
+            } else {
+                toPark.push_back(i);
+            }
             continue;
+        }
+        const bool ours = !ic.key.empty() && g_ours.count(ic.key) > 0;
+        if (ours && !parked) {   // back on the desktop by itself (F5, Explorer restarted)
+            g_ours.erase(ic.key);
+            oursChanged = true;
         }
         auto pl = placedAt.find(ic.key);
         if (pl != placedAt.end() && (ic.pos.x != pl->second.x || ic.pos.y != pl->second.y)) {
@@ -415,7 +491,13 @@ int Sync(const std::vector<RECT>& frames, const std::vector<RECT>& avoid, bool p
             const POINT c = d.CellOf(pl->second);
             usedCells.insert(CellKey(c.x, c.y));
         } else if (parked) {
-            toUnpark.push_back(i);
+            // Only icons that DeskFrames parked come back. Others belong to another program (Stardock Fences
+            // keeps the icons of its fences off-screen as well): leave them, and their spots, alone.
+            if (ours) toUnpark.push_back(i);
+            else {
+                usedSlots.insert(parking.SlotOf(d, ic.pos));
+                ++foreign;
+            }
         } else if (push && grid.Blocked(ic.pos)) {
             toPush.push_back(i);
         } else {
@@ -423,8 +505,18 @@ int Sync(const std::vector<RECT>& frames, const std::vector<RECT>& avoid, bool p
             usedCells.insert(CellKey(c.x, c.y));
         }
     }
+    for (auto it = g_ours.begin(); it != g_ours.end();) {   // icons that are gone (deleted, moved away)
+        if (present.count(*it)) {
+            ++it;
+        } else {
+            it = g_ours.erase(it);
+            oursChanged = true;
+        }
+    }
+    if (oursChanged) SaveOurs();
     if (toPark.empty() && toUnpark.empty() && toPush.empty() && toReplace.empty()) {
-        Log(L"icons: sync - nothing to move (%zu icons, %zu held)", d.icons.size(), held ? held->size() : (size_t)0);
+        Log(L"icons: sync - nothing to move (%zu icons, %zu held, %zu parked by other programs)", d.icons.size(),
+            held ? held->size() : (size_t)0, foreign);
         return 0;
     }
 
@@ -496,9 +588,23 @@ int Sync(const std::vector<RECT>& frames, const std::vector<RECT>& avoid, bool p
     if (!snapshotFile.empty() && GetFileAttributesW(snapshotFile.c_str()) == INVALID_FILE_ATTRIBUTES)
         WriteLayout(d, snapshotFile);   // safety net: the layout before DeskFrames ever moved an icon
     if (!AllowFreePlacement(d)) return 0;
-    Log(L"icons: spacing=%dx%d offset=%d,%d - park %zu, unpark %zu, push %zu, keep placed %zu (of %zu icons)", d.sx, d.sy,
-        d.ox, d.oy, toPark.size(), toUnpark.size(), toPush.size(), toReplace.size(), d.icons.size());
-    return Move(d, pidls, pts);
+    Log(L"icons: spacing=%dx%d offset=%d,%d - park %zu, unpark %zu, push %zu, keep placed %zu (of %zu icons, %zu parked by "
+        L"other programs)", d.sx, d.sy, d.ox, d.oy, toPark.size(), toUnpark.size(), toPush.size(), toReplace.size(),
+        d.icons.size(), foreign);
+    const int moved = Move(d, pidls, pts);
+    if (!toPark.empty() || !toUnpark.empty()) {
+        for (size_t idx : toPark)
+            if (!d.icons[idx].key.empty()) g_ours.insert(d.icons[idx].key);
+        for (size_t idx : toUnpark) g_ours.erase(d.icons[idx].key);
+        SaveOurs();
+    }
+    return moved;
+}
+
+void SetParkedListFile(const std::wstring& file) {
+    std::lock_guard<std::mutex> guard(g_iconLock);
+    g_oursFile = file;
+    g_oursLoaded = false;
 }
 
 bool HeldIconsDisturbed() {
@@ -585,16 +691,19 @@ int Release(const std::vector<Group>& groups, const std::vector<RECT>& frames, c
     if (pidls.empty() || !AllowFreePlacement(d)) return 0;
     Log(L"icons: releasing %zu icon(s) to the desktop", pidls.size());
     const int moved = Move(d, pidls, pts);
+    LoadOurs();
     PurgePlaced();
     const ULONGLONG until = GetTickCount64() + kPlacedGuardMs;
     ComPtr<IShellFolder> desktop;
     SHGetDesktopFolder(&desktop);
     for (size_t i = 0; i < pidls.size() && desktop; ++i) {
         const std::wstring key = shell::FoldKey(shell::NameOf(desktop.Get(), pidls[i], SHGDN_FORPARSING));
+        g_ours.erase(key);   // not hidden by DeskFrames any more
         g_placed.erase(std::remove_if(g_placed.begin(), g_placed.end(), [&](const Placed& p) { return p.key == key; }),
                        g_placed.end());
         g_placed.push_back(Placed{ClonePidl(pidls[i]), key, pts[i], until});
     }
+    SaveOurs();
     return moved;
 }
 

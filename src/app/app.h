@@ -9,6 +9,7 @@
 
 class Frame;
 namespace update { enum class Change; }
+namespace layouts { struct FramePlace; }
 
 // Per-DPI font set shared by all frames on monitors with that DPI.
 struct FontSet {
@@ -64,6 +65,32 @@ public:
     void SetDrawToCreate(bool on);
     void SetPushIcons(bool on);
     void SetAutoUpdate(bool on);                     // daily update check (Settings → About)
+
+    // Quick-hide: all frames - and, as an option, the other desktop icons - disappear until it is turned off
+    // again (double-click an empty spot of the desktop, the tray icon or a shortcut).
+    bool QuickHidden() const { return m_quickHidden; }
+    void SetQuickHidden(bool hidden);
+    void SetQuickHideOptions(bool doubleClick, bool icons);
+    // Peek: all frames come above the open windows until the user clicks elsewhere or presses Esc.
+    bool Peeking() const { return m_peeking; }
+    void StartPeek();
+    void EndPeek();
+    enum HotkeyId : int { HotkeyPeek = 0, HotkeyQuickHide, HotkeyCount };
+    void SetHotkey(int which, const std::wstring& text);   // "" = none
+    bool HotkeyTaken(int which) const { return which >= 0 && which < HotkeyCount && m_hotkeyTaken[which]; }
+
+    // Sorting rules of desktop item frames
+    Frame* RuleTarget(const std::wstring& name, bool isFolder) const;   // first frame whose rules match
+    int SortDesktopNow();                            // files loose desktop icons by the rules; returns how many
+
+    // Saved layouts (Settings → Layouts, tray) and frame places per monitor setup
+    bool SaveLayoutAs(const std::wstring& name, std::wstring& error);
+    bool RestoreSavedLayout(const std::wstring& name, std::wstring& error);
+    void SetMonitorLayouts(bool on);
+
+    // Desktop icons that are hidden although no frame holds them (e.g. after DeskFrames was ended by force):
+    // shows the desktop icons again and puts such icons back. With `report`, says what it did.
+    void RecoverDesktopIcons(bool report);
 
     // Desktop integration / z-order
     HWND DesktopHost();
@@ -134,11 +161,20 @@ private:
     static void CALLBACK DeskListEventProc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
     LRESULT OnCtrlMessage(UINT msg, WPARAM wp, LPARAM lp);
     void AddTrayIcon();
-    enum class Balloon { None, Welcome, Updated, UpdateAvailable };
+    enum class Balloon { None, Welcome, Updated, UpdateAvailable, Info };
     void ShowBalloon(Balloon kind, const std::wstring& title, const std::wstring& text);
     void ShowTrayMenu(POINT pt);
     void OnUpdateChanged(update::Change change);     // updater state (settings page, tray, exit for the setup)
     bool UpdateCheckDue() const;
+    void UpdateDesktopHook();                        // mouse hook for right-drag drawing and quick-hide
+    void RegisterHotkeys();
+    static LRESULT CALLBACK PeekProc(HWND, UINT, WPARAM, LPARAM);
+    void PlaceVeil();                                // Peek: the veil directly under the lowest frame
+    void OnMonitorsChanged();                        // the monitor setup changed (debounced)
+    void ApplyPlaces(const std::vector<layouts::FramePlace>& places);
+    void EnsureFramesOnScreen();
+    void ReplaceFrames(std::vector<FrameSettings> frames);   // a restored layout
+    std::wstring RunningMarker() const;              // exists while DeskFrames runs (crash detection)
     void RefreshDesktopWindows();
     void OnDeskDrag(WPARAM phase, POINT pt);
     void OnFontsChanged();
@@ -192,7 +228,16 @@ private:
     int m_zTicks = 0;
     HICON m_trayIcon = nullptr;
     Balloon m_balloon = Balloon::None;  // the tray notification being shown (what a click on it does)
+    std::wstring m_lastBalloon;         // title of the last notification (diagnostics, tests)
     bool m_updateCacheCleaned = false;
+    bool m_quickHidden = false;
+    HWND m_hiddenList = nullptr;        // the desktop icon view that quick-hide hid
+    bool m_peeking = false;
+    bool m_peekShowedFrames = false;    // Peek showed quick-hidden frames (hide them again afterwards)
+    HWND m_peekOverlay = nullptr;
+    bool m_hotkeyTaken[HotkeyCount] = {};
+    std::wstring m_monitorSetup;        // the monitor setup the frames are placed for
+    bool m_crashed = false;             // the last run did not end normally
     COLORREF m_customColors[16] = {};
     bool m_glyphFont = false;
     bool m_framesVisible = true;

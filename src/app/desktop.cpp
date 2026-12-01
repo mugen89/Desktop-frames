@@ -35,6 +35,29 @@ bool IsEmptyDesktopAt(POINT pt) {
     return true;
 }
 
+void ShowDesktopIcons(HWND listView, bool show) {
+    if (!listView || !IsWindow(listView)) return;
+    if (show && ExplorerHidesDesktopIcons()) return;   // the user turned them off in Explorer: leave it so
+    if ((IsWindowVisible(listView) != FALSE) != show) ShowWindow(listView, show ? SW_SHOWNA : SW_HIDE);
+}
+
+bool ExplorerHidesDesktopIcons() {
+    DWORD v = 0, cb = sizeof(v);
+    return RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", L"HideIcons",
+                        RRF_RT_REG_DWORD, nullptr, &v, &cb) == ERROR_SUCCESS && v != 0;
+}
+
+bool DoubleClickTracker::Click(POINT pt, DWORD time, UINT maxDelay, int maxDx, int maxDy) {
+    if (armed && time - lastTime <= maxDelay && std::abs(pt.x - last.x) <= maxDx && std::abs(pt.y - last.y) <= maxDy) {
+        armed = false;   // a third click starts over
+        return true;
+    }
+    armed = true;
+    lastTime = time;
+    last = pt;
+    return false;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Low-level mouse hook. Runs on its own thread so system-wide mouse input never waits on the UI.
 // ---------------------------------------------------------------------------------------------
@@ -47,6 +70,8 @@ std::atomic<HWND> g_host{nullptr};
 std::atomic<HWND> g_defView{nullptr};
 std::atomic<HWND> g_listView{nullptr};
 std::atomic<bool> g_enabled{true};
+std::atomic<bool> g_doubleClick{false};
+DoubleClickTracker g_clicks;      // hook thread only
 std::atomic<bool> g_movePending{false};
 std::atomic<LONG> g_lastX{0}, g_lastY{0};
 HHOOK g_hook = nullptr;
@@ -83,6 +108,7 @@ LRESULT CALLBACK MouseProc(int code, WPARAM wp, LPARAM lp) {
 
     switch (wp) {
     case WM_RBUTTONDOWN:
+        g_clicks.Reset();
         if (g_state == State::Idle && g_enabled.load() && g_notify.load()) {
             HWND h = WindowFromPoint(ms->pt);
             if (LogEnabled()) {
@@ -127,6 +153,18 @@ LRESULT CALLBACK MouseProc(int code, WPARAM wp, LPARAM lp) {
             Post(DesktopGesture::Cancel, ms->pt);
             return 1;
         }
+        // Quick-hide: a double-click on an empty spot of the desktop. The clicks are never swallowed.
+        if (wp == WM_LBUTTONDOWN && g_state == State::Idle && g_doubleClick.load() && g_notify.load()) {
+            if (IsDesktopSurface(WindowFromPoint(ms->pt)) && !OverDesktopIcon()) {
+                if (g_clicks.Click(ms->pt, ms->time, GetDoubleClickTime(), GetSystemMetrics(SM_CXDOUBLECLK) / 2,
+                                   GetSystemMetrics(SM_CYDOUBLECLK) / 2))
+                    Post(DesktopGesture::DoubleClick, ms->pt);
+            } else {
+                g_clicks.Reset();
+            }
+        } else if (wp == WM_MBUTTONDOWN) {
+            g_clicks.Reset();
+        }
         break;
     case WM_LBUTTONUP:
     case WM_MBUTTONUP:
@@ -164,6 +202,8 @@ void DesktopGesture::Stop() {
 }
 
 void DesktopGesture::SetEnabled(bool on) { g_enabled = on; }
+
+void DesktopGesture::SetDoubleClickEnabled(bool on) { g_doubleClick = on; }
 
 void DesktopGesture::SetDesktop(const DesktopWindows& d) {
     g_host = d.host;
