@@ -77,6 +77,19 @@ static bool FileExists(const std::wstring& p) { return GetFileAttributesW(p.c_st
 static bool SameRect(const RECT& a, const RECT& b) { return EqualRect(&a, &b) != FALSE; }
 
 // ---- private access -------------------------------------------------------------------------------
+class FrameTest {
+public:
+    static bool Loaded(Frame* f) { return f->m_state == Frame::State::Normal && !f->m_loading; }
+    static int IndexOfKey(Frame* f, const std::wstring& key) {
+        for (size_t i = 0; i < f->m_items.size(); ++i)
+            if (_wcsicmp(f->m_items[i]->key.c_str(), key.c_str()) == 0) return (int)i;
+        return -1;
+    }
+    static bool NavigateInto(Frame* f, int i) { return f->TryNavigateInto(i); }   // (what a double-click tries first)
+    static size_t Depth(Frame* f) { return f->m_history.size(); }
+    static void Back(Frame* f) { f->GoBack(); }
+};
+
 class AppTest {
 public:
     static App& A() { return App::Get(); }
@@ -217,7 +230,8 @@ static void WriteConfig(const std::wstring& cfg, const std::wstring& data) {
         return s;
     };
     std::wstring t = L"[General]\r\nDrawToCreate=0\r\nPushIcons=0\r\nWelcomed=1\r\nNextId=20\r\nCheckForUpdates=0\r\nLastVersion=" DF_VERSION_STR
-                     L"\r\nQuickHide=1\r\nQuickHideIcons=0\r\nQuickHideTipShown=1\r\nPeekHotkey=Ctrl+Alt+Shift+F11\r\nMonitorLayouts=1\r\n";
+                     L"\r\nQuickHide=1\r\nQuickHideIcons=1\r\nQuickHideTipShown=1\r\nPeekHotkey=Ctrl+Alt+Shift+F11\r\nMonitorLayouts=1\r\n";
+    // (QuickHideIcons=1 is how 1.4.0 saved its default: 1.4.1 no longer reads it - quick-hide hides frames only)
     t += frame(1, L"folder", data + L"\\Alpha", L"Alpha", 200, 300, L"");
     t += frame(2, L"folder", data + L"\\Beta", L"Beta", 700, 300, L"");
     // Rules that no real desktop item matches: a test must never take the user's own icons.
@@ -239,6 +253,12 @@ static void TestCrashMarker(const std::wstring& marker) {
 
 static void TestQuickHide() {
     wprintf(L"\n== quick-hide ==\n");
+    Check(!A().Global().quickHideIcons, L"a 1.4.0 config (QuickHideIcons=1) now means: quick-hide hides frames only");
+    AppTest::SaveNow();
+    std::ifstream cfg(g_work + L"\\config.ini");
+    const std::string text((std::istreambuf_iterator<char>(cfg)), std::istreambuf_iterator<char>());
+    Check(text.find("QuickHideScope=frames") != std::string::npos && text.find("QuickHideIcons=") == std::string::npos,
+          L"saved as QuickHideScope=frames");
     std::vector<Frame*> frames;
     for (const auto& f : A().Frames()) frames.push_back(f.get());
     auto allVisible = [&](bool v) { return std::all_of(frames.begin(), frames.end(), [v](Frame* f) { return Visible(f) == v; }); };
@@ -428,6 +448,53 @@ static void TestSettingsPages() {
     Pump(100);
 }
 
+static SFGAOF AttrsOf(LPCITEMIDLIST abs) {
+    ComPtr<IShellFolder> parent;
+    LPCITEMIDLIST last = nullptr;
+    SFGAOF a = SFGAO_FOLDER | SFGAO_STREAM | SFGAO_FILESYSTEM;
+    if (!abs || FAILED(SHBindToParent(abs, IID_PPV_ARGS(&parent), &last)) || FAILED(parent->GetAttributesOf(1, &last, &a))) return 0;
+    return a;
+}
+
+static bool MakeShortcut(const std::wstring& lnk, LPCITEMIDLIST target) {
+    ComPtr<IShellLinkW> link;
+    ComPtr<IPersistFile> file;
+    return target && SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) &&
+           SUCCEEDED(link->SetIDList(target)) && SUCCEEDED(link.As(&file)) && SUCCEEDED(file->Save(lnk.c_str(), TRUE));
+}
+
+static void TestSpecialFolders(const std::wstring& data) {
+    wprintf(L"\n== special folders open in their own window, real folders inside the frame ==\n");
+    PidlPtr bin = shell::ParseName(L"::{645FF040-5081-101B-9F08-00AA002F954E}");
+    PidlPtr pc = shell::ParseName(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+    PidlPtr alpha = shell::ParseName(data + L"\\Alpha");
+    Check(bin && (AttrsOf(bin.get()) & SFGAO_FOLDER) && !shell::OpensInFrame(AttrsOf(bin.get())),
+          L"the Recycle Bin is a folder, but it is not opened inside a frame");
+    Check(pc && !shell::OpensInFrame(AttrsOf(pc.get())), L"neither is This PC");
+    Check(alpha && shell::OpensInFrame(AttrsOf(alpha.get())), L"a folder on disk is");
+    // A folder frame with a shortcut to the Recycle Bin, one to a folder, and a .zip file.
+    const std::wstring links = data + L"\\Links";
+    SHCreateDirectoryExW(nullptr, links.c_str(), nullptr);
+    const bool made = MakeShortcut(links + L"\\Recycle Bin.lnk", bin.get()) && MakeShortcut(links + L"\\Alpha.lnk", alpha.get());
+    WriteText(links + L"\\archive.zip", std::string("PK\x05\x06", 4) + std::string(18, '\0'));   // an empty zip archive
+    Check(made, L"test shortcuts made");
+    Frame* f = A().CreateFrame(RECT{260, 700, 660, 940}, links);
+    const bool loaded = f && PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::IndexOfKey(f, L"archive.zip") >= 0; }, 6000);
+    Check(loaded, L"frame on the test folder loaded");
+    if (!loaded) return;
+    const int iBin = FrameTest::IndexOfKey(f, L"Recycle Bin.lnk"), iAlpha = FrameTest::IndexOfKey(f, L"Alpha.lnk");
+    const int iZip = FrameTest::IndexOfKey(f, L"archive.zip");
+    const bool binStays = iBin >= 0 && !FrameTest::NavigateInto(f, iBin) && FrameTest::Depth(f) == 0;
+    Check(binStays, L"a shortcut to the Recycle Bin is not opened inside the frame (it opens its own window)");
+    const bool zipStays = iZip >= 0 && !FrameTest::NavigateInto(f, iZip) && FrameTest::Depth(f) == 0;
+    Check(zipStays, L"a .zip file is not browsed inside the frame");
+    const bool alphaIn = iAlpha >= 0 && FrameTest::NavigateInto(f, iAlpha) && FrameTest::Depth(f) == 1;
+    Check(alphaIn, L"a shortcut to a folder still opens inside the frame");
+    FrameTest::Back(f);
+    A().RemoveFrame(f, false);
+    Pump(300);
+}
+
 // ---- with the real desktop (opt-in) --------------------------------------------------------------------
 static void TestQuickHideIcons() {
     wprintf(L"\n== quick-hide with the desktop icons (real desktop, for a moment) ==\n");
@@ -505,6 +572,7 @@ int wmain(int argc, wchar_t** argv) {
     TestRuleTargets();
     TestLayouts();
     TestMonitorPlaces();
+    TestSpecialFolders(data);
     TestSettingsPages();
     if (phase == L"desktop") {
         TestQuickHideIcons();

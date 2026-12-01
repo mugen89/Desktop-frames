@@ -41,5 +41,8 @@ bool LoadItemImage(LPCITEMIDLIST abs, int size, bool thumbnails, bool linkOverla
 PidlPtr ResolveLinkToFolder(IShellFolder* parent, LPCITEMIDLIST child, HWND hwnd);
 std::wstring InfoTip(LPCITEMIDLIST abs);
 inline bool IsBrowsableFolder(SFGAOF a) { return (a & SFGAO_FOLDER) && !(a & SFGAO_STREAM); }
+// Opened inside a frame: real folders on disk. Virtual folders - the Recycle Bin, This PC, Control Panel,
+// Network, libraries - open in their own Explorer window, just like from the desktop. (Needs SFGAO_FILESYSTEM.)
+inline bool OpensInFrame(SFGAOF a) { return IsBrowsableFolder(a) && (a & SFGAO_FILESYSTEM); }
 
 } // namespace shell

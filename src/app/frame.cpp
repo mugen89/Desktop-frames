@@ -624,7 +624,7 @@ bool Frame::TryNavigateInto(int index) {
         }
         return false;
     }
-    if (shell::IsBrowsableFolder(it.attrs)) {
+    if (shell::OpensInFrame(it.attrs)) {   // (the Recycle Bin, This PC ... open in Explorer instead)
         PidlPtr abs(ILCombine(m_cur.get(), it.child.get()));
         if (abs) {
             NavigateTo(std::move(abs), true);

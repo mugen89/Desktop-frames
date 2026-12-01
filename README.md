@@ -25,8 +25,9 @@ Windows 10 or 11, 64-bit; no administrator rights needed.
 - **Sorting rules** – like Fences' rules: give a desktop item frame patterns such as `*.pdf; Invoice*` (or pick
   a group: documents, images, installers, shortcuts, folders …) and new desktop items that match go into it by
   themselves. *Sort now* files the icons already on the desktop.
-- **Quick-hide** – double-click an empty spot of the desktop to hide all frames (and, as an option, the other
-  desktop icons); double-click again to bring them back. Also from the tray icon or a shortcut.
+- **Quick-hide** – double-click an empty spot of the desktop to hide all frames; double-click again to bring them
+  back. *What quick-hide hides* chooses between *Frames only* (default) and *Frames and desktop icons* (also in
+  the tray menu). Also from the tray icon or a shortcut.
 - **Peek** – a shortcut (`Ctrl+Alt+Space` by default) brings all frames above your open windows, on a dimmed
   screen; click anywhere else, press `Esc` or the shortcut again to go back.
 - **Layouts** – save the arrangement (frames, what they hold, desktop icon positions) under a name and restore it
@@ -37,7 +38,9 @@ Windows 10 or 11, 64-bit; no administrator rights needed.
 - **× to remove a frame** – the close button at the right of the title bar (it asks first; a desktop item
   frame gives its icons back to the desktop, where the frame was).
 - **Navigate inside the frame** – double-click a folder (or a shortcut to a folder) to open it in place;
-  go back with the **↑** title-bar button, `Backspace`, `Alt+←` or the mouse back button.
+  go back with the **↑** title-bar button, `Backspace`, `Alt+←` or the mouse back button. Special folders –
+  the Recycle Bin, This PC, Control Panel, Network, libraries – and `.zip` files open in their own window, as
+  from the desktop.
 - **Draw new frames** – right-click and drag on an empty part of the desktop, release, and pick a folder
   — or *Desktop icons* for a desktop item frame. A plain right-click still opens the normal desktop menu.
 - **Views** – icons from 16 to 256 px, Small icons, List, Details (sortable columns) and Tiles.
@@ -177,8 +180,8 @@ that matches.
 
 ### Quick-hide and Peek
 
-Quick-hide is a switch: all frames disappear (their icons stay hidden), and with *Quick-hide also hides the other
-desktop icons* the rest of the desktop icons too – for a clean desktop or a screen share. It is not remembered:
+Quick-hide is a switch: all frames disappear (their icons stay hidden), and with *What quick-hide hides → Frames
+and desktop icons* the rest of the desktop icons too – for a clean desktop or a screen share. It is not remembered:
 DeskFrames always starts with everything shown. Peek is the opposite: the frames come above every window for a
 moment, so you can open something without minimizing anything; opening an item ends it. Shortcuts that another
 program already uses are reported in the settings.
@@ -270,7 +273,7 @@ Tests: `tests\build_tests.bat` builds two scripted test drivers (the app sources
   A desktop item frame's sorting rules are `Rules=*.pdf; Invoice*`.
   `[General]` also keeps the update state: `CheckForUpdates`, `LastUpdateCheck` (seconds since 1970),
   `UpdateNotified` (newest version announced) and `LastVersion` (shows *DeskFrames was updated* once); and
-  `QuickHide`, `QuickHideIcons`, `QuickHideHotkey`, `PeekHotkey` (e.g. `Ctrl+Alt+Space`, empty = none),
+  `QuickHide`, `QuickHideScope` (`frames` or `all`), `QuickHideHotkey`, `PeekHotkey` (e.g. `Ctrl+Alt+Space`, empty = none),
   `MonitorLayouts` and `MonitorSetup`.
 - Same folder: `layouts\` (saved layouts: `<name>.layout.ini` + `<name>.icons.txt`, and
   `monitors-<id>.ini` with the frame places per monitor setup), `parked-icons.txt` (the desktop icons DeskFrames

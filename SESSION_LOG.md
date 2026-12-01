@@ -361,4 +361,36 @@ Not verified:
 ### User testing notes (round 7 input)
 _Add notes here while testing: what to change, bugs, ideas._
 
+- Opening the Recycle Bin from a frame opened it inside the frame - special folders should open as a normal
+  folder window.
+- Quick-hide should hide only the frames - or better, a choice between everything and frames only.
+
+## Session 4 – 2026-12-01 (round 7)
+
+### Round 7 – special folders open in Explorer, quick-hide choice (version 1.4.1)
+Both points from the user's testing of 1.4.0:
+
+- **Special folders:** a frame now only browses inside itself into real folders on disk (`shell::OpensInFrame` =
+  a folder that is not a stream and has `SFGAO_FILESYSTEM`). The Recycle Bin, This PC, Control Panel, Network,
+  libraries and `.zip` files - and shortcuts to them - get the normal *Open*, which opens their own Explorer
+  window, as from the desktop. This covers double-click, Enter and the context menu's *Open*.
+- **Quick-hide:**
+  - Settings → Desktop & behavior has *What quick-hide hides* (*Frames only* / *Frames and desktop icons*);
+    the tray menu has *Quick-hide also hides desktop icons*, and its hide item names what will be hidden.
+  - The default is now frames only. It is stored as `QuickHideScope=frames|all`; 1.4.0's `QuickHideIcons` (on by
+    default) is not read, so every install gets the new default.
+
+Verified: `features_test` 74/74 (twice); new checks:
+- the Recycle Bin and This PC are not opened inside a frame, a folder on disk is;
+- a shortcut to the Recycle Bin and a `.zip` stay closed in the frame (they get their own window);
+- a shortcut to a folder still opens inside the frame;
+- a 1.4.0 config becomes "frames only" and is saved as `QuickHideScope=frames`.
+
+`tabs_test` 48/48, `update_test` 48/48.
+
+Published on the user's request ("when finish push the update"): committed, pushed and released as **v1.4.1**.
+
+### User testing notes (round 8 input)
+_Add notes here while testing: what to change, bugs, ideas._
+
 -

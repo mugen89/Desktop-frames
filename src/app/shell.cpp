@@ -148,9 +148,9 @@ PidlPtr ResolveLinkToFolder(IShellFolder* parent, LPCITEMIDLIST child, HWND hwnd
     ComPtr<IShellFolder> tp;
     LPCITEMIDLIST last = nullptr;
     if (FAILED(SHBindToParent(target, IID_PPV_ARGS(&tp), &last))) return nullptr;
-    SFGAOF attrs = SFGAO_FOLDER | SFGAO_STREAM;
+    SFGAOF attrs = SFGAO_FOLDER | SFGAO_STREAM | SFGAO_FILESYSTEM;
     if (FAILED(tp->GetAttributesOf(1, &last, &attrs))) return nullptr;
-    if (IsBrowsableFolder(attrs)) return t;
+    if (OpensInFrame(attrs)) return t;   // a shortcut to the Recycle Bin etc. opens its own window
     return nullptr;
 }
 

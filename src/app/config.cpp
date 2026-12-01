@@ -214,7 +214,8 @@ bool Config::LoadFrom(const std::wstring& path) {
             else if (key == L"UpdateNotified") global.updateNotified = tv;
             else if (key == L"LastVersion") global.lastVersion = tv;
             else if (key == L"QuickHide") global.quickHide = ParseBool(tv);
-            else if (key == L"QuickHideIcons") global.quickHideIcons = ParseBool(tv);
+            // (1.4.0's QuickHideIcons was on by default: it is not read, so "frames only" applies to everyone)
+            else if (key == L"QuickHideScope") global.quickHideIcons = _wcsicmp(tv.c_str(), L"all") == 0;
             else if (key == L"QuickHideTipShown") global.quickHideTipShown = ParseBool(tv);
             else if (key == L"QuickHideHotkey") global.quickHideKey = tv;
             else if (key == L"PeekHotkey") global.peekKey = tv;
@@ -332,7 +333,7 @@ bool Config::SaveTo(const std::wstring& path) const {
     if (!global.updateNotified.empty()) out += L"UpdateNotified=" + global.updateNotified + L"\r\n";
     if (!global.lastVersion.empty()) out += L"LastVersion=" + global.lastVersion + L"\r\n";
     out += L"QuickHide=" + B(global.quickHide) + L"\r\n";
-    out += L"QuickHideIcons=" + B(global.quickHideIcons) + L"\r\n";
+    out += std::wstring(L"QuickHideScope=") + (global.quickHideIcons ? L"all" : L"frames") + L"\r\n";
     out += L"QuickHideTipShown=" + B(global.quickHideTipShown) + L"\r\n";
     out += L"QuickHideHotkey=" + global.quickHideKey + L"\r\n";
     out += L"PeekHotkey=" + global.peekKey + L"\r\n";

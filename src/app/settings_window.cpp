@@ -664,9 +664,9 @@ void Impl::BuildBehavior() {
     qh.rows.push_back(MakeRow(RowKind::Control, L"Double-click an empty spot of the desktop to hide or show all frames",
                               L"Quick-hide, like in Fences - also from the tray icon",
                               {Add(ui::CreateToggle(panel, IdQuickHide, true), IdQuickHide)}));
-    qh.rows.push_back(MakeRow(RowKind::Control, L"Quick-hide also hides the other desktop icons",
-                              L"Off: only the frames and the icons they hold disappear",
-                              {Add(ui::CreateToggle(panel, IdQuickHideIcons, true), IdQuickHideIcons)}));
+    qh.rows.push_back(MakeRow(RowKind::Control, L"What quick-hide hides", L"Icons in frames always go too",
+                              {Add(ui::CreateSegmented(panel, IdQuickHideIcons, {L"Frames only", L"Frames and desktop icons"}, 0),
+                                   IdQuickHideIcons)}));
     const GlobalSettings& g = App::Get().Global();
     Row hk = MakeRow(RowKind::Control, L"Quick-hide shortcut", L" ", {HotkeyCombo(IdQuickHideKey, g.quickHideKey, hideChoices)});
     hk.ctlW = 200;

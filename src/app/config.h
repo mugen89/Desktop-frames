@@ -96,7 +96,7 @@ struct GlobalSettings {
 
     // Quick-hide and Peek
     bool quickHide = true;              // double-click an empty spot of the desktop hides/shows all frames
-    bool quickHideIcons = true;         // ... and the other desktop icons too
+    bool quickHideIcons = false;        // ... and the other desktop icons too (QuickHideScope=all; default: frames only)
     bool quickHideTipShown = false;     // the "double-click again to show them" notification was shown
     std::wstring quickHideKey;          // global shortcut ("Ctrl+Alt+D"), empty = none
     std::wstring peekKey = L"Ctrl+Alt+Space";   // shows all frames above the windows

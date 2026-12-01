@@ -31,7 +31,7 @@ enum CtrlTimer : UINT_PTR { TmrSave = 1, TmrZCheck, TmrZSoon, TmrSync, TmrSyncVe
 enum TrayCmd : UINT {
     CmdNewFrame = 1, CmdNewDesktopFrame, CmdSettings, CmdToggleVisible, CmdLock, CmdDrawToCreate, CmdHoverExpand, CmdSnap,
     CmdPushIcons, CmdAutostart, CmdSaveIcons, CmdRestoreIcons, CmdOpenConfig, CmdAbout, CmdExit, CmdUpdate,
-    CmdPeek, CmdRecoverIcons, CmdSortDesktop, CmdLayouts,
+    CmdPeek, CmdRecoverIcons, CmdSortDesktop, CmdLayouts, CmdQuickHideIcons,
     CmdLayoutFirst = 1000   // + index: restore that saved layout
 };
 
@@ -1735,7 +1735,9 @@ void App::ShowTrayMenu(POINT pt) {
     AppendMenuW(m, MF_STRING, CmdNewDesktopFrame, L"New des&ktop items frame");
     AppendMenuW(m, MF_STRING, CmdSettings, L"&Settings…");
     const UINT noFrames = m_frames.empty() ? MF_GRAYED : 0;
-    std::wstring hideText = m_quickHidden ? L"Show &frames again" : L"&Hide all frames (quick-hide)";
+    std::wstring hideText = m_quickHidden          ? L"Show &frames again"
+                            : g.quickHideIcons     ? L"&Hide frames and desktop icons (quick-hide)"
+                                                   : L"&Hide all frames (quick-hide)";
     const hotkeys::Combo hideKey = hotkeys::Parse(g.quickHideKey), peekKey = hotkeys::Parse(g.peekKey);
     if (hideKey.Valid()) hideText += L"\t" + hotkeys::Display(hideKey);
     AppendMenuW(m, MF_STRING | noFrames, CmdToggleVisible, hideText.c_str());
@@ -1755,6 +1757,7 @@ void App::ShowTrayMenu(POINT pt) {
     AppendMenuW(m, MF_STRING | (g.hoverExpand ? MF_CHECKED : 0), CmdHoverExpand, L"&Expand collapsed frames on hover");
     AppendMenuW(m, MF_STRING | (g.snap ? MF_CHECKED : 0), CmdSnap, L"S&nap to edges and other frames");
     AppendMenuW(m, MF_STRING | (g.pushIcons ? MF_CHECKED : 0), CmdPushIcons, L"&Keep desktop icons out from under frames");
+    AppendMenuW(m, MF_STRING | (g.quickHideIcons ? MF_CHECKED : 0), CmdQuickHideIcons, L"&Quick-hide also hides desktop icons");
     AppendMenuW(m, MF_STRING | (IsAutostartEnabled() ? MF_CHECKED : 0), CmdAutostart, L"Start with &Windows");
     HMENU icons = CreatePopupMenu();
     AppendMenuW(icons, MF_STRING, CmdSaveIcons, L"&Save current layout");
@@ -1777,6 +1780,7 @@ void App::ShowTrayMenu(POINT pt) {
     case CmdNewDesktopFrame: NewDesktopFrame(); break;
     case CmdSettings: OpenSettings(m_frames.empty() ? 0 : m_frames.front()->Id()); break;
     case CmdToggleVisible: SetQuickHidden(!m_quickHidden); break;
+    case CmdQuickHideIcons: SetQuickHideOptions(m_cfg.global.quickHide, !m_cfg.global.quickHideIcons); break;
     case CmdPeek: StartPeek(); break;
     case CmdLayouts: OpenSettings(m_frames.empty() ? 0 : m_frames.front()->Id(), SettingsWindow::PageLayouts); break;
     case CmdRecoverIcons: RecoverDesktopIcons(true); break;
