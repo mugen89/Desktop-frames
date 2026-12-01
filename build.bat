@@ -26,6 +26,8 @@ if not defined VSINSTALL (
   echo [error] No Visual Studio installation with the C++ x64 toolset was found.
   exit /b 1
 )
+rem (vcvars looks for vswhere.exe on the PATH)
+set "PATH=%PATH%;%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
 call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 ( echo [error] vcvars64.bat failed & exit /b 1 )
 :haveenv

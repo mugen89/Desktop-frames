@@ -14,6 +14,19 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
+# Runs a program and returns its output lines. Tools print notes on stderr (Windows PowerShell would turn
+# them into errors), so only the exit code decides whether it worked.
+function Invoke-Tool([string]$What, [scriptblock]$Command) {
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $lines = @(& $Command 2>&1 | ForEach-Object { "$_" }) } finally { $ErrorActionPreference = $saved }
+    if ($LASTEXITCODE -ne 0) {
+        $lines | Select-Object -Last 30 | Write-Host
+        throw "$What failed (exit code $LASTEXITCODE)."
+    }
+    return $lines
+}
+
 $product = Get-Content (Join-Path $root 'src\common\product.h') -Raw
 if ($product -notmatch '#define\s+DF_VERSION_STR_A\s+"([0-9]+(\.[0-9]+)*)"') { throw 'DF_VERSION_STR_A not found in product.h' }
 $version = $Matches[1]
@@ -21,30 +34,31 @@ if ($product -notmatch '#define\s+DF_HOMEPAGE_URL\s+L"https://github\.com/([^/"]
 $repo = $Matches[1]
 $tag = "v$version"
 Write-Host "DeskFrames $version -> $repo, tag $tag"
+if ($NotesFile -and -not (Test-Path $NotesFile)) { throw "Notes file not found: $NotesFile" }
 
 if (-not $SkipBuild) {
-    & cmd /c "`"$root\build.bat`""
-    if ($LASTEXITCODE -ne 0) { throw 'build.bat failed' }
+    Write-Host 'Building...'
+    Invoke-Tool 'build.bat' { cmd /c "`"$root\build.bat`"" } | Where-Object { $_ -match 'warning|error|Build succeeded' } | Write-Host
 }
 $setup = Join-Path $root 'build\DeskFramesSetup.exe'
 if (-not (Test-Path $setup)) { throw "$setup not found - run build.bat" }
 $built = (Get-Item $setup).VersionInfo.ProductVersion
 if ($built -ne $version) { throw "build\DeskFramesSetup.exe is version $built but product.h says $version - rebuild" }
 
-if (git -C $root status --porcelain) { throw 'There are uncommitted changes. Commit and push them first.' }
-git -C $root fetch --quiet origin
-$head = (git -C $root rev-parse HEAD).Trim()
-$pushed = git -C $root branch -r --contains $head
-if (-not $pushed) { throw "Commit $head is not on GitHub yet. Push it first." }
-$ErrorActionPreference = 'Continue'   # (gh reports "release not found" on stderr)
-& gh release view $tag --repo $repo 2>$null | Out-Null
+if (Invoke-Tool 'git status' { git -C $root status --porcelain }) { throw 'There are uncommitted changes. Commit and push them first.' }
+Invoke-Tool 'git fetch' { git -C $root fetch --quiet origin } | Out-Null
+$head = (Invoke-Tool 'git rev-parse' { git -C $root rev-parse HEAD } | Select-Object -First 1).Trim()
+if (-not (Invoke-Tool 'git branch' { git -C $root branch -r --contains $head })) { throw "Commit $head is not on GitHub yet. Push it first." }
+
+$saved = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'   # "release not found" arrives on stderr
+& gh release view $tag --repo $repo 2>&1 | Out-Null
 $exists = $LASTEXITCODE -eq 0
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = $saved
 if ($exists) { throw "Release $tag already exists on GitHub. Raise the version in product.h for a new release." }
 
 $ghArgs = @('release', 'create', $tag, $setup, '--repo', $repo, '--target', $head, '--title', "DeskFrames $version")
 if ($NotesFile) { $ghArgs += @('--notes-file', $NotesFile) } else { $ghArgs += '--generate-notes' }
 if ($Draft) { $ghArgs += '--draft' }
-& gh @ghArgs
-if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+Invoke-Tool 'gh release create' { gh @ghArgs } | Write-Host
 Write-Host "Published $tag. Installed copies of DeskFrames will offer it on their next update check."
