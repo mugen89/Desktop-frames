@@ -1,0 +1,131 @@
+// DeskFrames Setup resources (installer + uninstaller).
+// Build: rc /I src\common /I src\setup /I res /I build\bin  src\setup\setup.rc
+#include <windows.h>
+#include <commctrl.h>
+#include "resource.h"
+#include "product.h"
+
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+IDI_APP          ICON    "app.ico"
+IDR_PAYLOAD_APP  RCDATA  "DeskFrames.exe"
+
+// ---------------------------------------------------------------------------
+// Wizard pages (Aero wizard). All pages share the same size; the wizard draws
+// the page title (main instruction) above the page content.
+// ---------------------------------------------------------------------------
+
+IDD_WELCOME DIALOGEX 0, 0, 300, 150
+STYLE DS_SETFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
+CAPTION "Welcome"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    CONTROL         "", IDC_BIGICON, "Static", WS_CHILD | WS_VISIBLE | SS_ICON | SS_CENTERIMAGE, 0, 2, 30, 28
+    LTEXT           "", IDC_MAINTEXT, 38, 2, 260, 70, SS_NOPREFIX
+    LTEXT           "", IDC_SUBTEXT, 38, 78, 260, 66, SS_NOPREFIX
+END
+
+IDD_LOCATION DIALOGEX 0, 0, 300, 150
+STYLE DS_SETFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
+CAPTION "Install location"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "Setup will install DeskFrames into the following folder. To use a different folder, type it below or click Browse.", IDC_INTRO, 0, 2, 298, 20
+    LTEXT           "&Folder:", IDC_DIR_LABEL, 0, 30, 298, 9
+    EDITTEXT        IDC_DIR, 0, 41, 236, 14, ES_AUTOHSCROLL
+    PUSHBUTTON      "B&rowse...", IDC_BROWSE, 242, 40, 56, 16
+    LTEXT           "", IDC_SPACE_REQ, 0, 64, 298, 9, SS_NOPREFIX
+    LTEXT           "", IDC_SPACE_AVAIL, 0, 75, 298, 9, SS_NOPREFIX
+    LTEXT           "The default folder is inside your user profile, so no administrator rights are needed. If you choose a protected folder such as Program Files, Setup will ask for administrator rights.", IDC_NOTE, 0, 96, 298, 30
+END
+
+IDD_TASKS DIALOGEX 0, 0, 300, 150
+STYLE DS_SETFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
+CAPTION "Additional tasks"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "Select the additional tasks you would like Setup to perform, then click Next.", IDC_INTRO, 0, 2, 298, 18
+    AUTOCHECKBOX    "Create a &desktop shortcut", IDC_DESKTOP, 8, 28, 290, 12
+    AUTOCHECKBOX    "Create a &Start menu shortcut", IDC_STARTMENU, 8, 44, 290, 12
+    AUTOCHECKBOX    "Start DeskFrames &automatically when I sign in to Windows", IDC_AUTOSTART, 8, 60, 290, 12
+    LTEXT           "You can turn automatic start on or off later from the DeskFrames icon in the notification area of the taskbar.", IDC_TASKS_NOTE, 20, 76, 278, 20
+END
+
+IDD_READY DIALOGEX 0, 0, 300, 150
+STYLE DS_SETFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
+CAPTION "Ready to install"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "Setup is ready to install DeskFrames. Click Install to continue, or click Back to review or change any settings.", IDC_INTRO, 0, 2, 298, 20
+    EDITTEXT        IDC_SUMMARY, 0, 26, 298, 118, ES_MULTILINE | ES_READONLY | WS_VSCROLL | NOT WS_TABSTOP
+END
+
+IDD_PROGRESS DIALOGEX 0, 0, 300, 150
+STYLE DS_SETFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
+CAPTION "Progress"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "", IDC_STATUS, 0, 20, 298, 10, SS_NOPREFIX
+    CONTROL         "", IDC_PROGRESS, "msctls_progress32", WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 0, 34, 298, 11
+END
+
+IDD_FINISH DIALOGEX 0, 0, 300, 150
+STYLE DS_SETFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
+CAPTION "Finished"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    CONTROL         "", IDC_BIGICON, "Static", WS_CHILD | WS_VISIBLE | SS_ICON | SS_CENTERIMAGE, 0, 2, 30, 28
+    LTEXT           "", IDC_MAINTEXT, 38, 2, 260, 58, SS_NOPREFIX
+    AUTOCHECKBOX    "&Launch DeskFrames now", IDC_LAUNCH, 38, 66, 260, 12
+END
+
+IDD_FAILED DIALOGEX 0, 0, 300, 150
+STYLE DS_SETFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
+CAPTION "Failed"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "", IDC_MAINTEXT, 0, 2, 298, 142, SS_NOPREFIX
+END
+
+IDD_UCONFIRM DIALOGEX 0, 0, 300, 150
+STYLE DS_SETFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
+CAPTION "Uninstall"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    CONTROL         "", IDC_BIGICON, "Static", WS_CHILD | WS_VISIBLE | SS_ICON | SS_CENTERIMAGE, 0, 2, 30, 28
+    LTEXT           "", IDC_MAINTEXT, 38, 2, 260, 62, SS_NOPREFIX
+    AUTOCHECKBOX    "Also &delete my frames layout and settings", IDC_PURGE, 38, 70, 260, 12
+    LTEXT           "", IDC_PURGE_NOTE, 50, 84, 248, 30, SS_NOPREFIX
+END
+
+// ---------------------------------------------------------------------------
+// Version information
+// ---------------------------------------------------------------------------
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION     DF_VERSION_RC
+ PRODUCTVERSION  DF_VERSION_RC
+ FILEFLAGSMASK   0x3fL
+ FILEFLAGS       0x0L
+ FILEOS          VOS_NT_WINDOWS32
+ FILETYPE        VFT_APP
+ FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      DF_PUBLISHER_A
+            VALUE "FileDescription",  "DeskFrames Setup"
+            VALUE "FileVersion",      DF_VERSION_STR_A
+            VALUE "InternalName",     "DeskFramesSetup"
+            VALUE "LegalCopyright",   DF_COPYRIGHT_A
+            VALUE "OriginalFilename", "DeskFramesSetup.exe"
+            VALUE "ProductName",      DF_PRODUCT_NAME_A
+            VALUE "ProductVersion",   DF_VERSION_STR_A
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

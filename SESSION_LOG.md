@@ -1,0 +1,268 @@
+# DeskFrames – development log
+
+## Session 1 – 2026-11-22 (rounds 1 and 2)
+
+### Round 1 – first version
+Request: a lighter, simpler alternative to Stardock Fences (folder portals).
+
+Built:
+- **Frames:** translucent desktop frames that each show one folder. You can browse into subfolders inside the frame; Back/Up return.
+- **Views:** large/medium/small icons, list and details.
+- **Looks:** color picker, opacity, blur, and collapse to the title bar with a hover peek.
+- **Creating a frame:** drag with the right mouse button on an empty part of the desktop.
+- **Shell integration:** the Explorer context menu, drag and drop in/out, and live refresh through change notifications.
+- **Tray icon:** hide/show frames, new frame, settings, exit.
+- **Installer and uninstaller:** a custom wizard (`src/setup`) that asks for the install folder, plus an uninstaller.
+- **Technical:** pure Win32 C++20 with MSVC, static CRT and x64. Rendering uses layered windows and a custom premultiplied canvas.
+
+### Round 2 – settings, fonts, zoom, icon pushing
+Request: more appearance options (e.g. title font), a modern Fences-5-like settings window, keep frames from covering desktop icons (push them away like Stardock does), and Ctrl + mouse-wheel zoom.
+
+Built:
+- **New settings window** (`settings_window.cpp`, `ui.cpp`):
+  - sidebar pages: Appearance, Title bar, Icons & text, Folder, Desktop & behavior, About;
+  - card layout, toggles, segmented buttons, color swatches, gradient HSV/opacity sliders and flat dropdowns;
+  - a "Frame / All frames" selector at the top; every change shows live.
+- **New options:**
+  - title bar: shown always, on hover or never; font, size, bold, alignment, colors;
+  - labels: font, size, color, shadow, lines per name;
+  - spacing (compact/normal/wide), corner radius, border.
+- **Zoom:** Ctrl + wheel over a frame changes icon size from 16 to 256 px. Below the smallest size it steps to Small icons, then List, then Details. Ctrl+0 resets.
+- **Desktop icon pushing** (`desktopicons.cpp`):
+  - icons under a frame move to the nearest free grid cell;
+  - cells under other frames and other desktop-level windows (such as Stardock's fences) are avoided;
+  - it runs on start, frame create/move/resize/collapse, display change and desktop changes;
+  - the first time, it saves a snapshot to `%LOCALAPPDATA%\DeskFrames\desktop-icons-before-deskframes.txt`;
+  - Save/Restore of the layout is under Settings → Desktop & behavior;
+  - it turns off Windows' "Auto arrange icons".
+- **New command-line options:** `/settings`, `/icons-save <file>`, `/icons-restore <file>`.
+- The README has been updated.
+
+Technical notes:
+- On Windows 10 19045, `IFolderView::SelectAndPositionItems` returns S_OK but does nothing. About 200 ms later it moves the icon back. Icons are now moved with `LVM_SETITEMPOSITION` on the desktop SysListView32. Items are matched to list-view indexes by comparing PIDL bytes. The shell call is only a fallback.
+- Minimized windows (at -32000) are skipped as obstacles.
+
+Verified:
+- **Icon pushing:** on the real desktop, 3 icons were pushed out from under a test frame. The original layout was then restored with 0 differences across all 36 icons.
+- **Settings window:** pages, combos and live apply all work, driven by window messages and checked with offscreen captures.
+
+Not verified:
+- physical mouse use of the settings window and dropdowns;
+- a physical Ctrl + wheel (only synthesized messages were tested);
+- desktops with "Auto arrange icons" on;
+- running alongside Stardock Fences for a long time;
+- whether pushed icon positions survive an Explorer restart (DeskFrames pushes again on start anyway).
+
+Build: run `build.bat`. It produces `build\bin\DeskFrames.exe` (~0.7 MB) and `build\DeskFramesSetup.exe` (~1 MB). To upgrade the installed copy, run the setup. It closes the running app and keeps your settings.
+
+### User testing notes (round 3 input)
+_Add notes here while testing: what to change, bugs, ideas._
+
+-
+
+## Session 2 – 2026-11-22 (round 3)
+
+### Round 3 – desktop item frames, × button, improvements list
+Request: a frame for desktop items – pull icons from the desktop into it and have the frame act like a
+folder for them; an "X" at the right of the title bar to remove a frame; an `improvements.md` with ideas.
+
+Built:
+- **Desktop item frames** (`Kind=desktop` in the config, one `Item=` line per held icon):
+  - the frame shows the desktop namespace (own + public desktop + This PC, Recycle Bin, ...) filtered to its
+    items, so everything a folder frame does works: open, Explorer menus, rename, delete, thumbnails, drag
+    out, browsing into a folder item (Back returns to the items);
+  - drag icons from the desktop onto it: the frame records them (no file operation; the drop reports
+    DROPEFFECT_NONE to Explorer) and their desktop icons are hidden;
+  - files dropped from other folders are moved/copied to the desktop by the shell (like dropping on the
+    desktop) and kept in the frame – by expected name, plus anything created on the desktop within a few
+    seconds; the same "adopt window" keeps items made with *New* / *Paste* in the frame;
+  - drag icons between desktop item frames; drag them onto an empty spot of the desktop (or right-click →
+    *Put back on the desktop*, or *Put all icons back on the desktop*) to return them;
+  - renames are followed (in the frame and in Explorer); items gone from the desktop for 45 s are forgotten
+    (the grace time covers "safe save" = delete + rename and slow copies);
+  - removing the frame, or exiting DeskFrames, puts its icons back on the desktop where the frame was.
+- **New frames** offer *Desktop icons* as the first choice; tray, frame menu and settings have
+  *New desktop items frame*; a new desktop item frame starts with its name in an edit box.
+- **×** at the right of the title bar (next to … and the collapse chevron), red on hover; asks before
+  removing (a frame that has no folder yet is just closed).
+- **Rename frame** inline (frame menu, or `F2` with nothing selected).
+- Settings → *Folder* page adapts to desktop item frames (icon count, *Put all back on the desktop*,
+  explanation, *New desktop items frame*); About tips updated. Version 1.1.0.
+
+Technical notes (measured on this PC, Windows 10 19045 with Stardock Fences inside Explorer):
+- `LVM_SETITEMPOSITION` moves are *not* known to Explorer: a desktop refresh (`IShellView::Refresh`,
+  F5) puts every icon back at Explorer's own remembered position, even after `SaveViewState`.
+  `IFolderView::SelectAndPositionItems` returns S_OK and does nothing here. Explorer's own drop target
+  ignores (DROPEFFECT_NONE, no file operation) desktop items dropped onto the desktop by another process.
+- Hiding = *parking*: held icons are moved right of the desktop list view (x >= client width, 16-bit
+  coordinates). Because Explorer never stores that, nothing can get lost (F5 / Explorer restart / sign-out
+  brings icons back); DeskFrames parks them again.
+- Refresh detection: the desktop list view raises EVENT_OBJECT_CREATE/DESTROY/REORDER when it is rebuilt
+  (our own LVM moves raise nothing) – an out-of-context WinEvent hook triggers a sync. On this PC every new
+  desktop file causes a full rebuild ~1 s later, followed by up to three delayed, event-less "restore"
+  passes over ~1.5 s (probably Stardock Fences). A *settle watcher* (worker, 3.5 s, every 150 ms, checks only
+  the held icons' item ids) re-parks them: icons now show for ~60–150 ms instead of up to 1.6 s. Icons that
+  were just put back on the desktop are kept at their new spot for 3 s the same way.
+- Sync runs on workers and reads the set of held icons *when it runs* (shared snapshot under a mutex),
+  so a release is never undone by a sync that was queued before it.
+- Layout save/restore now reads names in-process (same output as round 2, verified); restore never parks an
+  icon and leaves held icons alone.
+
+Verified (isolated `/config` instances; test files on the real desktop removed and the original icon
+layout restored with 0 differences across 35 icons):
+- parking on start, re-parking after a desktop refresh (visible ~150 ms), after a new desktop file
+  (~60 ms with the settle watcher), giving icons back on exit (inside the frame's former area);
+- a scripted test build (real app sources + a test driver instead of `main.cpp`, in the session scratchpad)
+  calling the frames' real drop target with real shell data objects – 35/35 checks: desktop-root and
+  Explorer-window drags, external file moved to the desktop and kept, move between frames, no duplicates,
+  rename on disk followed, put back at a drop point, frame removal returns icons inside its area, × removes a
+  new frame, *Desktop icons* conversion with name edit, inline frame rename, adoption of a newly created file;
+- settings Folder page (desktop variant) and *Put all back on the desktop* driven by window messages;
+- pushing icons out from under a folder frame through the new sync code.
+
+Not verified:
+- a physical mouse drag from the desktop into a frame and back out (no visible desktop area on this PC –
+  windows cover everything; the drop-target code was exercised directly instead), including the
+  "empty desktop" detection at drop time (`LVNI_DROPHILITED`) and Ctrl/Alt drags;
+- *New* / *Paste* from a frame's menu (the adoption path itself was tested);
+- Explorer restarts, display changes, other DPI settings, Windows 11;
+- behavior on a PC **without** Stardock Fences (expected to be calmer: fewer rebuilds/restore passes).
+
+### User testing notes (round 4 input)
+_Add notes here while testing: what to change, bugs, ideas._
+
+-
+
+## Session 3 – 2026-12-01 (round 4)
+
+### Round 4 – Fences-style icon collecting and tabs (version 1.2.0)
+Request: two features "straight as Stardock Fences": (1) collect icons from the desktop in a frame, with
+drag & drop, several frames; (2) nest frames (folder frames) so that they become tabs within one frame.
+After this the project pivots.
+
+(1) existed since round 3 as desktop item frames (that build was never installed). This round closed the
+gaps with Fences and added (2).
+
+Built:
+- **Draw a frame around icons** (Fences' classic gesture): the right-drag rectangle looks up the desktop
+  icons inside it (`deskicons::ItemsInRect`, on a worker); the new frame's first choice becomes
+  *Keep these N icons here* (accent button). It makes a desktop item frame holding them (reading order).
+  A frame that has nothing chosen yet no longer pushes icons out from under it.
+- **Manual order** (`SortBy=manual`, default for new desktop item frames): the order of `Item=` lines is the
+  order shown. Drops land at the drop position (blue insert marker; edges of a cell = "between icons");
+  dragging own icons inside the frame rearranges them. As on the desktop, an icon that refuses a drop (on
+  this PC even `.txt` files are shell drop targets) counts as background.
+- **Tabs** (Fences 6 behavior: "drag one fence on top of another", *Drop to add tab*, Shift+drag to move or
+  detach a tab, right-click → move left/right):
+  - every tab is a `Frame` with its own window; only the group's active tab is shown, the others are hidden
+    windows with their contents loaded (instant switching; jobs, settings, desktop items keep working by id);
+  - place, size, collapse state and look (Appearance + Title bar fields, `CopyLook`) are shared; view,
+    sorting, folder/items and title stay per tab;
+  - dragging a frame (title bar or a tab, no Shift) over another: see-through, blue outline on the target,
+    tooltip *Drop to add as a tab*; dropping merges all its tabs, the dropped frame becomes the shown tab;
+  - tab strip in the title bar (centered/left/right with the title alignment; tabs shrink, icons go when
+    crowded); click / wheel over the title bar / Ctrl+(Shift+)Tab / Ctrl+PgUp/PgDn switch tabs;
+  - Shift+drag along the strip reorders live; pulled ~28 px away the tab becomes its own frame that keeps
+    following the mouse (and can be dropped onto another frame as a tab);
+  - menu: *New tab* (asks for a folder or desktop icons), *Move tab left/right*, *Move tab to its own frame*,
+    *Rename tab…*, *Remove tab*, *Remove the whole frame (all tabs)*; the × asks (task dialog) tab vs. all;
+  - drag & drop on a tab header drops into that tab (desktop icons into a desktop item tab, files into a
+    folder tab) and shows it; holding a drag over a tab header for 0.7 s opens that tab;
+  - removing the shown tab shows the one shown before it (like a browser); one tab left = plain frame;
+  - config: `Group=`, `Tab=`, `ActiveTab=` per frame, normalized on load (≥2 tabs, one active, shared rect);
+  - settings window: frame list shows "Name – tab 2 of 3"; Folder page says *Remove tab* for tabs;
+    look changes on one tab apply to all its tabs.
+- About page tips and README updated; version 1.2.0.
+
+Technical notes:
+- Tab switch: the new tab is positioned directly below the shown one (`SetWindowPos(new, old)`), shown,
+  then the old one is hidden – no flicker, z-order kept. A tab shown in another monitor's place takes that
+  monitor's DPI first (`AdoptMonitorDpi`), so WM_DPICHANGED never scales the shared rect twice.
+- Frame mouse handling now takes the press point from the message (not `GetCursorPos`), which also makes it
+  scriptable with synthesized messages.
+
+Verified (scripted test driver, now kept in `tests\` – `tests\build_tests.bat`: real app sources + driver
+instead of `main.cpp`; mouse input synthesized with SendMessage to frame windows, drops through the frames'
+real `IDropTarget` with real shell data objects; isolated config): **68/68 checks**, e.g. loading a saved group,
+click/wheel/keyboard switching, merging by dragging (single frame and a whole tabbed frame), Shift+drag
+reorder, tear-off and drop elsewhere / back onto the strip, menu commands, shared look/place/collapse,
+New tab + cancel, remove tab, fallback to a plain frame, save/load of groups, manual order (take in,
+drop at a position, rearrange by dragging), drop onto a hidden tab's header, spring-loaded tab (0.8 s),
+icons of hidden tabs stay parked, `ItemsInRect`, the draw gesture → *Keep this icon here* → icon parked.
+Desktop icon layout compared before/after every run: 0 differences across 40 icons; test files removed.
+
+Not verified:
+- physical mouse use (drags of real frames, the hover-only parts of the tab strip, the × task dialog);
+- dragging icons in from the real desktop by hand (the drop path was exercised directly, as in round 3);
+- monitors with different DPIs (both monitors here are at 96 DPI).
+
+### User testing notes (round 5 input)
+_Add notes here while testing: what to change, bugs, ideas._
+
+-
+
+## Session 4 – 2026-12-01 (round 5)
+
+### Round 5 – updates from GitHub, uninstaller (version 1.3.0)
+Request: the project now has a GitHub repository (https://github.com/mugen89/Desktop-frames). Before pushing
+it: an update function in the settings, an uninstaller in the installation folder, and when uninstalling a
+check box to clear the settings as well.
+
+The uninstaller has existed since round 1: the setup copies itself to `<install folder>\Uninstall.exe`
+(*Apps & features* runs that file too), and its first page has *Also delete my frames layout and settings*
+(off by default; `/purge` on the command line). This round it also always removes downloaded updates, and
+with the check box also the `/log` file.
+
+Built:
+- **Updater** (`updater.*`):
+  - asks the GitHub releases API (`/releases/latest`) over WinHTTP (system proxy, TLS 1.2+, timeouts);
+  - reads the answer with a small, strict JSON parser and compares the tag with this version;
+  - downloads the release's `DeskFramesSetup*.exe` to `%TEMP%\DeskFrames-update`, following redirects;
+  - checks it: size, the SHA-256 `digest` that GitHub publishes for each asset, and the version resource
+    (OriginalFilename `DeskFramesSetup.exe`, ProductName `DeskFrames`, newer than this version);
+  - starts it with `/update /launch`, then DeskFrames saves and exits;
+  - runs on a worker thread; cancelling closes the WinHTTP request; results are posted as `WM_DF_UPDATE`.
+- **Settings → About**:
+  - project page;
+  - *Updates* card with a status line (up to date / available with its date / downloading % / failed with
+    the reason) and the buttons *Check for updates*, *Release page* + *Update now*, or *Cancel*;
+  - the release notes (Markdown shown as plain text);
+  - *Check for updates automatically*, on by default: 45 s after start, then hourly whether 20 h have passed.
+- **Tray**: one notification per new version (click → About) and a menu item *Update to version …*. After an
+  update, *DeskFrames was updated* shows once (`LastVersion` in the config).
+- **Setup `/update`**:
+  - shows only the progress page and installs over the registered copy with its current choices;
+  - closes itself 1.5 s after success and starts DeskFrames;
+  - after a failure or refused admin rights it starts the old version again;
+  - without a registered installation it falls back to the normal wizard.
+  - The *Apps & features* entry now has the project links (`URLInfoAbout`, `HelpLink`, `URLUpdateInfo`).
+- `tools\release.ps1`: builds, checks the version and that the commit is pushed, then runs
+  `gh release create v<version>` with the setup. Also `.gitignore` additions, README sections *Updates* and
+  *Publishing a release*. Version 1.3.0.
+
+Verified:
+- `tests\update_test.exe` (new), `local` 48/48:
+  - versions, a realistic GitHub release JSON, and 14 malformed answers (including 200000 nested brackets);
+  - release notes to plain text;
+  - against a test server on 127.0.0.1: 404 → no release, 403 rate limit, 500, non-JSON; same, older and
+    newer versions; a release without a setup;
+  - download through a redirect with the checksum, size and version checks;
+  - refused downloads: wrong checksum, wrong sizes, cut-off transfer, the app instead of the setup, a setup
+    that is not newer, no digest;
+  - cancel (partial file removed, connection closed ~0.3 s later), a new download after cancelling, no server.
+- `online`: this repository → "no release published yet" (404); cli/cli → v2.106.0 read over HTTPS.
+- `ui`: pictures of Settings → About while an update is offered, downloading, cancelled and failed.
+- Isolated instance: About → *Check for updates* against the real repository → "DeskFrames is up to date ·
+  No release has been published yet · Last checked …".
+- tabs_test 48/48 (no regressions); build clean at /W4.
+
+Not verified:
+- install → `/update /launch` → uninstall on this PC. Running the setup writes the real HKCU registration
+  and `%LOCALAPPDATA%\DeskFrames`, and the automatic permission check stopped it; it needs the user's OK. The
+  setup changes are small: a new mode that reuses the install path, extra registry values, cache cleanup.
+- An update from a real GitHub release (none is published yet).
+
+### User testing notes (round 6 input)
+_Add notes here while testing: what to change, bugs, ideas._
+
+-

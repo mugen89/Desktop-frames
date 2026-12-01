@@ -1,0 +1,95 @@
+# DeskFrames – ideas for expanding the program
+
+Effort is a rough guess: **S** = an evening, **M** = a round, **L** = several rounds.
+
+## Done in round 5
+
+- **Updates from GitHub releases** – check in *Settings → About* (and daily), *Update now* downloads, verifies
+  and installs the new setup; `tools\release.ps1` publishes a release.
+- **Uninstaller** – `Uninstall.exe` in the install folder with *Also delete my frames layout and settings*
+  (existed since round 1; now also clears downloaded updates).
+
+## Done in round 4
+
+- **Draw a frame around icons to take them in** – the new frame offers *Keep these N icons here*.
+- **Custom order** – *Sort by → Manual* for desktop item frames: drop at a position, drag to arrange.
+- **Tabs in one frame** – drop a frame onto another one (Fences 6 style), Shift+drag to reorder or pull out.
+
+## Suggested next round
+
+These would make the biggest difference for someone switching from Stardock Fences.
+
+1. **Sorting rules** (M) – new desktop items go into a frame automatically, by type, name pattern or age.
+   For example: `*.pdf` → "Documents", `*.exe;*.msi` → "Installers", screenshots → "Screenshots".
+   Rules are listed per frame on the *Folder* settings page.
+2. **Quick-hide** (S) – double-click an empty spot of the desktop to hide or show all frames and the icons
+   they hold. Add a tray toggle and an optional hotkey.
+3. **Layouts per monitor setup** (M) – save the arrangement (frames, their items, icon positions) and switch
+   automatically when a monitor is plugged in or unplugged.
+4. **Import from Stardock Fences** (M–L) – read fence names, positions and contents to make switching
+   painless. Fences keeps its data in its own files and registry keys, so this needs some research.
+5. **Tab styles** (S) – Fences 6 offers *Flat*, *Segmented*, *Rounded* and *Menu only* tab bars; DeskFrames
+   has one (rounded). A per-tab color and dropping a frame at a chosen position in the tab strip would
+   round it off.
+
+## Desktop item frames
+
+- **Peek over windows** (M) – a hotkey brings all frames above the open windows until you click elsewhere,
+  so you can use them without minimizing anything.
+- **Type to filter** (S) – start typing while a frame has focus to show only matching items.
+- **Smart frames** (M) – rule-based views such as "Added this week", "Large files" or "Screenshots",
+  built on the same filtered-desktop view the desktop item frames use.
+- **Turn a desktop item frame into a real folder** (S–M), and back – move its files into
+  `Desktop\<frame name>` and make it a folder frame (useful for archiving a project).
+- **Labels and notes** (S) – a colored dot or short note per item, stored in the config.
+
+## Folder frames
+
+- **Several folders in one frame** (M) – for example Downloads + Desktop\Inbox merged, with a small
+  per-item badge showing where each item lives.
+- **Filters** (S) – show only `*.pdf`, hide `*.tmp`, or hide items older than N days.
+- **Breadcrumb title and Forward** (S) – click a parent folder in the title to jump there; Alt+→ goes forward.
+- **Quick preview** (M) – Space shows a large preview (shell preview handlers), like QuickLook.
+- **Pinned items** (S) – keep chosen items at the top regardless of the sort order.
+
+## Look & feel
+
+- **Style presets** (S) – save a look (color, opacity, fonts, title bar) and apply it to other frames.
+- **Follow the Windows theme** (S) – switch light/dark automatically and optionally use the accent color.
+- **Acrylic / Mica, shadows and animation** (M) – smoother roll-up/expand, fade in/out, soft drop shadow.
+- **Frame icons** (S) – pick an emoji or image for the title bar instead of the folder icon.
+- **Per-frame label background** (S) – a subtle plate behind labels for very busy wallpapers.
+
+## Desktop & system integration
+
+- **Global hotkeys** (S) – show/hide frames, new frame, open settings.
+- **Windows virtual desktops** (M) – different frames on different virtual desktops.
+- **Monitor changes** (M) – remember which monitor a frame belongs to and keep it there when the layout
+  changes; per-monitor DPI polish.
+- **Touch and pen** (M) – bigger hit targets, long-press for the menu, flick to scroll.
+- **Accessibility** (M) – UI Automation for frames (screen readers), a high-contrast theme, and keyboard
+  navigation between frames (Ctrl+Tab).
+- **Translations** (M) – move the UI text into string tables; Bulgarian first.
+
+## Reliability & maintenance
+
+- **Grow the test driver** (S) – round 4's driver is in `tests\` (`tests\build_tests.bat`, 68 checks for tabs,
+  manual order and drawing around icons). Round 3's 35 drop-target checks lived in a session scratchpad and
+  are gone; adding them back (and a `build.bat test` shortcut) would cover desktop item frames fully.
+- **"Bring back all desktop icons" in the tray** (S) – un-parks everything and refreshes the desktop: an
+  obvious panic button, even though F5 already does the same.
+- **Crash marker** (S) – remember that icons are parked; after an unexpected exit, the next start first puts
+  them back, then hides them again normally.
+- **Back up and export the configuration** (S) – keep the last few `config.ini` versions and support
+  exporting/importing a layout, with an automatic backup before upgrades.
+- **Incremental refresh** (M) – apply change notifications item by item instead of re-listing the folder,
+  and only lay out visible rows for folders with thousands of items.
+- **GPU composition** (L) – Direct2D/DirectComposition rendering for smoother scrolling and animation on
+  4K screens (the software canvas is fine today, but this would allow effects).
+- **Persistent icon positions without Stardock Fences** (S to test) – on a PC without Fences, check whether
+  `IFolderView::SelectAndPositionItems` works. If it does, icons put back on the desktop could keep their
+  spot across F5 and restarts. Parking should stay live-only: that is what makes it impossible to lose icons.
+- **Signed installer** (M) – a code-signing certificate, so SmartScreen does not warn about a downloaded
+  `DeskFramesSetup.exe`. The updater could then also require the signature (today it checks GitHub's SHA-256
+  digest and the version resource).
+- **Update channel for testers** (S) – optionally offer pre-releases (`/releases` instead of `/releases/latest`).

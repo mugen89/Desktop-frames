@@ -1,0 +1,91 @@
+// Minimal software compositor: premultiplied 32-bit BGRA surfaces, anti-aliased rounded
+// rectangles, image blits and text coverage masks (rendered with GDI grayscale AA).
+#pragma once
+#include "common.h"
+
+struct Image {
+    int w = 0, h = 0;
+    std::vector<uint32_t> px;          // premultiplied 0xAARRGGBB, top-down, stride = w
+    bool Empty() const { return w <= 0 || h <= 0; }
+};
+using ImagePtr = std::shared_ptr<const Image>;
+
+struct Mask {
+    int w = 0, h = 0;
+    std::vector<uint8_t> a;            // 8-bit coverage, stride = w
+    bool Empty() const { return w <= 0 || h <= 0; }
+};
+
+enum Corner : unsigned {
+    CornerTL = 1, CornerTR = 2, CornerBR = 4, CornerBL = 8,
+    CornerTop = CornerTL | CornerTR, CornerBottom = CornerBL | CornerBR, CornerAll = 15
+};
+
+// Premultiplied color from a COLORREF and an alpha 0..255
+uint32_t Premul(COLORREF c, int alpha);
+COLORREF MixColor(COLORREF a, COLORREF b, float t);   // t=0 -> a, t=1 -> b
+
+class Canvas {
+public:
+    Canvas() = default;
+    ~Canvas();
+    Canvas(const Canvas&) = delete;
+    Canvas& operator=(const Canvas&) = delete;
+
+    bool Resize(int w, int h);          // keeps capacity when shrinking moderately
+    int Width() const { return m_w; }
+    int Height() const { return m_h; }
+    HDC DC() const { return m_dc; }
+
+    void Clear(uint32_t value = 0);
+    void SetClip(const RECT& r);
+    void ResetClip();
+    RECT Clip() const { return m_clip; }
+
+    void FillRect(int x0, int y0, int x1, int y1, uint32_t c);
+    void FillRoundRect(int x0, int y0, int x1, int y1, float r, uint32_t c, unsigned corners = CornerAll);
+    void StrokeRoundRect(int x0, int y0, int x1, int y1, float r, uint32_t c, unsigned corners = CornerAll);
+    void DrawImage(const Image& img, int x, int y, int alpha = 255);
+    void DrawMask(const Mask& m, int x, int y, uint32_t c);
+    // Rounded rectangle whose (premultiplied) color is computed per pixel - for gradients.
+    void FillRoundRectFn(int x0, int y0, int x1, int y1, float r, const std::function<uint32_t(int x, int y)>& color);
+    Image Snapshot() const;             // copy of the current pixels
+
+private:
+    void Release();
+    HDC m_dc = nullptr;
+    HBITMAP m_bmp = nullptr;
+    HGDIOBJ m_old = nullptr;
+    uint32_t* m_px = nullptr;
+    int m_w = 0, m_h = 0;               // logical size
+    int m_capW = 0, m_capH = 0;         // allocated size (stride = m_capW)
+    RECT m_clip{};
+};
+
+// Renders text into coverage masks using a shared scratch DIB.
+class TextRenderer {
+public:
+    ~TextRenderer();
+    // layoutW: available width. maxH: max height (0 = unlimited). fmt: DrawText flags.
+    // Centered/right aligned text produces a mask of width layoutW, left aligned text is trimmed
+    // to the text extent. The mask includes a 1px transparent border (draw at x-1, y-1).
+    void Render(HFONT font, const std::wstring& text, int layoutW, int maxH, UINT fmt, Mask& out);
+    int TextWidth(HFONT font, const std::wstring& text);
+    int LineHeight(HFONT font);
+private:
+    bool Ensure(int w, int h);
+    HDC m_dc = nullptr;
+    HBITMAP m_bmp = nullptr;
+    HGDIOBJ m_oldBmp = nullptr;
+    uint32_t* m_px = nullptr;
+    int m_w = 0, m_h = 0;
+};
+
+// Conversions / processing
+bool ImageFromHBITMAP(HBITMAP hbm, Image& out, bool* hadAlpha = nullptr);
+bool ImageFromHICON(HICON hicon, Image& out);
+Image ResizeImage(const Image& src, int dw, int dh);
+Image FitImageSquare(const Image& src, int size);     // downscale to fit, center in size x size
+void  CompositeOver(Image& dst, const Image& src, int x, int y);
+void  MakeShadowMask(const Mask& src, Mask& dst);     // blurred copy grown by 1px on every side
+HBITMAP CreateHBITMAP(const Image& img);              // 32bpp top-down DIB section (premultiplied)

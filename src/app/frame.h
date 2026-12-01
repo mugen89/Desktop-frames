@@ -1,0 +1,371 @@
+// A frame: a translucent desktop panel that shows (and navigates) the contents of a folder - or, for a
+// desktop item frame, the desktop icons that were pulled into it (the desktop namespace filtered to the
+// frame's items; the files stay on the desktop and their desktop icons are hidden while the frame holds them).
+#pragma once
+#include "common.h"
+#include "canvas.h"
+#include "config.h"
+#include "shell.h"
+
+class FrameDropTarget;
+enum class Glyph;
+
+struct Item {
+    uint32_t uid = 0;
+    PidlPtr child;
+    std::wstring name, key, type;
+    std::wstring full;           // full parsing name (desktop item frames)
+    SFGAOF attrs = 0;
+    uint64_t size = 0;
+    bool hasSize = false;
+    FILETIME mtime{};
+
+    // visuals (created lazily, only for items that become visible)
+    enum IconState : uint8_t { IconNone, IconPending, IconReady, IconFailed };
+    ImagePtr icon;
+    IconState iconState = IconNone;
+    Mask label, labelShadow;
+    int labelKey = -1;           // layout width + view the label was rendered for
+    Mask sub[3];                 // secondary texts (tiles / details columns)
+    int64_t subKey = -1;
+
+    RECT rc{};                   // layout rect in content coordinates
+    bool selected = false;
+};
+
+class Frame {
+public:
+    explicit Frame(const FrameSettings& s);
+    ~Frame();
+    Frame(const Frame&) = delete;
+    Frame& operator=(const Frame&) = delete;
+
+    bool Create();
+    void Destroy();
+    HWND Hwnd() const { return m_hwnd; }
+    int Id() const { return m_s.id; }
+    const FrameSettings& Settings() const { return m_s; }
+    void ApplySettings(const FrameSettings& s);      // live update (handles folder change)
+    void SetVisible(bool visible);                   // all frames shown / hidden (tray)
+    bool IsShown() const { return m_visible && !m_tabHidden; }   // an inactive tab is never shown
+    bool NeedsFolder() const { return m_state == State::NeedsFolder; }
+    void Redraw() { Invalidate(); }
+    void SetRootFolder(const std::wstring& path);
+    void ResetIcons();
+    void Refresh();
+    void OnFontsChanged();                           // DPI / system font change
+    RECT WindowRect() const { return m_wr; }
+    RECT ReservedRect() const;                       // area kept free of desktop icons
+    std::wstring DisplayTitle() const { return TitleText(); }
+    void Zoom(int steps);                            // Ctrl+wheel: icon size / view ladder
+    void BeginTitleRename();                         // inline edit of the title
+
+    // Tabs. App manages the groups: every tab is a Frame with its own window and contents, and only the
+    // group's active tab is shown, in the group's place, with all the tabs in its title bar.
+    bool IsTabbed() const { return m_s.group != 0; }
+    int Group() const { return m_s.group; }
+    bool IsActiveTab() const { return m_s.group == 0 || m_s.activeTab; }
+    void SetTabState(int group, int tab, bool active);         // membership and position (no window changes)
+    void SetTabHidden(bool hidden);                             // shows / hides the window of a tab
+    void SetGeometry(const RECT& rect, bool collapsed, bool peek = false);   // the group's shared place
+    void ApplyLookFrom(const FrameSettings& s);                 // the group's shared look
+    bool IsPeeking() const { return m_peek; }
+    int PrevTabId() const { return m_prevTabId; }               // the tab shown before this one
+    void SetPrevTabId(int id) { m_prevTabId = id; }
+    const ImagePtr& TitleIcon() const { return m_titleIcon; }
+    std::wstring TipText() const;                               // what the title bar tooltip shows
+    int TabIdAt(POINT screenPt) const;                          // tab header under a point (frame id), 0 = none
+    void SetDropTab(int frameId);                               // drag & drop over a tab header (highlight)
+    void SetMergeHover(bool on);                                // another frame would be dropped in as a tab
+    void ContinueMoveFrom(POINT screenPt);                      // a tab pulled out of its group follows the mouse
+
+    // Desktop item frames
+    bool IsDesktopFrame() const { return m_s.kind == FrameKind::DesktopItems; }
+    bool IsItemsView() const;                        // a desktop item frame showing its items (not browsing a folder)
+    bool IsManualOrder() const { return IsItemsView() && m_s.sort == SortKey::Manual; }
+    // A new frame becomes a desktop item frame (taking in `take`, e.g. the icons it was drawn around).
+    void MakeDesktopFrame(const std::vector<std::wstring>& take = {});
+    void SetEnclosedItems(std::vector<std::wstring> names);    // desktop icons inside a newly drawn frame
+    bool HoldsItem(const std::wstring& folded) const;
+    // Membership only (App keeps items unique across frames). Inserted before `beforeFolded`, or at the end.
+    bool AddItem(const std::wstring& name, const std::wstring& beforeFolded = std::wstring());
+    bool RemoveItem(const std::wstring& folded);
+    bool RenameItem(const std::wstring& oldFolded, const std::wstring& newName);
+    void OnItemsChanged();                           // membership changed: re-list and save
+    void ExpectDroppedFiles(IDataObject* data);      // other files dropped on it: the shell puts them on the desktop
+    bool AdoptWindowOpen(ULONGLONG now) const { return now < m_adoptUntil; }
+    ULONGLONG AdoptWindowStart() const { return m_adoptStart; }
+    void ExtendAdoptWindow();                        // a new desktop item was just adopted
+    // Manual order: where a drop at a screen point goes (display position + marker in content coordinates);
+    // false when the point is not over the item area.
+    bool InsertSlotAt(POINT screenPt, int& index, RECT& mark) const;
+    void SetInsertMark(int index, const RECT& mark = RECT{});   // -1 = none
+    std::wstring ItemKeyAt(int index) const;          // folded name of the item shown at a position ("" = none)
+    void ArrangeItems(const std::vector<std::wstring>& names, int at);   // move own items to a position
+
+    // async results (UI thread)
+    void OnEnumResult(uint32_t navGen, HRESULT hr, std::vector<ItemInfo>& items);
+    void OnIconResult(uint32_t gen, uint32_t uid, ImagePtr img);
+    void OnTitleIconResult(uint32_t folderGen, ImagePtr img);
+    void OnInfoTipResult(uint32_t folderGen, uint32_t uid, const std::wstring& tip);
+
+    // drag & drop target support (used by FrameDropTarget)
+    bool AcceptsDrops() const { return m_state == State::Normal && m_folder; }
+    int DropIndexAt(POINT screenPt) const;          // item index that accepts drops, or -1 = background
+    HRESULT GetDropTarget(int index, ComPtr<IDropTarget>& out);
+    void SetDropHighlight(int index);               // -2 = none, -1 = background
+    void DragAutoScroll(POINT screenPt);
+    void OnDragEnterFrame();
+    void OnDragLeaveFrame();
+    bool IsDropOnSelf(int index) const { return m_dragSource && index < 0; }
+
+private:
+    enum class State { Loading, Normal, NeedsFolder, Missing };
+    enum class HitKind { None, Resize, Title, BtnBack, BtnCollapse, BtnMenu, BtnClose, Item, Empty, ScrollThumb, ScrollTrack, Header, Action, Tab };
+    struct Hit {
+        HitKind kind = HitKind::None;
+        int index = -1;   // item / action / header column
+        int edge = 0;     // WMSZ_* for resize
+        bool operator==(const Hit& o) const { return kind == o.kind && index == o.index && edge == o.edge; }
+        bool operator!=(const Hit& o) const { return !(*this == o); }
+    };
+    enum class Mode { None, PendingMove, Moving, Resizing, PendingItem, PendingRItem, PendingMarquee, Marquee, ScrollDrag, Button,
+                      PendingTabDrag, TabDrag };
+    struct Metrics {
+        int titleH = 26, edge = 5, radius = 7, pad = 6;
+        int icon = 48, cellW = 84, cellH = 90, lines = 2, gap = 4, iconTop = 6;
+        int rowH = 22, headerH = 0, colDate = 130, colSize = 76, colType = 120;
+        int lineH = 16;
+        bool grid = true;         // grid of cells vs. single-column rows
+        bool horizontal = false;  // icon left of the label (small icons / tiles / list / details)
+    };
+    struct Action { RECT rc{}; std::wstring text; int id = 0; bool primary = false; Mask mask; };
+    enum ActionId { ActBrowse = 1, ActDesktop, ActDocuments, ActDownloads, ActPictures, ActCancel, ActRetry, ActRemove, ActDesktopItems,
+                    ActKeepEnclosed };
+    struct TabSlot { int id = 0; RECT rc{}; bool active = false; Frame* frame = nullptr; };
+    struct TabMask { int id = 0; std::wstring text; int width = -1; Mask mask; };
+
+    static LRESULT CALLBACK WndProcThunk(HWND, UINT, WPARAM, LPARAM);
+    LRESULT WndProc(UINT msg, WPARAM wp, LPARAM lp);
+
+    // state / navigation
+    void InitFolder();
+    void BeginLoad(bool newFolder);
+    void NavigateTo(PidlPtr target, bool pushHistory);
+    void GoBack();
+    bool TryNavigateInto(int index);
+    void RegisterNotify();
+    void UnregisterNotify();
+    void SortItems();
+    void RebuildUidMap();
+    std::wstring TitleText() const;
+
+    // geometry / layout
+    void UpdateMetrics();
+    void Layout();
+    void LayoutActions();
+    RECT ViewRect() const;                 // scrollable item viewport (client coordinates)
+    RECT HeaderRect() const;
+    bool IsCollapsedNow() const { return m_s.collapsed && !m_peek; }
+    RECT TargetWindowRect() const;
+    void ApplyGeometry();
+    void ToggleCollapse();
+    void SetPeek(bool on);
+    int MaxScroll() const;
+    void ScrollTo(int y, bool smooth);
+    void EnsureVisible(int index);
+    bool ScrollbarRects(RECT& track, RECT& thumb) const;
+    void DetailsColumns(int left, int right, int x[5]) const;
+    void Snap(RECT& r, bool moving, int edge) const;
+
+    // rendering
+    void Invalidate();
+    void Render();
+    void RenderTitle(Canvas& c);
+    void RenderTabs(Canvas& c, uint32_t fg, COLORREF ink);
+    void RenderContent(Canvas& c);
+    void RenderItem(Canvas& c, Item& it, int index, int x, int y);
+    void RenderHeader(Canvas& c);
+    void RenderMessage(Canvas& c, const std::wstring& text, int y);
+    void EnsureLabel(Item& it, int width);
+    void EnsureSubText(Item& it, int w0, int w1, int w2);
+    void ClearTextCaches();
+    bool UseDarkText() const;
+    uint32_t TextColor(int alpha) const;
+    COLORREF LabelColor() const;
+    COLORREF TitleBg() const;
+    COLORREF TitleTextRgb() const;
+    uint32_t TitleTextColor() const;
+    bool TitleShown() const;                 // title band drawn right now (title mode / hover)
+    int IconSizeDip() const;
+    void RequestIcon(Item& it);
+    RECT ButtonRect(HitKind kind) const;
+    void DrawGlyph(Canvas& c, Glyph g, const RECT& rc, uint32_t color, bool isSmall = false);
+
+    // tabs
+    std::vector<TabSlot> TabSlots() const;           // tab headers in the title bar (client coordinates)
+    int TabSlotIndex(const std::vector<TabSlot>& slots, int frameId) const;
+    void DragTab(POINT pt);                          // Shift+drag: reorder, or pull the tab out of the group
+    void UpdateMergeTarget(POINT screenPt);          // moving: another frame under the mouse takes this one as tabs
+    void ClearMergeTarget();
+    void OnTitleChanged();                           // title text or icon changed (the group's tab strip too)
+    void AdoptMonitorDpi();                          // DPI of the monitor the frame's rectangle is on
+
+    // input
+    Hit HitTest(POINT pt) const;
+    int ItemAt(POINT client) const;
+    void OnMouseMove(POINT pt);
+    void OnLButtonDown(POINT pt, WPARAM keys);
+    void OnLButtonUp(POINT pt);
+    void OnLButtonDblClk(POINT pt);
+    void OnRButtonDown(POINT pt);
+    void OnRButtonUp(POINT pt);
+    void OnMouseWheel(int delta, WPARAM keys, POINT screenPt);
+    void OnKeyDown(WPARAM vk);
+    void OnTimer(UINT_PTR id);
+    void UpdateHot(const Hit& h);
+    void CancelMode();
+    void ActivateWindow();
+    void DoAction(int id);
+    void HandleButton(const Hit& h);
+    void OnViewChanged();
+    void OnSortChanged();
+    void OnAppearanceChanged();
+    void PickCustomColor();
+
+    // selection
+    void SelectOnly(int index);
+    void SelectAll(bool on);
+    void SelectRange(int a, int b, bool add);
+    void UpdateMarquee(POINT client);
+    std::vector<LPCITEMIDLIST> SelectedPidls() const;
+    std::vector<int> SelectedIndices() const;
+    int SelectionCount() const;
+    std::vector<std::wstring> SelectedItemNames() const;   // parsing names (desktop item frames)
+    void OpenAdoptWindow();                                // keep desktop items created in the next seconds
+    void PruneMissingItems(const std::unordered_set<std::wstring>& present);
+    IShellFolder* BackgroundFolder() const;                // where New / Paste / drops on the background go
+
+    // shell operations
+    void OpenSelection();
+    void OpenItem(int index);
+    void InvokeDefaultOnSelection();
+    void ShowContextMenu(POINT screen, bool onSelection);
+    void BuildFrameMenu(HMENU menu, ComPtr<IContextMenu>& cm, std::vector<HBITMAP>& bitmaps, bool hasFolder, bool shift);
+    void HandleMenuCommand(UINT cmd, IContextMenu* cm, POINT pt, bool itemMenu);
+    void InvokeShellCommand(IContextMenu* cm, UINT offset, POINT pt, bool itemMenu);
+    void InvokeOnSelection(const char* verb);
+    void InvokeOnBackground(const char* verb);
+    void InvokeVerb(IContextMenu* cm, const char* verb, DWORD mask);
+    void BeginRename(int index);
+    void EndRename(bool commit);
+    void BeginItemDrag(bool rightButton);
+    void OpenInExplorer();
+    void ChangeFolderInteractive();
+    void ShowTip(const std::wstring& text);
+    void HideTip();
+    void RequestInfoTip(int index);
+
+    friend class FrameDropTarget;
+    friend class FrameTest;      // scripted tests (not part of the app)
+    static LRESULT CALLBACK RenameEditProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+
+    // ---- data ----
+    HWND m_hwnd = nullptr;
+    FrameSettings m_s;
+    UINT m_dpi = 96;
+    Metrics m_m;
+    HFONT m_fontLabel = nullptr, m_fontLabelBold = nullptr, m_fontTitle = nullptr;   // owned by App's cache
+    int m_titleLineH = 16;
+    int m_zoomAccum = 0;
+    RECT m_wr{};                 // current window rect (collapsed => title bar only)
+    bool m_peek = false;
+    bool m_visible = true;
+    bool m_tabHidden = false;    // an inactive tab: its window stays hidden
+
+    // tabs
+    int m_pressTabId = 0;        // tab header pressed (a click shows that tab)
+    int m_dragTabId = 0;         // Shift+drag: the tab being moved
+    int m_dragTabGrabX = 0;      // where in its header it was grabbed (client x offset)
+    int m_dragTabX = 0;          // mouse x while dragging it (client)
+    int m_mergeTargetId = 0;     // moving: the frame this one would be added to as tabs
+    bool m_mergeHover = false;   // this frame would take a frame dropped on it as tabs
+    int m_dropTabId = 0;         // drag & drop over this tab header
+    int m_wheelAccum = 0;        // mouse wheel over the tab strip
+    int m_prevTabId = 0;         // closing this tab goes back to that one (like a browser)
+    std::vector<TabMask> m_tabMasks;
+
+    // desktop item frames
+    std::vector<std::wstring> m_enclosed;   // a new frame drawn around desktop icons: those icons
+    int m_insertMark = -1;                  // manual order: drop position marker
+    RECT m_insertRc{};                      // marker, content coordinates
+
+    State m_state = State::Loading;
+    PidlPtr m_root, m_cur;
+    std::vector<PidlPtr> m_history;
+    ComPtr<IShellFolder> m_folder;
+    ComPtr<IShellFolder> m_deskDir;          // desktop item frames: the user's Desktop folder (file system)
+    std::unordered_map<std::wstring, ULONGLONG> m_missingSince;   // items not found on the desktop (folded name)
+    ULONGLONG m_adoptStart = 0, m_adoptUntil = 0;
+    std::wstring m_curName, m_curPath;
+    ImagePtr m_titleIcon;
+    uint32_t m_navGen = 0;       // bumps on every (re)load
+    uint32_t m_folderGen = 0;    // bumps when the displayed folder changes
+    std::shared_ptr<std::atomic<uint32_t>> m_token;   // icon generation, checked by workers
+    ULONG m_notifyId = 0;
+    bool m_loading = false;
+    bool m_showLoading = false;
+
+    std::vector<std::unique_ptr<Item>> m_items;
+    std::unordered_map<uint32_t, Item*> m_byUid;
+    uint32_t m_nextUid = 1;
+    int m_anchor = -1, m_focus = -1;
+    int m_cols = 1;
+    int m_contentH = 0;
+    int m_scroll = 0, m_scrollTarget = 0;
+    std::vector<Action> m_actions;
+
+    Hit m_hot, m_press;
+    Mode m_mode = Mode::None;
+    POINT m_downPt{}, m_downScreen{};
+    RECT m_downRect{};
+    int m_downScroll = 0;
+    int m_resizeEdge = 0;
+    int m_pressedItem = -1;
+    bool m_deferSelect = false;
+    RECT m_marquee{};            // content coordinates
+    std::vector<uint8_t> m_marqueeBase;
+    bool m_marqueeToggle = false;
+    bool m_tracking = false;
+    bool m_mouseInside = false;
+    bool m_active = false;
+    bool m_menuOpen = false;
+    int m_dropHighlight = -2;
+    bool m_dragSource = false;
+    bool m_dragOver = false;
+    FrameDropTarget* m_drop = nullptr;
+
+    HWND m_tip = nullptr;
+    bool m_tipShown = false;
+    std::wstring m_tipText;
+
+    HWND m_renameEdit = nullptr;
+    bool m_renameTitle = false;  // the edit renames the frame (title), not an item
+    uint32_t m_renameUid = 0;
+    uint32_t m_renameSession = 0;
+    std::wstring m_renameOriginal;
+    HFONT m_renameFont = nullptr;
+
+    ComPtr<IContextMenu2> m_cm2;
+    ComPtr<IContextMenu3> m_cm3;
+
+    Canvas m_canvas;
+    Mask m_titleMask;
+    std::wstring m_titleMaskText;
+    int m_titleMaskW = -1;
+    Mask m_msgMask;
+    std::wstring m_msgText;
+    int m_msgW = -1;
+    Mask m_headerMasks[4];
+    int m_headerW[4] = {-1, -1, -1, -1};
+};

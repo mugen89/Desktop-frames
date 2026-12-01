@@ -1,0 +1,7 @@
+# Text files are stored with LF and checked out with the platform's line endings;
+# batch files always get CRLF (cmd.exe can misread labels in LF-only batch files).
+* text=auto
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ico binary
+*.png binary

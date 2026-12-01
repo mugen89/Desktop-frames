@@ -1,0 +1,203 @@
+// Application controller: owns frames, settings, worker pool, tray icon and desktop integration.
+#pragma once
+#include "common.h"
+#include "canvas.h"
+#include "config.h"
+#include "worker.h"
+#include "desktop.h"
+#include "desktopicons.h"
+
+class Frame;
+namespace update { enum class Change; }
+
+// Per-DPI font set shared by all frames on monitors with that DPI.
+struct FontSet {
+    UINT dpi = 96;
+    HFONT label = nullptr;        // desktop icon label font
+    HFONT bold = nullptr;         // semibold variant (titles, tile names)
+    HFONT glyph = nullptr;        // icon font for title bar buttons
+    HFONT glyphSmall = nullptr;   // smaller icon font (sort arrows)
+    int lineH = 16;               // label line height in pixels
+    std::unordered_map<uint32_t, Mask> glyphs;
+    FontSet() = default;
+    FontSet(const FontSet&) = delete;
+    FontSet& operator=(const FontSet&) = delete;
+    ~FontSet();
+    const Mask& GlyphMask(wchar_t ch, bool isSmall);
+};
+
+// A cached grayscale-antialiased font (for frame rendering) and its line height.
+struct FontInfo {
+    HFONT font = nullptr;
+    int lineH = 16;
+};
+
+// Title bar glyphs (Segoe MDL2 Assets, with plain-text fallbacks)
+enum class Glyph { Back, Collapse, Expand, More, Close, SortUp, SortDown };
+
+struct ColorPreset { const wchar_t* name; COLORREF color; };
+extern const ColorPreset kColorPresets[];
+extern const int kColorPresetCount;
+
+class App {
+public:
+    static App& Get();
+
+    bool Init(HINSTANCE inst);
+    int Run();
+    void Shutdown();
+
+    HINSTANCE Inst() const { return m_inst; }
+    HWND Controller() const { return m_ctrl; }
+    FontSet& Fonts(UINT dpi);
+    // Font cache for frame text. face empty = desktop icon font; heightPx < 0 = character height.
+    const FontInfo& GetFont(const std::wstring& face, int heightPx, int weight);
+    LOGFONTW IconTitleFont(UINT dpi) const;
+    bool HasGlyphFont() const { return m_glyphFont; }
+    wchar_t GlyphChar(Glyph g) const;
+    TextRenderer& Text() { return m_text; }
+    WorkerPool& Workers() { return m_workers; }
+    GlobalSettings& Global() { return m_cfg.global; }
+    COLORREF* CustomColors() { return m_customColors; }
+
+    // Global options that need more than a flag flip
+    void SetDrawToCreate(bool on);
+    void SetPushIcons(bool on);
+    void SetAutoUpdate(bool on);                     // daily update check (Settings → About)
+
+    // Desktop integration / z-order
+    HWND DesktopHost();
+    bool IsOwnWindow(HWND h) const;
+    bool ZOrderAllowed() const { return m_allowZ; }
+    void EnsureZOrder();
+    void PlaceAboveDesktop(HWND hwnd);
+    void RaiseAmongFrames(HWND hwnd);
+
+    // Frames
+    Frame* FindFrame(int id) const;
+    const std::vector<std::unique_ptr<Frame>>& Frames() const { return m_frames; }
+    Frame* CreateFrame(const RECT& rc, const std::wstring& folder, FrameKind kind = FrameKind::Folder);
+    void RemoveFrame(Frame* f, bool confirm);        // one frame - or one tab of a tabbed frame
+    void RemoveGroup(Frame* f, bool confirm);        // a tabbed frame with all its tabs
+    void CloseFromTitleBar(Frame* f);                // the × button (a tabbed frame asks: this tab or all)
+    void NewFrameInteractive(HWND owner);
+    void NewDesktopFrame();                          // an empty desktop item frame (named right away)
+    // Applies a settings change to one frame (id) or to every frame (id == 0) and saves.
+    void UpdateFrames(int id, const std::function<void(FrameSettings&)>& change);
+    void SetFramesVisible(bool visible);
+    std::vector<RECT> FrameRects(const Frame* except) const;
+    void SaveSoon();
+    void SaveNow();
+    void OpenSettings(int frameId, int page = -1);   // modern settings window (frameId 0 = all frames)
+    void OnFramesChanged();                          // frame added/removed/renamed (settings window list)
+
+    // Tabs. A frame dropped onto another one (by its title bar) becomes a tab there, like in Fences: the
+    // tabs of a group share one place, size, state and look; only the active tab's window is shown.
+    std::vector<Frame*> GroupMembers(int group) const;   // in tab order
+    Frame* ActiveTab(int group) const;
+    void SwitchTab(Frame* to);                       // show another tab of its group
+    void SwitchTabBy(Frame* from, int delta, bool wrap = false);   // next / previous tab
+    void MergeInto(Frame* src, Frame* dst);          // src (and all its tabs) become tabs of dst's frame
+    void TearOffTab(Frame* tab, POINT cursor, int grabX);   // pulled out of the title bar: own frame, follows the mouse
+    void DetachTab(Frame* tab);                      // the tab becomes a frame of its own next to the group
+    void MoveTab(Frame* tab, int index);             // another position in the tab strip
+    Frame* NewTab(Frame* host);                      // an empty tab that asks for a folder or desktop icons
+    // The frame a frame being moved would join when dropped at this point (topmost shown frame under it).
+    Frame* MergeTargetAt(POINT screenPt, const Frame* moving) const;
+    void OnFrameGeometryChanged(Frame* f);           // moved / resized / collapsed: its tabs follow
+    void OnFrameLookChanged(Frame* f);               // appearance / title bar changed: its tabs follow
+    void RefreshTabStrip(int group);                 // a tab's title or icon changed: redraw the strip
+
+    // Desktop icons
+    // Debounced pass over the desktop icons: park the icons that frames hold, put stray parked icons back,
+    // and (option) move other icons out from under frames.
+    void RequestIconSync(UINT delayMs = 700);
+    void SaveIconLayout(HWND owner);
+    void RestoreIconLayout(HWND owner);
+    static std::wstring IconLayoutFile();
+
+    // Desktop item frames. An item (parsing name) belongs to at most one frame.
+    // Take in (moves between frames); `at` = position among the icons the frame shows (-1 = at the end).
+    void AssignDesktopItems(Frame* to, const std::vector<std::wstring>& names, int at = -1);
+    void ReleaseDesktopItems(Frame* from, std::vector<std::wstring> names, const POINT* at);   // back on the desktop
+    void OnDesktopItemRenamed(const std::wstring& oldName, const std::wstring& newName);
+    void OnDesktopItemCreated(const std::wstring& name);   // adopted by a frame that is expecting new items
+    void OnDesktopItemsChanged();                           // some frame's items changed
+    // Folded names of all items held by frames. Worker jobs read it when they run (under the icon lock),
+    // so an icon released a moment ago is never parked again by a job that was queued earlier.
+    std::shared_ptr<const deskicons::KeySet> ManagedSnapshot();
+
+private:
+    App() = default;
+    static LRESULT CALLBACK CtrlProc(HWND, UINT, WPARAM, LPARAM);
+    static void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
+    static void CALLBACK DeskListEventProc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
+    LRESULT OnCtrlMessage(UINT msg, WPARAM wp, LPARAM lp);
+    void AddTrayIcon();
+    enum class Balloon { None, Welcome, Updated, UpdateAvailable };
+    void ShowBalloon(Balloon kind, const std::wstring& title, const std::wstring& text);
+    void ShowTrayMenu(POINT pt);
+    void OnUpdateChanged(update::Change change);     // updater state (settings page, tray, exit for the setup)
+    bool UpdateCheckDue() const;
+    void RefreshDesktopWindows();
+    void OnDeskDrag(WPARAM phase, POINT pt);
+    void OnFontsChanged();
+    RECT DefaultFrameRect() const;
+    bool CheckGlyphFont();
+    bool IsAboveDesktop(HWND hwnd, HWND host) const;
+    bool IsFrameWindow(HWND h) const;
+    void RegisterDesktopNotify();
+    void SyncIconsNow();
+    void SettleIcons(bool afterRelease = false);     // watch held icons for a few seconds after the desktop changed
+    void HookDesktopList();                          // refresh detection: the desktop list view re-adds its icons
+    std::vector<RECT> VisibleFrameRects() const;
+    std::vector<RECT> OtherDesktopWindows();         // other desktop-level windows (fences, widgets)
+    void UpdateManagedSnapshot();
+    void PostRelease(std::vector<deskicons::Group> groups);
+    void ReleaseAllForExit();
+    // Takes a tab out of its group: the group shows its next tab if `f` was the one shown, and a group
+    // left with one tab becomes a plain frame. `f`'s window is left to the caller (shown or removed).
+    void DetachFromGroup(Frame* f);
+    void PlaceBelow(HWND h, HWND ref);               // z-order: directly below another window
+    void FindEnclosedIcons(int frameId, RECT drawn); // icons a newly drawn frame was drawn around
+
+    friend class AppTest;                            // scripted tests (not part of the app)
+
+    HINSTANCE m_inst = nullptr;
+    HWND m_ctrl = nullptr;
+    UINT m_msgTaskbarCreated = 0;
+    Config m_cfg;
+    std::vector<std::unique_ptr<Frame>> m_frames;
+    std::unordered_map<UINT, std::unique_ptr<FontSet>> m_fonts;
+    std::unordered_map<std::wstring, FontInfo> m_fontCache;
+    ULONG m_desktopNotify = 0;
+    TextRenderer m_text;
+    WorkerPool m_workers;
+    DesktopWindows m_desk;
+    DesktopGesture m_gesture;
+    DragOverlay m_overlay;
+    POINT m_dragStart{};
+    HWINEVENTHOOK m_fgHook = nullptr;
+    HWINEVENTHOOK m_listHook = nullptr;
+    HWND m_hookedList = nullptr;
+    std::mutex m_managedLock;
+    std::shared_ptr<const deskicons::KeySet> m_managed = std::make_shared<deskicons::KeySet>();
+    bool m_desktopFramesUsed = false;   // this session had desktop item frames (stray parked icons are possible)
+    bool m_syncBusy = false, m_syncAgain = false;
+    ULONGLONG m_syncFirstAsked = 0;     // pending sync: when it was first requested (bounded debounce)
+    int m_moveStreak = 0;               // consecutive syncs that had to move icons (re-checked, capped)
+    std::atomic<ULONGLONG> m_settleUntil{0};   // watch held icons closely until then (after desktop changes)
+    std::atomic<bool> m_settling{false};
+    std::atomic<bool> m_stopping{false};
+    int m_zTicks = 0;
+    HICON m_trayIcon = nullptr;
+    Balloon m_balloon = Balloon::None;  // the tray notification being shown (what a click on it does)
+    bool m_updateCacheCleaned = false;
+    COLORREF m_customColors[16] = {};
+    bool m_glyphFont = false;
+    bool m_framesVisible = true;
+    bool m_ready = false;
+    bool m_shuttingDown = false;
+    bool m_inZOrder = false;
+    bool m_allowZ = false;
+};

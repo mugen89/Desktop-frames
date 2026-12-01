@@ -1,0 +1,45 @@
+@echo off
+rem ===========================================================================
+rem  Builds the scripted test drivers: the DeskFrames app sources (without main.cpp) + one driver each.
+rem
+rem  build\test\tabs_test.exe <empty work folder> [tabs|icons|all]
+rem    tabs  (default) tab groups, merging, switching, reordering, tear-off, persistence - frames only,
+rem          in an isolated config; nothing on the desktop changes.
+rem    icons / all  also manual order and "draw a frame around icons": creates test files on the real
+rem          desktop and hides/shows their icons (deleted and put back at the end). Back up the icon
+rem          layout first:  build\bin\DeskFrames.exe /icons-save <file>
+rem    Mouse input is sent to the frame windows as messages; the real mouse pointer never moves.
+rem
+rem  build\test\update_test.exe <empty work folder> [local|online|all]
+rem    local (default) update check, download and verification against a test server on 127.0.0.1
+rem          (reads build\DeskFramesSetup.exe and build\bin\DeskFrames.exe: run build.bat first).
+rem    online / all  also asks the real GitHub API. No setup is ever started.
+rem ===========================================================================
+setlocal EnableExtensions
+cd /d "%~dp0.."
+set "ROOT=%CD%"
+if defined VCToolsInstallDir goto :haveenv
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+set "VSINSTALL="
+for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+if not defined VSINSTALL ( echo [error] No Visual Studio with the C++ x64 toolset was found. & exit /b 1 )
+call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" >nul
+:haveenv
+set "OUT=%ROOT%\build\test"
+set "OBJ=%OUT%\obj"
+if not exist "%OBJ%\app" mkdir "%OBJ%\app"
+if not exist "%OBJ%\tests" mkdir "%OBJ%\tests"
+del /q "%OBJ%\*.obj" "%OBJ%\app\*.obj" "%OBJ%\tests\*.obj" 2>nul
+set "CFLAGS=/nologo /std:c++20 /utf-8 /W4 /permissive- /EHsc /MP /DUNICODE /D_UNICODE /DNOMINMAX /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /I src\common /I src\app /O2 /MT /DNDEBUG"
+set "LIBS=user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib comctl32.lib comdlg32.lib shlwapi.lib advapi32.lib uuid.lib propsys.lib shcore.lib dwmapi.lib windowscodecs.lib winhttp.lib bcrypt.lib version.lib ws2_32.lib"
+set "SRCS="
+for %%f in (src\app\*.cpp) do if /i not "%%~nxf"=="main.cpp" call set "SRCS=%%SRCS%% "%%f""
+rc /nologo /I src\common /I res /fo "%OBJ%\app.res" src\app\app.rc || exit /b 1
+cl %CFLAGS% /Fo"%OBJ%\app\\" /c %SRCS% || exit /b 1
+cl %CFLAGS% /Fo"%OBJ%\tests\\" /c tests\tabs_test.cpp tests\update_test.cpp || exit /b 1
+set "LFLAGS=/nologo /SUBSYSTEM:CONSOLE /MANIFEST:EMBED /MANIFESTINPUT:src\app\app.manifest"
+link %LFLAGS% /OUT:"%OUT%\tabs_test.exe" "%OBJ%\app\*.obj" "%OBJ%\tests\tabs_test.obj" "%OBJ%\app.res" %LIBS% || exit /b 1
+link %LFLAGS% /OUT:"%OUT%\update_test.exe" "%OBJ%\app\*.obj" "%OBJ%\tests\update_test.obj" "%OBJ%\app.res" %LIBS% || exit /b 1
+echo.
+echo Built %OUT%\tabs_test.exe
+echo Built %OUT%\update_test.exe

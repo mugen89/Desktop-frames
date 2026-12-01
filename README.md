@@ -1,0 +1,269 @@
+# DeskFrames
+
+A lightweight, native C++ alternative to Stardock Fences: translucent frames on the Windows desktop
+that show — and let you browse — the contents of a folder (*folder frames*, like folder portals), or
+hold icons you pull in from the desktop (*desktop item frames*, like regular fences).
+
+**Download:** the latest `DeskFramesSetup.exe` is on the [Releases page](https://github.com/mugen89/Desktop-frames/releases).
+Windows 10 or 11, 64-bit; no administrator rights needed.
+
+- **Folder frames** – each frame shows a folder with real shell icons, thumbnails and shortcut arrows.
+- **Desktop item frames** – drag icons from the desktop into a frame and they live there; drag them back
+  out (or right-click → *Put back on the desktop*) to return them. The files never move: they stay in your
+  Desktop folder, the frame just shows them (as if it were a folder) and their icons are hidden from the
+  desktop while the frame holds them. Files dropped from other folders land on the desktop and stay in the
+  frame; so do files you create there with *New* or *Paste*. Renames are followed.
+- **Draw a frame around icons** – like Stardock Fences: right-drag a rectangle around desktop icons, and the
+  new frame offers *Keep these N icons here* – one click and they are in it.
+- **Arrange icons by hand** – desktop item frames keep their icons in the order you put them (*Sort by →
+  Manual*, the default for new ones): icons dropped into a frame land where you drop them (a blue marker
+  shows where), and dragging icons inside the frame rearranges them.
+- **Tabs** – drag a frame by its title bar onto another frame and drop it (*Drop to add as a tab*): they become
+  tabs of one frame, like Fences 6 tabs. Folder frames and desktop item frames can be mixed. Click a tab (or
+  turn the mouse wheel over the tabs, or `Ctrl+Tab`) to switch; `Shift`+drag a tab to move it along the title
+  bar, or pull it out to make it a frame of its own again.
+- **× to remove a frame** – the close button at the right of the title bar (it asks first; a desktop item
+  frame gives its icons back to the desktop, where the frame was).
+- **Navigate inside the frame** – double-click a folder (or a shortcut to a folder) to open it in place;
+  go back with the **↑** title-bar button, `Backspace`, `Alt+←` or the mouse back button.
+- **Draw new frames** – right-click and drag on an empty part of the desktop, release, and pick a folder
+  — or *Desktop icons* for a desktop item frame. A plain right-click still opens the normal desktop menu.
+- **Views** – icons from 16 to 256 px, Small icons, List, Details (sortable columns) and Tiles.
+  Sort by name, date, type or size; folders first.
+- **Zoom** – hold `Ctrl` and turn the mouse wheel over a frame (or `Ctrl` `+` / `-`, `Ctrl+0` to reset):
+  icons grow and shrink step by step, and below the smallest icon size the frame switches to
+  Small icons → List → Details.
+- **Looks** – color presets or any color (hue / saturation / brightness sliders), opacity, background blur,
+  corner radius, border; title bar always / on mouse-over / never, with its own font, size, weight,
+  alignment and colors; label font, size, color, shadow and lines per name; compact / normal / wide spacing.
+- **Keeps desktop icons visible** – like Stardock Fences, desktop icons that end up under a frame are
+  moved to the nearest free spot (never under another frame or another desktop widget).
+  The layout from before DeskFrames first moved anything is kept, and *Desktop & behavior →
+  Desktop icon layout* can save and restore positions at any time.
+- **Collapse** – double-click the title bar (or use the chevron) to roll a frame up; collapsed frames
+  peek open while you hover over them.
+- **Works like Explorer** – the full Explorer context menu, drag & drop in and out, rename (`F2`),
+  delete, cut/copy/paste, properties, info tips; frames refresh automatically when files change.
+- **Desktop-friendly** – frames stay on the desktop layer (behind your windows) and stay visible on
+  *Show desktop* (Win+D); move by the title bar and resize from any edge, with snapping.
+- **Updates** – *Settings → About → Check for updates* (and, unless you turn it off, once a day by itself)
+  looks for a newer release on GitHub. *Update now* downloads it, checks it and installs it; DeskFrames
+  restarts with your frames and settings.
+- **Small** – one ~0.9 MB executable, pure Win32 + a tiny software renderer; no runtimes needed.
+
+## Install / uninstall
+
+Run `DeskFramesSetup.exe` (from the [Releases page](https://github.com/mugen89/Desktop-frames/releases), or
+`build\DeskFramesSetup.exe` after building). The wizard asks where to install (default
+`%LOCALAPPDATA%\Programs\DeskFrames`, no admin rights needed) and whether to create shortcuts and start
+DeskFrames with Windows. Installing a newer build over an existing one upgrades it in place (the running
+app is closed automatically and your frames are kept).
+
+To uninstall, run **`Uninstall.exe` in the install folder**, or use **Settings → Apps & features →
+DeskFrames → Uninstall** (it runs the same program). Its first page has a check box **Also delete my frames
+layout and settings**: leave it off to keep them for a later reinstall, tick it to remove
+`%LOCALAPPDATA%\DeskFrames` as well. The folders and files your frames show are never touched; icons held by
+desktop item frames are put back on the desktop when DeskFrames closes. Downloaded updates
+(`%TEMP%\DeskFrames-update`) are always removed.
+
+Setup switches (handy while iterating):
+
+| Command | Effect |
+| --- | --- |
+| `DeskFramesSetup.exe /S` | silent install (or upgrade) with default options |
+| `/dir="D:\Tools\DeskFrames"` | install location |
+| `/nodesktop` `/nostartmenu` `/noautostart` | skip a shortcut / autostart |
+| `/launch` | start DeskFrames after a silent install or an update |
+| `DeskFramesSetup.exe /update /launch` | update the installed copy in its folder with its current options, showing only the progress (what *Update now* runs) |
+| `Uninstall.exe /S` | silent uninstall (keeps settings) |
+| `Uninstall.exe /S /purge` | silent uninstall and delete settings |
+
+## Updates
+
+DeskFrames updates itself from this repository's
+[GitHub releases](https://github.com/mugen89/Desktop-frames/releases):
+
+- **Checking** – *Settings → About → Check for updates*, and automatically once a day while DeskFrames runs
+  (*Check for updates automatically*, on by default). A check asks the GitHub API for the latest release and
+  compares its tag (`v1.3.0`) with the running version. Nothing else is sent – no IDs, no settings; the request
+  only carries `User-Agent: DeskFrames/<version>`. A new version found by the daily check shows a notification
+  once, and the tray menu gets *Update to version …*.
+- **Installing** – *Update now* downloads the release's `DeskFramesSetup.exe` to `%TEMP%\DeskFrames-update`
+  and checks it: the size and the SHA-256 checksum GitHub publishes for the file, and that its version
+  information says *DeskFrames Setup* and a newer version. Then it starts the setup with `/update /launch` and
+  closes DeskFrames; the setup installs over the existing copy (same folder, shortcuts and autostart), shows
+  its progress and starts the new version. If the update fails, the old version starts again. A protected
+  install folder (such as Program Files) asks for administrator rights.
+- *Release page* opens the release on GitHub; the release notes are shown in the settings window.
+
+### Publishing a release
+
+1. Raise the version in `src\common\product.h` (`DF_VER_*`, `DF_VERSION_RC`, `DF_VERSION_STR_A`) and run
+   `build.bat`.
+2. Commit and push.
+3. Create a GitHub release whose tag is `v` + the version (e.g. `v1.3.0`) and attach
+   `build\DeskFramesSetup.exe` under exactly that name. Either run
+   `powershell -ExecutionPolicy Bypass -File tools\release.ps1` (builds, checks that the setup's version
+   matches `product.h` and that your commits are pushed, then runs `gh release create` with generated notes;
+   `-NotesFile notes.md` for your own notes, `-Draft` to review it on GitHub first), or by hand:
+   `gh release create v1.3.0 build\DeskFramesSetup.exe --title "DeskFrames 1.3.0" --generate-notes`.
+
+Installed copies see the new release on their next check. Drafts and pre-releases are ignored.
+
+## Using it
+
+| Action | How |
+| --- | --- |
+| New frame | right-drag on empty desktop, or tray icon → *New frame…* |
+| New desktop item frame | right-drag on empty desktop → *Desktop icons*, or tray icon / frame menu → *New desktop items frame* |
+| Put icons into a desktop item frame | drag them from the desktop onto the frame (several at once work too) – or draw a new frame around them |
+| Take icons out again | drag them onto an empty spot of the desktop, or right-click → *Put back on the desktop* (frame menu: *Put all icons back on the desktop*) |
+| Arrange icons in a desktop item frame | drag them inside the frame (*Sort by → Manual*) |
+| Make tabs | drag a frame by its title bar (or by a tab) onto another frame and drop it |
+| Switch tabs | click a tab, mouse wheel over the tabs, `Ctrl+Tab` / `Ctrl+Shift+Tab` |
+| Reorder / pull out a tab | `Shift`+drag the tab along the title bar / away from it; or right-click the tab → *Move tab left / right*, *Move tab to its own frame* |
+| New tab | frame menu → *New tab* (it asks for a folder or desktop icons, like a new frame) |
+| Remove a tab | right-click the tab → *Remove tab*; the **×** asks whether to remove the tab or the whole frame |
+| Rename a frame | `F2` with nothing selected, or frame menu → *Rename frame…* |
+| Remove a frame | the **×** at the right of the title bar, or frame menu → *Remove frame* |
+| Open item / folder | double-click (folders open inside the frame) |
+| Back | ↑ button, `Backspace`, `Alt+←`, mouse back button |
+| Frame options | right-click the frame background or title bar, or the **…** button |
+| Zoom | `Ctrl` + mouse wheel over a frame, `Ctrl` `+` / `-`, `Ctrl+0` resets |
+| Collapse / expand | double-click the title bar, or the chevron button |
+| Move / resize | drag the title bar / any edge or corner (tray → *Lock frames* to prevent) |
+| Settings | right-click a frame → *Frame settings…*, or tray icon → *Settings…* |
+| Select | click, `Ctrl`/`Shift`+click, drag a rectangle, `Ctrl+A`, arrow keys |
+| File operations | `Enter`, `F2`, `Delete` (`Shift+Delete` permanently), `Ctrl+C/X/V`, `Alt+Enter`, `F5` |
+
+The settings window has a page per topic. **Appearance**, **Title bar**, **Icons & text** and
+**Folder** apply to the frame picked at the top (or to *All frames* at once); every change shows live.
+For a desktop item frame the **Folder** page shows how many icons it holds and can put them all back.
+**Desktop & behavior** holds the global options: lock, snapping, hover-to-expand, the right-drag
+gesture, keeping icons out from under frames, icon layout backup and start with Windows.
+**About** shows the version, the project page, the settings file and **Updates**.
+The notification-area (tray) icon has the most used global options and *Exit*.
+
+> If Stardock Fences is still running, both programs react to right-drags on the desktop. Turn off one
+> of them (DeskFrames: tray → *Draw frames by right-dragging on the desktop*). Don't pull icons that sit
+> inside a Stardock fence into a desktop item frame: Fences keeps moving its icons back.
+
+### Tabs
+
+Every tab is a frame of its own – its folder (or desktop icons), title, view, sorting and zoom stay its own –
+but the tabs of one frame share its place, size, roll-up state and look (*Appearance* and *Title bar*
+settings: changing them for one tab changes them for all). Only the tab you see has a window; the others
+keep their contents loaded, so switching is instant.
+
+- A frame dropped onto another one becomes the tab you see, in the other frame's place and with its look. A
+  tabbed frame dropped onto another frame brings all its tabs along.
+- While you drag a frame over another one, the frame you drag turns see-through, the other one gets a blue
+  outline, and a tip says *Drop to add as a tab*. Drop it anywhere else and it is just moved.
+- Plain dragging on a tab moves the whole frame (as in Fences); `Shift`+drag moves only that tab.
+- Drag icons or files onto a tab header to put them into that tab; hold them over a tab header for a moment
+  and that tab opens.
+- Removing the tab you see shows the one you saw before it. A frame left with one tab is a plain frame again.
+- Desktop icons in tabs you don't see stay hidden from the desktop, like the ones in the tab you see.
+
+### How desktop item frames hide icons
+
+Windows has no supported way for another program to hide one desktop icon. DeskFrames therefore *parks*
+the icons that a frame holds just outside the visible desktop (to the right of the last monitor). Explorer
+does not store that position, which is what keeps this safe:
+
+- **Nothing can get lost.** If DeskFrames is closed, its frames' icons are put back on the desktop where the
+  frames were. If it ever stops unexpectedly, press **F5** on the desktop (or sign out and in): every icon
+  comes back.
+- **Desktop refreshes.** A refresh (F5, Explorer restarting, and on some systems every new file on the
+  desktop) shows parked icons again for a moment; DeskFrames notices (it watches the desktop icon list) and
+  hides them again within a fraction of a second.
+- **No file is ever moved, renamed or changed** to hide it. Files dropped onto a desktop item frame from
+  *other* folders are moved or copied to the desktop exactly as if they had been dropped on the desktop.
+
+## Building
+
+Requirements: Windows 10/11 and Visual Studio 2019 or 2022 with **Desktop development with C++**
+(MSVC + Windows 10/11 SDK). No other tools are needed.
+
+```
+build.bat            Release build
+build.bat debug      Debug build
+```
+
+Output:
+
+- `build\bin\DeskFrames.exe` – the application
+- `build\DeskFramesSetup.exe` – the installer (it embeds `DeskFrames.exe` and doubles as the uninstaller)
+
+The version number lives in `src\common\product.h` (`DF_VERSION_*`); bump it for each release so
+*Apps & features* shows the right version.
+
+Tests: `tests\build_tests.bat` builds two scripted test drivers (the app sources with a driver instead of
+`main.cpp`) in `build\test`:
+
+- `tabs_test.exe <empty folder>` checks tabs in an isolated configuration without touching the desktop;
+  `tabs_test.exe <empty folder> all` also checks manual order and drawing around icons with temporary files on
+  the real desktop (back up the icon layout first with `DeskFrames.exe /icons-save <file>`).
+- `update_test.exe <empty folder>` checks the updater against a small test server on 127.0.0.1: version and
+  JSON parsing, redirects, error answers, checksum / size / version-resource checks, cancelling (run
+  `build.bat` first; it serves the built setup). `online` also asks the real GitHub API; `ui` saves pictures of
+  *Settings → About* in each update state. No setup is ever started.
+
+## Command line (DeskFrames.exe)
+
+| Switch | Effect |
+| --- | --- |
+| *(none)* | start; if already running, show the frames |
+| `/exit` | ask a running instance to save and exit |
+| `/settings` | open the settings window (starting DeskFrames again while it runs does the same) |
+| `/config <file>` | use another settings file (testing, portable use); such an instance runs separately from the normal one, and `/exit` or `/settings` with the same `/config` address it |
+| `/icons-save <file>` | save the desktop icon positions to a file, then exit |
+| `/icons-restore <file>` | move the desktop icons back to the positions in a file, then exit |
+| `/log` | write diagnostics to `%TEMP%\DeskFrames.log` |
+
+## Files
+
+- Settings: `%LOCALAPPDATA%\DeskFrames\config.ini` (UTF-8, human-readable; written atomically). A desktop
+  item frame has `Kind=desktop` and one `Item=<full path or ::{CLSID}>` line per icon it holds (in their
+  manual order; `SortBy=manual`). The tabs of a frame share a `Group=<id>`, with `Tab=<position>` and
+  `ActiveTab=1` on the tab that is shown.
+  `[General]` also keeps the update state: `CheckForUpdates`, `LastUpdateCheck` (seconds since 1970),
+  `UpdateNotified` (newest version announced) and `LastVersion` (shows *DeskFrames was updated* once).
+- Desktop icon layouts (same folder): `desktop-icons.txt` (*Save* in settings) and
+  `desktop-icons-before-deskframes.txt` (written once, before DeskFrames moves an icon for the first time)
+- Downloaded updates: `%TEMP%\DeskFrames-update` (cleared at the next start and by the uninstaller).
+- Registry (current user only): `Software\DeskFrames`, the *Apps & features* entry, and the
+  `Run` value when *Start with Windows* is on.
+
+## Source layout
+
+```
+build.bat                 build script (finds MSVC via vswhere)
+res\app.ico               icon (generated by tools\make_icon.ps1)
+src\common\product.h      product name, version, registry keys - shared by app and setup
+src\app\                  the application
+  main.cpp                entry point, single instance, command line
+  app.*                   controller: tray icon, frames, tab groups, fonts, z-order, desktop gesture,
+                          icon pushing
+  frame.*                 a frame window: layout, rendering, input, navigation, shell menus, rename;
+                          desktop item frames (the desktop namespace filtered to the frame's items,
+                          manual order); the tab strip of a tabbed frame
+  canvas.*                software compositor (premultiplied ARGB, anti-aliased shapes, text masks)
+  shell.*                 IShellFolder enumeration, icons/thumbnails, link resolution, drag data parsing
+  worker.*, jobs.*        background COM threads for enumeration, icons, info tips
+  dragdrop.*              OLE drop target (delegates to the shell; desktop item frames take desktop icons
+                          in themselves, at the drop position; drops on tab headers) and drop source
+  desktop.*               desktop window discovery, low-level mouse hook, rubber-band overlay
+  config.*                settings model and INI persistence
+  desktopicons.*          desktop icon positions: park icons held by frames, push icons out from under
+                          frames, put icons back, save / restore the layout
+  settings_window.*       the settings window (sidebar pages, cards, live preview)
+  ui.*                    its custom controls: toggles, gradient sliders, segmented buttons,
+                          swatches, choice cards, buttons, flat combo boxes
+  updater.*               update check and download (WinHTTP, GitHub releases API, SHA-256 and
+                          version checks, starts the setup with /update)
+src\setup\                installer / uninstaller / updater wizard (single exe)
+tests\                    scripted test drivers (tabs, manual order, drawing around icons; updater) and
+                          their build script
+tools\release.ps1         publishes a GitHub release with the setup attached
+```
