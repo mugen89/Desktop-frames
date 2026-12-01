@@ -528,7 +528,7 @@ static void TestLocalFlow(const std::wstring& work, const std::wstring& setupExe
     RemoveDirectoryW(dl.c_str());
 }
 
-static void TestOnline() {
+static void TestOnline(const std::wstring& work) {
     wprintf(L"\n== real GitHub API ==\n");
     using update::State;
     update::Updater& u = update::Updater::Get();
@@ -539,6 +539,24 @@ static void TestOnline() {
     Check(s == State::NoRelease || s == State::UpToDate || s == State::Available,
           L"this project: %s%s", s == State::NoRelease ? L"no release published yet" : s == State::UpToDate ? L"up to date" : s == State::Available ? L"update available " : L"failed: ",
           s == State::Failed ? u.Error().c_str() : (s == State::Available ? u.Latest().tag.c_str() : L""));
+    if (s != State::NoRelease && s != State::Failed) {
+        // The published release, exactly as an older installed copy would get it: real redirect to GitHub's
+        // file host, the release-URL check, GitHub's checksum and the version resource (the setup is not started).
+        const std::wstring dl = work + L"\\online-download";
+        opt.currentVersion = L"1.0.0";
+        opt.downloadDir = dl;
+        update::Updater::SetTestOptions(opt);
+        const State s2 = RunCheck();
+        Check(s2 == State::Available && u.CanInstall() && !u.Latest().sha256.empty(), L"latest release %s has %s attached (%llu bytes, sha256 %.12s…)",
+              u.Latest().tag.c_str(), u.Latest().assetName.c_str(), u.Latest().assetSize, u.Latest().sha256.c_str());
+        const State s3 = s2 == State::Available ? RunDownload() : s2;
+        Check(s3 == State::Starting && u.Error().empty(), L"downloaded and verified like \"Update now\" does: %s%s", u.DownloadedFile().c_str(),
+              u.Error().c_str());
+        ClearDir(dl);
+        RemoveDirectoryW(dl.c_str());
+        opt.currentVersion.clear();
+        opt.downloadDir.clear();
+    }
     opt.apiUrl = L"https://api.github.com/repos/cli/cli/releases/latest";   // a big real answer over HTTPS
     update::Updater::SetTestOptions(opt);
     const State s2 = RunCheck();
@@ -681,7 +699,7 @@ int wmain(int argc, wchar_t** argv) {
     TestParsing();
     TestNotes();
     if (phase == L"local" || phase == L"all") TestLocalFlow(work, setupExe, appExe);
-    if (phase == L"online" || phase == L"all") TestOnline();
+    if (phase == L"online" || phase == L"all") TestOnline(work);
     Check(g_setupStarted == 0, L"no setup was started during the tests");
     update::Updater::Get().Shutdown();
     DestroyWindow(notify);

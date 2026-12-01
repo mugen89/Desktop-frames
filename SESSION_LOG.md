@@ -256,11 +256,21 @@ Verified:
   No release has been published yet · Last checked …".
 - tabs_test 48/48 (no regressions); build clean at /W4.
 
+Published (on the user's request):
+- The sources are on GitHub (branch `main`): commit `5a07b37`, then `fb93a46`, which fixes
+  `tools\release.ps1` stopping on tool notes printed to stderr.
+- Release **v1.3.0** was made with `tools\release.ps1`. `DeskFramesSetup.exe` is attached (1,281,024 bytes,
+  sha256 `d073d3f1…`, the same as the local build), and `/releases/latest` returns it.
+- `update_test online` now downloads the latest release through the updater, pretending to be 1.0.0. It
+  checks the release-URL prefix, GitHub's redirect, the checksum, the size and the version resource, without
+  starting the setup. It passes.
+
 Not verified:
 - install → `/update /launch` → uninstall on this PC. Running the setup writes the real HKCU registration
   and `%LOCALAPPDATA%\DeskFrames`, and the automatic permission check stopped it; it needs the user's OK. The
   setup changes are small: a new mode that reuses the install path, extra registry values, cache cleanup.
-- An update from a real GitHub release (none is published yet).
+- An installed copy updating itself: 1.3.0 is the first version with the updater, so the first real case is
+  1.3.0 → the next release.
 
 ### User testing notes (round 6 input)
 _Add notes here while testing: what to change, bugs, ideas._
