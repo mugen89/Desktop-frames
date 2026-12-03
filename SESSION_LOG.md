@@ -393,4 +393,22 @@ Published on the user's request ("when finish push the update"): committed, push
 ### User testing notes (round 8 input)
 _Add notes here while testing: what to change, bugs, ideas._
 
--
+- Desktop item frames feel like an illusion: the files stay on the desktop and their icons are hidden; when a
+  file is moved, all the hidden icons show up again for a moment – clunky. Make it smooth like Stardock Fences.
+  Decision: build **both** ways with a switch – (A) real folders: the file is moved into the frame's own folder
+  (`C:\Users\<user>\DeskFrames\<frame name>`, next to the Desktop folder), and (B) an Explorer add-in that keeps
+  the files on the desktop and hides their icons from inside Explorer (like Fences).
+- Folder frames: double-clicking an empty spot inside the frame should open that folder in Explorer.
+
+## Session 5 – 2026-12-03 (work PC, planning only)
+
+Cloned the repository on the work PC. Nothing was built: the account has no admin rights, so the Visual Studio C++
+workload and the Windows SDK cannot be installed there. Findings and the detailed design for round 8 are in
+**[plan-round8.md](plan-round8.md)**, which is the starting point for the next session at home. In short:
+
+- the flash comes from parking icons out-of-process: every Explorer rebuild puts them back for 60 ms – 1.6 s;
+- Stardock Fences 5.8 on the work PC runs inside `explorer.exe` (Detours) and keeps its fence icons as real
+  desktop icons inside the fence – that is why it is smooth;
+- the work PC shows hidden files (`Hidden=1`), so the hidden attribute cannot be used to hide desktop items;
+- the desktop list view there is a virtual (owner-data) list view: Explorer keeps the items, and the list view
+  knows them only by index. So the Explorer add-in has to work by index (plan section 6.5).
