@@ -10,14 +10,33 @@ enum class TextMode : int { Auto = 0, Light, Dark, Custom, Count };
 enum class TitleMode : int { Always = 0, Hover, Never, Count };
 enum class TitleAlign : int { Left = 0, Center, Right, Count };
 // Folder: the frame shows a folder (a "portal"). DesktopItems: the frame holds icons pulled in from the
-// desktop - the files stay on the desktop, the frame shows them and their desktop icons are hidden.
+// desktop (a "fence") - where their files are kept depends on its DesktopStore.
 enum class FrameKind : int { Folder = 0, DesktopItems, Count };
+// Where a desktop item frame keeps its files:
+//  Folder   in a folder of its own (<DeskFrames folder>\<frame name>, see fileops::Root): an icon dropped into the
+//           frame really moves the file there, and the frame shows that folder - nothing is hidden on the desktop.
+//  Desktop  on the desktop: the frame shows the desktop items it holds, and their desktop icons are hidden.
+enum class DesktopStore : int { Folder = 0, Desktop, Count };
+
+// A DeskFrames link (folder store): a shortcut in the frame's folder that stands for a desktop item that cannot be
+// moved there - This PC, the Recycle Bin, a shortcut on the all-users desktop without administrator rights. The
+// original stays where it is and is hidden while the link exists.
+struct LinkEntry {
+    std::wstring file;                   // the shortcut's file name in the frame's folder ("This PC.lnk")
+    std::wstring original;               // parsing name of the item it stands for ("::{20D04FE0-...}")
+};
 
 struct FrameSettings {
     int id = 0;
     FrameKind kind = FrameKind::Folder;
-    std::wstring folder;                 // root folder (parsing name); empty = not chosen yet
-    std::vector<std::wstring> items;     // DesktopItems: parsing names of the desktop items it holds
+    // Folder frames: the folder it shows (parsing name); empty = not chosen yet. Desktop item frames with
+    // DesktopStore::Folder: the frame's own folder.
+    std::wstring folder;
+    DesktopStore store = DesktopStore::Desktop;   // DesktopItems (configs from before 1.5.0 have no Store= : desktop)
+    // DesktopItems, desktop store: parsing names of the desktop items it holds (in the order shown).
+    //               folder store: names of the items in its folder, in the order shown (manual order).
+    std::vector<std::wstring> items;
+    std::vector<LinkEntry> links;        // DesktopItems, folder store: the DeskFrames links in its folder
     std::wstring rules;                  // DesktopItems: sorting rules, e.g. "*.pdf; Invoice*" (see rules.h)
     std::wstring title;                  // custom title; empty = folder name
     RECT rect{};                         // expanded window rect, physical screen pixels
@@ -78,6 +97,10 @@ void CopyLook(const FrameSettings& from, FrameSettings& to);
 void ResetStyle(FrameSettings& s);
 // A frame that has nothing to show yet (drawn on the desktop, folder not picked) is not saved.
 inline bool IsUnfinished(const FrameSettings& s) { return s.kind == FrameKind::Folder && s.folder.empty(); }
+// A desktop item frame that keeps its files in a folder of its own.
+inline bool IsFolderStore(const FrameSettings& s) { return s.kind == FrameKind::DesktopItems && s.store == DesktopStore::Folder; }
+// A desktop item frame whose items stay on the desktop (their icons are hidden there).
+inline bool IsDesktopStore(const FrameSettings& s) { return s.kind == FrameKind::DesktopItems && s.store == DesktopStore::Desktop; }
 
 struct GlobalSettings {
     bool locked = false;          // frames cannot be moved/resized
@@ -104,6 +127,17 @@ struct GlobalSettings {
     // Layouts
     bool monitorLayouts = true;         // remember frame places per monitor setup
     std::wstring monitorSetup;          // the monitor setup the frame places in this file belong to
+
+    // Frames
+    bool openOnDoubleClick = true;      // double-click an empty spot inside a frame: its folder opens in Explorer
+
+    // Desktop item frames
+    // Where they keep their files (Settings → Desktop & behavior). New installs: in folders of their own; a
+    // config from before 1.5.0 that has desktop item frames: on the desktop, as before (no files move unasked).
+    DesktopStore desktopStore = DesktopStore::Folder;
+    bool storeTipShown = false;         // the "files can now be kept in a folder" note after an update was shown
+    bool explorerAddin = true;          // (hidden) hide held desktop icons from inside Explorer; 0 = parking only
+    bool explorerAddinLog = false;      // (hidden) the Explorer add-in writes %TEMP%\DeskFramesExplorer.log
 };
 
 class Config {
@@ -114,6 +148,7 @@ public:
     static std::wstring Directory();
     static std::wstring FilePath();
     static void SetFilePathOverride(const std::wstring& path);   // "/config <file>" (testing, portable use)
+    static bool HasFilePathOverride();
     bool Load() { return LoadFrom(FilePath()); }
     bool Save() const { return SaveTo(FilePath()); }
     bool LoadFrom(const std::wstring& path);   // also used for saved layouts

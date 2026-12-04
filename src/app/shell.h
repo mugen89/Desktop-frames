@@ -38,11 +38,21 @@ std::vector<std::wstring> ItemNamesFromData(IDataObject* data);
 // File system paths in a data object (CF_HDROP).
 std::vector<std::wstring> FilePathsFromData(IDataObject* data);
 bool LoadItemImage(LPCITEMIDLIST abs, int size, bool thumbnails, bool linkOverlay, Image& out);
-PidlPtr ResolveLinkToFolder(IShellFolder* parent, LPCITEMIDLIST child, HWND hwnd);
+// A shortcut's target, with its SFGAO_FOLDER / SFGAO_STREAM / SFGAO_FILESYSTEM attributes in `attrs`; nullptr if
+// the shortcut does not point at a shell item.
+PidlPtr LinkTarget(IShellFolder* parent, LPCITEMIDLIST child, HWND hwnd, SFGAOF& attrs);
 std::wstring InfoTip(LPCITEMIDLIST abs);
 inline bool IsBrowsableFolder(SFGAOF a) { return (a & SFGAO_FOLDER) && !(a & SFGAO_STREAM); }
-// Opened inside a frame: real folders on disk. Virtual folders - the Recycle Bin, This PC, Control Panel,
-// Network, libraries - open in their own Explorer window, just like from the desktop. (Needs SFGAO_FILESYSTEM.)
+// Opened inside a frame: real folders on disk. (Needs SFGAO_FILESYSTEM.)
 inline bool OpensInFrame(SFGAOF a) { return IsBrowsableFolder(a) && (a & SFGAO_FILESYSTEM); }
+// Virtual folders - the Recycle Bin, This PC, Control Panel, Network, libraries - open in an Explorer window of
+// their own, just like from the desktop.
+inline bool IsVirtualFolder(SFGAOF a) { return IsBrowsableFolder(a) && !(a & SFGAO_FILESYSTEM); }
+// Opens `folder` in an Explorer window of its own - with `select` (items of that folder) selected, if any - from
+// a short-lived thread, so the caller never waits: the Recycle Bin looks at every drive, and a sleeping external
+// disk can take many seconds to answer.
+bool OpenFolderWindow(LPCITEMIDLIST folder, const std::vector<LPCITEMIDLIST>& select = {});
+// Scripted tests: OpenFolderWindow reports the folder (its parsing name) here instead of opening a window.
+void SetOpenFolderHookForTests(std::function<void(const std::wstring& folder, size_t selected)> hook);
 
 } // namespace shell

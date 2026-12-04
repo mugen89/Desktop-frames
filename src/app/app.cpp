@@ -8,6 +8,8 @@
 #include "hotkeys.h"
 #include "rules.h"
 #include "layouts.h"
+#include "fileops.h"
+#include "explorer_addin.h"
 #include "resource.h"
 #include <ctime>
 
@@ -27,7 +29,12 @@ const int kColorPresetCount = (int)(sizeof(kColorPresets) / sizeof(kColorPresets
 
 namespace {
 
-enum CtrlTimer : UINT_PTR { TmrSave = 1, TmrZCheck, TmrZSoon, TmrSync, TmrSyncVerify, TmrUpdate, TmrMonitors };
+enum CtrlTimer : UINT_PTR { TmrSave = 1, TmrZCheck, TmrZSoon, TmrSync, TmrSyncVerify, TmrUpdate, TmrMonitors, TmrRuleMoves };
+
+constexpr ULONGLONG kRuleMoveDelayMs = 2000;      // a new desktop file waits this long before a rule moves it
+constexpr ULONGLONG kRuleMoveGiveUpMs = 60000;    // ... and is tried again while it is open, for up to this long
+constexpr ULONGLONG kReturnedQuietMs = 60000;     // put back on the desktop: sorting rules leave it alone this long
+constexpr wchar_t kDesktopItemsName[] = L"Desktop items";
 enum TrayCmd : UINT {
     CmdNewFrame = 1, CmdNewDesktopFrame, CmdSettings, CmdToggleVisible, CmdLock, CmdDrawToCreate, CmdHoverExpand, CmdSnap,
     CmdPushIcons, CmdAutostart, CmdSaveIcons, CmdRestoreIcons, CmdOpenConfig, CmdAbout, CmdExit, CmdUpdate,
@@ -41,7 +48,7 @@ constexpr int kHotkeyBase = 0x4446;   // RegisterHotKey ids: base + App::HotkeyI
 std::atomic<HWND> g_hiddenDesktopList{nullptr};
 
 LONG WINAPI CrashFilter(EXCEPTION_POINTERS*) {
-    if (HWND lv = g_hiddenDesktopList.load()) ShowWindow(lv, SW_SHOWNA);
+    if (HWND lv = g_hiddenDesktopList.load()) ShowWindowAsync(lv, SW_SHOWNA);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -114,6 +121,7 @@ bool App::Init(HINSTANCE inst) {
     if (!m_workers.Start(2, m_ctrl)) return false;
     m_cfg.Load();
     deskicons::SetParkedListFile(Config::Directory() + L"\\parked-icons.txt");   // the icons DeskFrames hid
+    explorer_addin::DeleteOldCopies();   // add-ins of earlier versions that Explorer no longer has loaded
 
     // The running marker exists while DeskFrames runs. Left behind, the last run did not end normally
     // (crash, ended by force): desktop icons it hid may still be hidden - bring them back first.
@@ -148,7 +156,7 @@ bool App::Init(HINSTANCE inst) {
         std::vector<layouts::FramePlace> places;
         if (layouts::LoadPlaces(m_monitorSetup, places)) ApplyPlaces(places);
     }
-    UpdateManagedSnapshot();
+    ReconcileLinks();   // (also the held icons)
 
     const bool firstRun = !m_cfg.global.welcomed;
     AddTrayIcon();
@@ -163,10 +171,23 @@ bool App::Init(HINSTANCE inst) {
                     L"Right-click and drag on an empty part of the desktop to draw a frame. Right-click this icon for options.");
         SaveSoon();
     } else {
+        // Desktop item frames from before 1.5.0 keep their files on the desktop: say once that a folder of their own
+        // is possible now.
+        const bool storeTip = !m_cfg.global.storeTipShown &&
+                              std::any_of(m_frames.begin(), m_frames.end(), [](const std::unique_ptr<Frame>& f) { return f->KeepsFilesOnDesktop(); });
+        const wchar_t* tip = L"Desktop item frames can now keep their files in a real folder - no flashing icons. "
+                             L"Settings → Desktop & behavior.";
         // LastVersion is saved since 1.3.0: missing means DeskFrames was updated from an older version.
         const update::Version last = update::ParseVersion(m_cfg.global.lastVersion);
         if (!last.valid || update::CompareVersions(update::CurrentVersion(), last) > 0)
-            ShowBalloon(Balloon::Updated, L"DeskFrames was updated", L"You are now using DeskFrames " DF_VERSION_STR L".");
+            ShowBalloon(Balloon::Updated, L"DeskFrames was updated",
+                        std::wstring(L"You are now using DeskFrames " DF_VERSION_STR L".") + (storeTip ? std::wstring(L" ") + tip : std::wstring()));
+        else if (storeTip)
+            ShowBalloon(Balloon::Info, L"DeskFrames", tip);
+    }
+    if (!m_cfg.global.storeTipShown) {   // shown now - or never needed (no frame keeps its files on the desktop)
+        m_cfg.global.storeTipShown = true;
+        SaveSoon();
     }
     if (m_cfg.global.lastVersion != DF_VERSION_STR) {
         m_cfg.global.lastVersion = DF_VERSION_STR;
@@ -219,7 +240,11 @@ void App::Shutdown() {
         KillTimer(m_ctrl, TmrMonitors);
     }
     SaveNow();
-    if (m_ready) ReleaseAllForExit();   // icons held by frames come back to the desktop while DeskFrames is not running
+    // Icons held by frames come back to the desktop while DeskFrames is not running: the add-in lets go of them
+    // first (it would keep them parked), then they are put back, then it lets go of the desktop.
+    if (explorer_addin::Attached()) explorer_addin::Update({});
+    if (m_ready) ReleaseAllForExit();
+    explorer_addin::Stop();
     if (m_hiddenList) {                 // quick-hide: the other desktop icons too
         ShowDesktopIcons(m_hiddenList, true);
         m_hiddenList = nullptr;
@@ -366,6 +391,8 @@ void App::RefreshDesktopWindows() {
     m_gesture.SetDesktop(m_desk);
     if (m_ready && m_desk.listView != m_hookedList) {   // new desktop (Explorer restarted): watch it, re-hide icons
         HookDesktopList();
+        m_addinFailedFor = nullptr;   // the add-in is tried again in the new Explorer
+        UpdateAddin();
         RequestIconSync(1500);
         if (m_quickHidden) {   // the new desktop shows its icons: show the frames as well
             m_hiddenList = nullptr;
@@ -410,6 +437,7 @@ void CALLBACK App::DeskListEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG
 void App::SettleIcons(bool afterRelease) {
     m_settleUntil = GetTickCount64() + 3500;
     if (!afterRelease && ManagedSnapshot()->empty()) return;   // nothing parked to look after
+    if (!afterRelease && explorer_addin::Attached()) return;  // the add-in keeps held icons hidden from inside Explorer
     if (m_settling.exchange(true)) return;                     // a running watcher sees the new end
     const bool push = m_cfg.global.pushIcons && m_framesVisible;
     std::vector<RECT> frames = VisibleFrameRects();
@@ -593,9 +621,13 @@ Frame* App::CreateFrame(const RECT& rc, const std::wstring& folder, FrameKind ki
     s.kind = kind;
     s.folder = kind == FrameKind::Folder ? folder : std::wstring();
     s.items.clear();
+    s.links.clear();
     s.title.clear();
     s.rect = rc;
-    if (kind == FrameKind::DesktopItems) s.sort = SortKey::Manual;   // icons stay where they are put
+    if (kind == FrameKind::DesktopItems) {
+        s.sort = SortKey::Manual;   // icons stay where they are put
+        PrepareDesktopFrame(s);
+    }
     auto f = std::make_unique<Frame>(s);
     if (!f->Create()) return nullptr;
     Frame* p = f.get();
@@ -610,43 +642,90 @@ Frame* App::CreateFrame(const RECT& rc, const std::wstring& folder, FrameKind ki
     return p;
 }
 
+App::FolderChoice App::AskAboutFolders(const std::vector<Frame*>& frames, HWND owner) {
+    size_t items = 0, withItems = 0;
+    std::wstring folder;
+    for (const Frame* f : frames) {
+        if (!f->HasOwnFolder()) continue;
+        const size_t n = f->ItemNames().size();
+        if (!n) continue;
+        items += n;
+        ++withItems;
+        folder = f->Settings().folder;
+    }
+    if (!items) return FolderChoice::Nothing;
+    const std::wstring putBack = (items == 1 ? std::wstring(L"Put its item back on the desktop") : L"Put its " + std::to_wstring(items) +
+                                  L" items back on the desktop") + L"\nThe files move to your Desktop folder; their icons go where the frame was";
+    const std::wstring keep = L"Keep them in the folder\n" + (withItems == 1 ? folder : fileops::Root()) + L" - nothing is moved";
+    TASKDIALOG_BUTTON buttons[] = {{101, putBack.c_str()}, {102, keep.c_str()}};
+    TASKDIALOGCONFIG tdc{};
+    tdc.cbSize = sizeof(tdc);
+    tdc.hwndParent = owner;
+    tdc.hInstance = m_inst;
+    tdc.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | (owner ? TDF_POSITION_RELATIVE_TO_WINDOW : 0);
+    tdc.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    tdc.pszWindowTitle = DF_PRODUCT_NAME;
+    tdc.pszMainInstruction = frames.size() == 1 ? L"Remove this frame?" : L"Remove these frames?";
+    tdc.pszContent = L"What should happen to what is in its folder? No files are deleted.";
+    tdc.cButtons = ARRAYSIZE(buttons);
+    tdc.pButtons = buttons;
+    tdc.nDefaultButton = 101;
+    int pressed = IDCANCEL;
+    if (FAILED(TaskDialogIndirect(&tdc, &pressed, nullptr, nullptr))) pressed = IDCANCEL;
+    return pressed == 101 ? FolderChoice::PutBack : pressed == 102 ? FolderChoice::Keep : FolderChoice::Cancel;
+}
+
 void App::RemoveFrame(Frame* f, bool confirm) {
     if (!f) return;
+    bool putBack = false;   // without asking, a frame's own folder keeps what is in it
     if (confirm) {
-        const std::wstring ask = f->IsTabbed() ? L"Remove the tab “" + f->DisplayTitle() + L"” from this frame?"
-                                               : std::wstring(L"Remove this frame from the desktop?");
-        std::wstring msg = ask + L"\n\nThe folder and its files are not affected.";
-        if (f->IsDesktopFrame()) {
-            const size_t n = f->Settings().items.size();
-            msg = n == 0 ? ask
-                : n == 1 ? ask + L"\n\nThe icon in it goes back to the desktop. No files are deleted."
-                         : ask + L"\n\nThe " + std::to_wstring(n) + L" icons in it go back to the desktop. No files are deleted.";
+        const FolderChoice c = AskAboutFolders({f}, f->Hwnd());
+        if (c == FolderChoice::Cancel) return;
+        putBack = c == FolderChoice::PutBack;
+        if (c == FolderChoice::Nothing) {
+            const std::wstring ask = f->IsTabbed() ? L"Remove the tab “" + f->DisplayTitle() + L"” from this frame?"
+                                                   : std::wstring(L"Remove this frame from the desktop?");
+            std::wstring msg = ask + L"\n\nThe folder and its files are not affected.";
+            if (f->HasOwnFolder()) {
+                msg = ask;   // (its folder is empty: it goes too)
+            } else if (f->IsDesktopFrame()) {
+                const size_t n = f->Settings().items.size();
+                msg = n == 0 ? ask
+                    : n == 1 ? ask + L"\n\nThe icon in it goes back to the desktop. No files are deleted."
+                             : ask + L"\n\nThe " + std::to_wstring(n) + L" icons in it go back to the desktop. No files are deleted.";
+            }
+            if (MessageBoxW(f->Hwnd(), msg.c_str(), DF_PRODUCT_NAME, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
         }
-        if (MessageBoxW(f->Hwnd(), msg.c_str(), DF_PRODUCT_NAME, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
     }
     DetachFromGroup(f);   // a tab: the frame shows its next tab
     f->SetVisible(false);
     // Destroyed later from the controller so we never delete a frame inside its own window procedure.
-    PostMessageW(m_ctrl, WM_DF_REMOVEFRAME, (WPARAM)f->Id(), 0);
+    PostMessageW(m_ctrl, WM_DF_REMOVEFRAME, (WPARAM)f->Id(), putBack ? 1 : 0);
 }
 
 void App::RemoveGroup(Frame* f, bool confirm) {
     if (!f) return;
     if (!f->IsTabbed()) { RemoveFrame(f, confirm); return; }
     const std::vector<Frame*> members = GroupMembers(f->Group());
+    bool putBack = false;
     if (confirm) {
-        size_t icons = 0;
-        for (const Frame* m : members) icons += m->IsDesktopFrame() ? m->Settings().items.size() : 0;
-        std::wstring msg = L"Remove this frame and all its " + std::to_wstring(members.size()) +
-                           L" tabs from the desktop?\n\nFolders and files are not affected.";
-        if (icons == 1) msg += L" The desktop icon in it goes back to the desktop.";
-        else if (icons > 1) msg += L" The " + std::to_wstring(icons) + L" desktop icons in it go back to the desktop.";
-        if (MessageBoxW(f->Hwnd(), msg.c_str(), DF_PRODUCT_NAME, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+        const FolderChoice c = AskAboutFolders(members, f->Hwnd());
+        if (c == FolderChoice::Cancel) return;
+        putBack = c == FolderChoice::PutBack;
+        if (c == FolderChoice::Nothing) {
+            size_t icons = 0;
+            for (const Frame* m : members) icons += m->KeepsFilesOnDesktop() ? m->Settings().items.size() : 0;
+            std::wstring msg = L"Remove this frame and all its " + std::to_wstring(members.size()) +
+                               L" tabs from the desktop?\n\nFolders and files are not affected.";
+            if (icons == 1) msg += L" The desktop icon in it goes back to the desktop.";
+            else if (icons > 1) msg += L" The " + std::to_wstring(icons) + L" desktop icons in it go back to the desktop.";
+            if (MessageBoxW(f->Hwnd(), msg.c_str(), DF_PRODUCT_NAME, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+        }
     }
     for (Frame* m : members) {
         m->SetTabState(0, 0, false);
         m->SetVisible(false);
-        PostMessageW(m_ctrl, WM_DF_REMOVEFRAME, (WPARAM)m->Id(), 0);
+        PostMessageW(m_ctrl, WM_DF_REMOVEFRAME, (WPARAM)m->Id(), putBack ? 1 : 0);
     }
 }
 
@@ -672,8 +751,17 @@ void App::CloseFromTitleBar(Frame* f) {
     tdc.nDefaultButton = IDCANCEL;
     int pressed = IDCANCEL;
     if (FAILED(TaskDialogIndirect(&tdc, &pressed, nullptr, nullptr))) pressed = IDCANCEL;
-    if (pressed == 101) RemoveFrame(f, false);
-    else if (pressed == 102) RemoveGroup(f, false);
+    if (pressed != 101 && pressed != 102) return;
+    // Tabs with folders of their own: what happens to their items is a question of its own.
+    const std::vector<Frame*> going = pressed == 101 ? std::vector<Frame*>{f} : GroupMembers(f->Group());
+    const FolderChoice c = AskAboutFolders(going, f->Hwnd());
+    if (c == FolderChoice::Cancel) return;
+    for (Frame* m : going) {
+        if (pressed == 102) m->SetTabState(0, 0, false);
+        else DetachFromGroup(m);
+        m->SetVisible(false);
+        PostMessageW(m_ctrl, WM_DF_REMOVEFRAME, (WPARAM)m->Id(), c == FolderChoice::PutBack ? 1 : 0);
+    }
 }
 
 void App::NewFrameInteractive(HWND owner) {
@@ -1111,9 +1199,12 @@ void App::PostRelease(std::vector<deskicons::Group> groups) {
 void App::ReleaseAllForExit() {
     std::vector<deskicons::Group> groups;
     for (const auto& f : m_frames) {
-        if (!f->IsDesktopFrame() || f->Settings().items.empty()) continue;
         deskicons::Group g;
-        for (const auto& k : f->Settings().items) g.keys.push_back(shell::FoldKey(k));
+        if (f->KeepsFilesOnDesktop())
+            for (const auto& k : f->Settings().items) g.keys.push_back(shell::FoldKey(k));
+        else if (f->HasOwnFolder())   // originals of DeskFrames links that were hidden like held icons
+            for (const auto& l : f->Settings().links) g.keys.push_back(shell::FoldKey(l.original));
+        if (g.keys.empty()) continue;
         g.target = f->Settings().rect;   // where the frame was
         g.inside = true;
         groups.push_back(std::move(g));
@@ -1140,10 +1231,17 @@ void App::UpdateManagedSnapshot() {
     for (const auto& f : m_frames) {
         if (!f->IsDesktopFrame()) continue;
         m_desktopFramesUsed = true;
-        for (const auto& k : f->Settings().items) set->insert(shell::FoldKey(k));
+        if (f->KeepsFilesOnDesktop())
+            for (const auto& k : f->Settings().items) set->insert(shell::FoldKey(k));
+        else   // the originals that DeskFrames links stand for stay hidden (system icons: also by Windows' own setting)
+            for (const auto& l : f->Settings().links) set->insert(shell::FoldKey(l.original));
     }
-    std::lock_guard<std::mutex> lock(m_managedLock);
-    m_managed = std::move(set);
+    set->insert(m_keepHidden.begin(), m_keepHidden.end());
+    {
+        std::lock_guard<std::mutex> lock(m_managedLock);
+        m_managed = std::move(set);
+    }
+    UpdateAddin();   // the add-in hides exactly these (before any release moves an icon back)
 }
 
 void App::OnDesktopItemsChanged() {
@@ -1152,14 +1250,21 @@ void App::OnDesktopItemsChanged() {
     SettingsWindow::OnFramesChanged();
 }
 
+void App::PrepareDesktopFrame(FrameSettings& s) {
+    s.kind = FrameKind::DesktopItems;
+    s.store = m_cfg.global.desktopStore;
+    if (s.store == DesktopStore::Folder && s.folder.empty())
+        s.folder = fileops::CreateFrameFolder(s.title.empty() ? std::wstring(kDesktopItemsName) : s.title);
+}
+
 void App::AssignDesktopItems(Frame* to, const std::vector<std::wstring>& names, int at) {
-    if (!to || !to->IsDesktopFrame() || names.empty()) return;
+    if (!to || !to->KeepsFilesOnDesktop() || names.empty()) return;
     const std::wstring before = at >= 0 ? to->ItemKeyAt(at) : std::wstring();   // dropped in front of this icon
     std::vector<Frame*> touched{to};
     for (const auto& name : names) {
         const std::wstring folded = shell::FoldKey(name);
         for (auto& f : m_frames) {   // an item lives in one frame only: take it from any other
-            if (f.get() == to || !f->IsDesktopFrame() || !f->RemoveItem(folded)) continue;
+            if (f.get() == to || !f->KeepsFilesOnDesktop() || !f->RemoveItem(folded)) continue;
             if (std::find(touched.begin(), touched.end(), f.get()) == touched.end()) touched.push_back(f.get());
         }
         to->AddItem(name, before);
@@ -1173,7 +1278,7 @@ void App::AssignDesktopItems(Frame* to, const std::vector<std::wstring>& names, 
 }
 
 void App::ReleaseDesktopItems(Frame* from, std::vector<std::wstring> names, const POINT* at) {
-    if (!from || !from->IsDesktopFrame()) return;
+    if (!from || !from->KeepsFilesOnDesktop()) return;
     deskicons::Group g;
     for (const auto& name : names) {
         const std::wstring folded = shell::FoldKey(name);
@@ -1194,7 +1299,7 @@ void App::OnDesktopItemRenamed(const std::wstring& oldName, const std::wstring& 
     if (oldName.empty()) return;
     const std::wstring folded = shell::FoldKey(oldName);
     for (auto& f : m_frames) {
-        if (!f->IsDesktopFrame() || !f->HoldsItem(folded)) continue;
+        if (!f->KeepsFilesOnDesktop() || !f->HoldsItem(folded)) continue;
         // Renamed on the desktop: keep it. Moved somewhere else: it is no longer a desktop item.
         if (!newName.empty() && shell::IsDesktopItem(newName)) f->RenameItem(folded, newName);
         else f->RemoveItem(folded);
@@ -1213,7 +1318,7 @@ void App::OnDesktopItemCreated(const std::wstring& name) {
     const std::wstring folded = shell::FoldKey(name);
     Frame* best = nullptr;
     for (auto& f : m_frames) {
-        if (!f->IsDesktopFrame()) continue;
+        if (!f->KeepsFilesOnDesktop()) continue;
         if (f->HoldsItem(folded)) return;   // already held (expected by name)
         if (f->AdoptWindowOpen(now) && (!best || f->AdoptWindowStart() > best->AdoptWindowStart())) best = f.get();
     }
@@ -1222,10 +1327,16 @@ void App::OnDesktopItemCreated(const std::wstring& name) {
         best->ExtendAdoptWindow();
         Log(L"frame %d: adopted new desktop item \"%s\"", best->Id(), name.c_str());
     } else {      // a new desktop item: the frames' sorting rules decide
+        for (auto it = m_returned.begin(); it != m_returned.end();) it = it->second < now ? m_returned.erase(it) : std::next(it);
+        if (m_returned.count(folded)) return;   // just put back out of a frame: not new
         const DWORD attrs = GetFileAttributesW(name.c_str());
         if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) return;   // e.g. ~$ temp files
         best = RuleTarget(name, attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY));
         if (!best) return;
+        if (best->HasOwnFolder()) {   // moved into its folder in a moment (when nothing has it open any more)
+            QueueRuleMove(best, name);
+            return;
+        }
         best->AddItem(name);
         Log(L"frame %d: sorting rule took new desktop item \"%s\"", best->Id(), name.c_str());
     }
@@ -1234,6 +1345,507 @@ void App::OnDesktopItemCreated(const std::wstring& name) {
     RequestIconSync(150);
     SaveSoon();
     SettingsWindow::OnFramesChanged();
+}
+
+// =============================================================================================
+// Desktop item frames with a folder of their own
+// =============================================================================================
+void App::QueueFileJob(std::function<void()> job) {
+    if (!job || m_shuttingDown) return;
+    m_fileJobs.push_back(std::move(job));
+    if (m_ctrl) PostMessageW(m_ctrl, WM_DF_FILEJOBS, 0, 0);
+}
+
+void App::RunFileJobs() {
+    if (m_fileJobRunning) return;   // (inside a running move's message loop: it carries on with the rest)
+    m_fileJobRunning = true;
+    while (!m_fileJobs.empty() && !m_shuttingDown) {
+        std::function<void()> job = std::move(m_fileJobs.front());
+        m_fileJobs.pop_front();
+        job();
+    }
+    m_fileJobRunning = false;
+}
+
+void App::TakeIntoFolder(Frame* to, const std::vector<std::wstring>& names, int at, bool silent) {
+    if (!to || !to->HasOwnFolder() || names.empty()) return;
+    const int id = to->Id();
+    const std::wstring before = at >= 0 ? to->ItemKeyAt(at) : std::wstring();   // in front of the item shown there now
+    QueueFileJob([this, id, names, before, silent]() { TakeIntoFolderNow(id, names, before, silent); });
+}
+
+std::vector<App::TakeFailure> App::TakeIntoFolderNow(int frameId, const std::vector<std::wstring>& names, const std::wstring& before,
+                                                     bool silent, bool linkAllUsers) {
+    std::vector<TakeFailure> failed;
+    Frame* to = FindFrame(frameId);
+    const std::wstring folder = to && to->HasOwnFolder() ? to->Settings().folder : std::wstring();
+    if (folder.empty() || (!fileops::FolderExists(folder) && SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr) != ERROR_SUCCESS)) {
+        for (const auto& n : names) failed.push_back(TakeFailure{n, E_INVALIDARG});
+        return failed;
+    }
+    const std::wstring pub = KnownFolderPath(FOLDERID_PublicDesktop);
+    auto onPublicDesktop = [&](const std::wstring& n) { return !pub.empty() && fileops::SamePath(fileops::ParentOf(n), pub); };
+    std::vector<std::wstring> moves, links;
+    for (const auto& n : names) {
+        if (n.size() > 2 && n[0] == L':' && n[1] == L':') links.push_back(n);                    // This PC, the Recycle Bin ... cannot move
+        else if ((silent || linkAllUsers) && onPublicDesktop(n)) links.push_back(n);            // all-users: needs administrator rights
+        else moves.push_back(n);
+    }
+    // They leave the desktop: frames that kept them there let go.
+    for (auto& f : m_frames) {
+        if (!f->KeepsFilesOnDesktop()) continue;
+        bool any = false;
+        for (const auto& n : names) any |= f->RemoveItem(shell::FoldKey(n));
+        if (any) f->OnItemsChanged();
+    }
+    // Their names go into the order now, so they show up where they were dropped as soon as they arrive.
+    std::unordered_set<std::wstring> placed;
+    for (const auto& n : moves) {
+        const std::wstring file = fileops::FileNameOf(n);
+        if (GetFileAttributesW((folder + L"\\" + file).c_str()) != INVALID_FILE_ATTRIBUTES) continue;   // a name clash: the move decides
+        to->RemoveItem(shell::FoldKey(file));
+        to->AddItem(file, before);
+        placed.insert(shell::FoldKey(file));
+    }
+    std::vector<fileops::MoveResult> results;
+    if (!moves.empty()) {
+        Log(L"frame %d: moving %zu item(s) into %s%s", frameId, moves.size(), folder.c_str(), silent ? L" (silently)" : L"");
+        fileops::Move(moves, folder, silent ? nullptr : to->Hwnd(), silent ? fileops::MoveSilent : fileops::MoveInteractive, results);
+        to = FindFrame(frameId);   // (the copy engine ran a message loop of its own)
+    }
+    for (const auto& r : results) {
+        const std::wstring file = fileops::FileNameOf(r.source);
+        const std::wstring folded = shell::FoldKey(file);
+        if (!r.dest.empty()) {
+            if (!to) continue;
+            const std::wstring got = fileops::FileNameOf(r.dest);
+            if (shell::FoldKey(got) == folded && placed.count(folded)) continue;   // where it was expected
+            // Renamed on the way ("name (2)") or replacing an item of the same name: it goes where it was dropped.
+            if (!(placed.count(folded) && to->RenameItem(folded, got))) {
+                to->RemoveItem(shell::FoldKey(got));
+                to->AddItem(got, before);
+            }
+            continue;
+        }
+        if (to && placed.count(folded) && GetFileAttributesW((folder + L"\\" + file).c_str()) == INVALID_FILE_ATTRIBUTES)
+            to->RemoveItem(folded);
+        // An all-users shortcut that needs administrator rights the user does not have (or did not give): a link.
+        if (onPublicDesktop(r.source) && !fileops::IsInUse(r.hr) && GetFileAttributesW(r.source.c_str()) != INVALID_FILE_ATTRIBUTES)
+            links.push_back(r.source);
+        else
+            failed.push_back(TakeFailure{r.source, r.hr});
+    }
+    // DeskFrames links for what cannot move; the originals stay where they are, hidden.
+    bool systemIcons = false;
+    for (const auto& n : links) {
+        if (!to) { failed.push_back(TakeFailure{n, E_ABORT}); continue; }
+        const auto& existing = to->Settings().links;
+        if (std::any_of(existing.begin(), existing.end(), [&](const LinkEntry& l) { return shell::FoldKey(l.original) == shell::FoldKey(n); }))
+            continue;   // it has one already
+        PidlPtr pidl = shell::ParseName(n);
+        std::wstring label = pidl ? shell::NameOf(pidl.get(), SIGDN_NORMALDISPLAY) : std::wstring();
+        if (label.empty()) label = fileops::FileNameOf(n);
+        const std::wstring file = pidl ? fileops::CreateLink(pidl.get(), folder, label) : std::wstring();
+        if (file.empty()) { failed.push_back(TakeFailure{n, E_FAIL}); continue; }
+        to->AddLink(file, n);
+        to->RemoveItem(shell::FoldKey(file));
+        to->AddItem(file, before);
+        const std::wstring clsid = fileops::ClsidOf(n);
+        if (!clsid.empty() && fileops::HideSystemIcon(clsid)) systemIcons = true;
+        Log(L"frame %d: \"%s\" stays where it is - DeskFrames link \"%s\"", frameId, n.c_str(), file.c_str());
+    }
+    if (systemIcons) fileops::NotifyDesktopIconsChanged();
+    if (to) to->OnItemsChanged();
+    UpdateManagedSnapshot();   // link originals are hidden like held icons
+    RequestIconSync(0);
+    SaveSoon();
+    SettingsWindow::OnFramesChanged();
+    for (const auto& fl : failed) Log(L"frame %d: \"%s\" was not taken in (0x%08lx)", frameId, fl.name.c_str(), (unsigned long)fl.hr);
+    return failed;
+}
+
+void App::PutBackOnDesktop(Frame* from, const std::vector<std::wstring>& names, const POINT* at) {
+    if (!from || !from->IsDesktopFrame() || names.empty()) return;
+    if (from->KeepsFilesOnDesktop()) {
+        ReleaseDesktopItems(from, names, at);
+        return;
+    }
+    const int id = from->Id();
+    const RECT target = at ? RECT{at->x, at->y, at->x + 1, at->y + 1} : from->ReservedRect();
+    QueueFileJob([this, id, names, target]() {
+        if (Frame* f = FindFrame(id)) ReturnFromFolder(f, names, target, false);
+    });
+}
+
+int App::ReturnFromFolder(Frame* from, const std::vector<std::wstring>& names, const RECT& target, bool inside) {
+    if (!from || !from->HasOwnFolder() || names.empty()) return 0;
+    const int id = from->Id();
+    const std::wstring folder = from->Settings().folder;
+    const std::wstring desk = KnownFolderPath(FOLDERID_Desktop);
+    std::vector<std::wstring> files, place;
+    bool linksGone = false;
+    for (const auto& n : names) {
+        if (!from->IsLinkFile(n)) {
+            files.push_back(folder + L"\\" + n);
+            continue;
+        }
+        // A DeskFrames link: the link goes, the item it stands for is shown again.
+        const auto& links = from->Settings().links;
+        const auto it = std::find_if(links.begin(), links.end(), [&](const LinkEntry& l) { return _wcsicmp(l.file.c_str(), n.c_str()) == 0; });
+        const std::wstring original = it != links.end() ? it->original : std::wstring();
+        from->RemoveLink(n);
+        from->RemoveItem(shell::FoldKey(n));
+        fileops::DeleteFileNow(folder + L"\\" + n);
+        linksGone = true;
+        if (!original.empty()) place.push_back(shell::FoldKey(original));
+    }
+    if (linksGone) ReconcileLinks();
+    int left = 0;
+    if (!files.empty()) {
+        if (desk.empty()) return (int)files.size();
+        // Not "new" on the desktop: sorting rules leave them alone.
+        const ULONGLONG quiet = GetTickCount64() + kReturnedQuietMs;
+        for (const auto& p : files) m_returned[shell::FoldKey(desk + L"\\" + fileops::FileNameOf(p))] = quiet;
+        std::vector<fileops::MoveResult> results;
+        Log(L"frame %d: moving %zu item(s) back to the desktop", id, files.size());
+        fileops::Move(files, desk, from->Hwnd(), fileops::MoveInteractive, results);
+        from = FindFrame(id);   // (the copy engine ran a message loop of its own)
+        for (const auto& r : results) {
+            if (r.dest.empty()) { ++left; continue; }
+            m_returned[shell::FoldKey(r.dest)] = quiet;
+            place.push_back(shell::FoldKey(r.dest));
+            if (from) from->RemoveItem(shell::FoldKey(fileops::FileNameOf(r.source)));
+        }
+    }
+    if (from) from->OnItemsChanged();
+    SaveSoon();
+    SettingsWindow::OnFramesChanged();
+    PlaceWhenShown(std::move(place), target, inside);
+    return left;
+}
+
+void App::PlaceWhenShown(std::vector<std::wstring> keys, const RECT& target, bool inside) {
+    if (keys.empty()) return;
+    std::vector<RECT> frames = VisibleFrameRects();
+    std::vector<RECT> others = OtherDesktopWindows();
+    RunOnWorker([keys = std::move(keys), target, inside, frames, others]() {
+        // Files moved onto the desktop show up in its view a moment after the move: wait for them (at most 3 s).
+        const ULONGLONG until = GetTickCount64() + 3000;
+        int shown = 0;
+        while (!App::Get().m_stopping && (shown = deskicons::CountPresent(keys)) >= 0 && shown < (int)keys.size() && GetTickCount64() < until)
+            Sleep(100);
+        deskicons::Group g;
+        g.keys = keys;
+        g.target = target;
+        g.inside = inside;
+        const int n = deskicons::Release({g}, frames, others, HeldIcons());
+        Log(L"icons: %d of %zu new desktop icon(s) placed (%d shown)", n, keys.size(), shown);
+    }, true);
+    SettleIcons(true);
+}
+
+void App::AdoptLink(Frame* to, const std::wstring& file, const std::wstring& original) {
+    if (!to || !to->HasOwnFolder() || file.empty() || original.empty()) return;
+    to->AddLink(file, original);
+    // The frame it came from forgets it (its file is gone from there).
+    for (auto& f : m_frames) {
+        if (f.get() == to || !f->HasOwnFolder()) continue;
+        const std::vector<LinkEntry> links = f->Settings().links;
+        for (const auto& l : links)
+            if (shell::FoldKey(l.original) == shell::FoldKey(original) &&
+                GetFileAttributesW((f->Settings().folder + L"\\" + l.file).c_str()) == INVALID_FILE_ATTRIBUTES)
+                f->RemoveLink(l.file);
+    }
+    const std::wstring clsid = fileops::ClsidOf(original);
+    if (!clsid.empty() && !fileops::SystemIconHiddenByWindows(clsid) && fileops::HideSystemIcon(clsid)) fileops::NotifyDesktopIconsChanged();
+    Log(L"frame %d: DeskFrames link \"%s\" (for \"%s\") came into its folder", to->Id(), file.c_str(), original.c_str());
+    UpdateManagedSnapshot();
+    RequestIconSync(0);
+    SaveSoon();
+}
+
+void App::NoteReturnedToDesktop(const std::vector<std::wstring>& fileNames) {
+    const std::wstring desk = KnownFolderPath(FOLDERID_Desktop);
+    if (desk.empty()) return;
+    const ULONGLONG quiet = GetTickCount64() + kReturnedQuietMs;
+    for (const auto& n : fileNames) m_returned[shell::FoldKey(desk + L"\\" + n)] = quiet;
+}
+
+void App::ReconcileLinks() {
+    // What links stand for: entries whose files are still there. (Entries whose files are gone are dropped by
+    // their frames a moment later - a link moved to another frame is taken over there first.)
+    std::unordered_set<std::wstring> standing;
+    for (const auto& f : m_frames) {
+        if (!f->HasOwnFolder()) continue;
+        for (const auto& l : f->Settings().links)
+            if (GetFileAttributesW((f->Settings().folder + L"\\" + l.file).c_str()) != INVALID_FILE_ATTRIBUTES)
+                standing.insert(shell::FoldKey(l.original));
+    }
+    bool shown = false;
+    for (const auto& clsid : fileops::HiddenSystemIcons())
+        if (!standing.count(shell::FoldKey(L"::" + clsid))) shown |= fileops::ShowSystemIcon(clsid);
+    if (shown) fileops::NotifyDesktopIconsChanged();
+    UpdateManagedSnapshot();
+    if (m_ready) RequestIconSync(150);
+}
+
+void App::QueueRuleMove(Frame* to, const std::wstring& name, ULONGLONG delayMs) {
+    if (!to || name.empty()) return;
+    const std::wstring folded = shell::FoldKey(name);
+    for (const auto& m : m_ruleMoves)
+        if (shell::FoldKey(m.name) == folded) return;
+    const ULONGLONG now = GetTickCount64();
+    m_ruleMoves.push_back(RuleMove{to->Id(), name, now, now + delayMs});
+    Log(L"frame %d: sorting rule - \"%s\" moves into its folder", to->Id(), name.c_str());
+    if (m_ctrl) SetTimer(m_ctrl, TmrRuleMoves, 500, nullptr);
+}
+
+void App::RunRuleMoves() {
+    if (m_shuttingDown) return;
+    if (m_fileJobRunning) return;   // a move is running (this is its message loop): next time
+    const ULONGLONG now = GetTickCount64();
+    std::vector<RuleMove> due, later;
+    for (auto& m : m_ruleMoves) (m.next <= now ? due : later).push_back(std::move(m));
+    m_ruleMoves = std::move(later);
+    if (!due.empty()) {
+        m_fileJobRunning = true;
+        std::vector<int> ids;
+        for (const auto& m : due)
+            if (std::find(ids.begin(), ids.end(), m.frameId) == ids.end()) ids.push_back(m.frameId);
+        for (int id : ids) {
+            std::vector<std::wstring> names;
+            for (const auto& m : due) {
+                if (m.frameId != id) continue;
+                const auto r = m_returned.find(shell::FoldKey(m.name));
+                if (r != m_returned.end() && r->second > GetTickCount64()) continue;   // put back out of a frame meanwhile
+                if (GetFileAttributesW(m.name.c_str()) == INVALID_FILE_ATTRIBUTES) continue;   // gone meanwhile
+                names.push_back(m.name);
+            }
+            if (names.empty()) continue;
+            for (const auto& fl : TakeIntoFolderNow(id, names, std::wstring(), true)) {
+                const auto m = std::find_if(due.begin(), due.end(), [&](const RuleMove& x) { return x.frameId == id && x.name == fl.name; });
+                if (m == due.end()) continue;
+                if (fileops::IsInUse(fl.hr) && GetTickCount64() - m->first < kRuleMoveGiveUpMs) {   // still being written: later
+                    RuleMove again = *m;
+                    again.next = GetTickCount64() + kRuleMoveDelayMs;
+                    m_ruleMoves.push_back(std::move(again));
+                } else {
+                    Log(L"frame %d: sorting rule gave up on \"%s\" (0x%08lx) - it stays on the desktop", id, fl.name.c_str(), (unsigned long)fl.hr);
+                }
+            }
+        }
+        m_fileJobRunning = false;
+        if (!m_fileJobs.empty() && m_ctrl) PostMessageW(m_ctrl, WM_DF_FILEJOBS, 0, 0);
+    }
+    if (m_ruleMoves.empty() && m_ctrl) KillTimer(m_ctrl, TmrRuleMoves);
+}
+
+void App::RemoveFrameNow(int id, bool putBack) {
+    Frame* f = FindFrame(id);
+    if (!f) return;
+    DetachFromGroup(f);   // (normally done already)
+    // A removed desktop item frame leaves its icons on the desktop, where the frame was.
+    deskicons::Group g;
+    std::wstring folder;
+    int left = 0;
+    if (f->KeepsFilesOnDesktop()) {
+        for (const auto& k : f->Settings().items) g.keys.push_back(shell::FoldKey(k));
+        g.target = f->Settings().rect;
+        g.inside = true;
+    } else if (f->HasOwnFolder()) {
+        folder = f->Settings().folder;
+        if (putBack) {
+            const std::vector<std::wstring> names = f->ItemNames();
+            if (!names.empty()) left = ReturnFromFolder(f, names, f->Settings().rect, true);   // laid out where the frame was
+        }
+    }
+    const auto it = std::find_if(m_frames.begin(), m_frames.end(), [id](const std::unique_ptr<Frame>& x) { return x->Id() == id; });
+    if (it == m_frames.end()) return;
+    (*it)->Destroy();
+    m_frames.erase(it);
+    if (!folder.empty()) {
+        ReconcileLinks();   // the links of a frame that is gone stand for nothing any more
+        if (!fileops::RemoveEmptyFrameFolder(folder) && putBack && left > 0)
+            ShowBalloon(Balloon::Info, L"Some items stayed in the frame's folder",
+                        (left == 1 ? std::wstring(L"1 item is") : std::to_wstring(left) + L" items are") + L" still in " + folder +
+                            L" (in use, or skipped).");
+    } else {
+        UpdateManagedSnapshot();
+    }
+    if (!g.keys.empty()) PostRelease({std::move(g)});
+    SaveSoon();
+    OnFramesChanged();
+    RequestIconSync();
+}
+
+std::wstring App::IconHidingStatus() const {
+    if (!m_cfg.global.explorerAddin)
+        return L"(The Explorer add-in is turned off: they are moved out of sight, and can show for a moment when the desktop refreshes.)";
+    if (explorer_addin::Attached()) return L"The Explorer add-in hides them before Explorer draws them.";
+    if (m_addinFailedFor)
+        return L"(Explorer add-in not available - " + explorer_addin::Note() +
+               L": they are moved out of sight, and can show for a moment when the desktop refreshes.)";
+    return L"The Explorer add-in hides them before Explorer draws them (it starts with the first such frame).";
+}
+
+bool App::AddinAttached() const { return explorer_addin::Attached(); }
+
+void App::UpdateAddin() {
+    if (!m_ready || m_shuttingDown || m_inUpdateAddin) return;
+    m_inUpdateAddin = true;
+    const auto held = ManagedSnapshot();
+    const bool wanted = m_cfg.global.explorerAddin && m_desk.listView && IsWindow(m_desk.listView) &&
+                        (!held->empty() || std::any_of(m_frames.begin(), m_frames.end(), [](const std::unique_ptr<Frame>& f) { return f->KeepsFilesOnDesktop(); }));
+    if (explorer_addin::Attached() && (!wanted || explorer_addin::ListView() != m_desk.listView)) {
+        explorer_addin::Update({});   // (icons it hid are left parked: syncs bring back what no frame holds)
+        explorer_addin::Stop();
+    }
+    if (wanted && !explorer_addin::Attached() && m_addinFailedFor != m_desk.listView) {
+        const std::wstring dll = explorer_addin::ExtractDll();
+        if (dll.empty() || !explorer_addin::Start(m_desk.listView, dll, m_cfg.global.explorerAddinLog)) {
+            m_addinFailedFor = m_desk.listView;   // parking on this desktop (tried again when Explorer restarts)
+            Log(L"addin: not available (%s) - parking icons", explorer_addin::Note().c_str());
+            SettingsWindow::OnFramesChanged();
+        } else {
+            m_addinFailedFor = nullptr;
+            SettingsWindow::OnFramesChanged();
+        }
+    }
+    if (wanted && explorer_addin::Attached()) {
+        std::vector<std::wstring> names(held->begin(), held->end());
+        std::sort(names.begin(), names.end());   // (stable parking slots)
+        if (!explorer_addin::Update(names)) {
+            m_addinFailedFor = m_desk.listView;
+            explorer_addin::Stop();
+            SettingsWindow::OnFramesChanged();
+        }
+    }
+    m_inUpdateAddin = false;
+}
+
+bool App::SetDesktopStore(DesktopStore to, HWND owner) {
+    if (m_cfg.global.desktopStore == to) return true;
+    std::vector<int> convert;
+    for (const auto& f : m_frames)
+        if (f->IsDesktopFrame() && f->Settings().store != to) convert.push_back(f->Id());
+    if (!convert.empty()) {
+        const std::wstring which = convert.size() == 1 ? std::wstring(L"your desktop item frame")
+                                                       : L"your " + std::to_wstring(convert.size()) + L" desktop item frames";
+        const std::wstring ask =
+            to == DesktopStore::Folder
+                ? L"Move the files of " + which + L" into folders of their own in " + fileops::Root() +
+                      L"?\n\nThe files are then really in the frames' folders, so nothing has to be hidden on the desktop. This PC, "
+                      L"the Recycle Bin and other system icons get a shortcut in their frame instead.\n\nPrograms that remember "
+                      L"where these files were (recent files lists) will look for them on the desktop."
+                : L"Move the files of " + which + L" back onto the desktop?\n\nDeskFrames keeps them hidden there while the frames "
+                      L"hold them.";
+        if (MessageBoxW(owner, ask.c_str(), DF_PRODUCT_NAME, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return false;
+    }
+    m_cfg.global.desktopStore = to;
+    m_cfg.global.storeTipShown = true;   // (the user knows about it now)
+    SaveSoon();
+    Log(L"desktop item frames keep their files %s (%zu to convert)", to == DesktopStore::Folder ? L"in their own folders" : L"on the desktop",
+        convert.size());
+    for (int id : convert) QueueFileJob([this, id, to]() { ConvertFrame(id, to); });
+    return true;
+}
+
+void App::ConvertFrame(int id, DesktopStore to) {
+    Frame* f = FindFrame(id);
+    if (!f || !f->IsDesktopFrame() || f->Settings().store == to) return;
+    FrameSettings s = f->Settings();
+    const std::wstring name = s.title.empty() ? std::wstring(kDesktopItemsName) : s.title;
+    if (to == DesktopStore::Folder) {
+        // Desktop → own folder: everything it holds moves into a new folder, in the order shown.
+        const std::vector<std::wstring> names = s.items;
+        std::wstring folder = s.folder;   // (one left over from an earlier conversion is used again)
+        if (folder.empty() || !fileops::FolderExists(folder)) folder = fileops::CreateFrameFolder(name);
+        if (folder.empty()) {
+            ShowBalloon(Balloon::Info, L"A frame could not get a folder", L"“" + name + L"” keeps its files on the desktop.");
+            return;
+        }
+        for (const auto& n : names) m_keepHidden.insert(shell::FoldKey(n));   // hidden until they are in the folder
+        s.store = DesktopStore::Folder;
+        s.folder = folder;
+        s.items.clear();
+        s.links.clear();
+        f->ApplySettings(s);
+        UpdateManagedSnapshot();
+        const auto failed = TakeIntoFolderNow(id, names, std::wstring(), false, true);
+        m_keepHidden.clear();
+        UpdateManagedSnapshot();
+        if (!failed.empty()) {   // (open in a program): back on the desktop, next to the frame
+            deskicons::Group g;
+            for (const auto& fl : failed) g.keys.push_back(shell::FoldKey(fl.name));
+            if (Frame* now = FindFrame(id)) g.target = now->ReservedRect();
+            PostRelease({std::move(g)});
+            ShowBalloon(Balloon::Info, L"Some items stayed on the desktop",
+                        (failed.size() == 1 ? std::wstring(L"1 item") : std::to_wstring(failed.size()) + L" items") + L" of “" + name +
+                            L"” could not be moved into its folder (open in a program?) and are on the desktop again.");
+        }
+        return;
+    }
+    // Own folder → desktop: everything in its folder moves onto the desktop, and the frame holds it there - from
+    // before the files arrive, so their icons are hidden as soon as they show up. Links: the frame holds the items
+    // they stand for, and the links go.
+    const std::wstring folder = s.folder;
+    std::vector<std::wstring> names = f->ItemNames();
+    std::unordered_map<std::wstring, size_t> pos;
+    for (size_t i = 0; i < s.items.size(); ++i) pos.emplace(shell::FoldKey(s.items[i]), i);
+    std::stable_sort(names.begin(), names.end(), [&](const std::wstring& a, const std::wstring& b) {
+        const auto pa = pos.find(shell::FoldKey(a)), pb = pos.find(shell::FoldKey(b));
+        return (pa != pos.end() ? pa->second : SIZE_MAX) < (pb != pos.end() ? pb->second : SIZE_MAX);
+    });
+    const std::wstring desk = KnownFolderPath(FOLDERID_Desktop);
+    if (desk.empty()) return;
+    std::vector<std::wstring> held, files;
+    for (const auto& n : names) {
+        const auto link = std::find_if(s.links.begin(), s.links.end(), [&](const LinkEntry& l) { return _wcsicmp(l.file.c_str(), n.c_str()) == 0; });
+        if (link != s.links.end()) {
+            held.push_back(link->original);
+            fileops::DeleteFileNow(folder + L"\\" + n);
+            continue;
+        }
+        files.push_back(folder + L"\\" + n);
+        held.push_back(desk + L"\\" + n);
+    }
+    s.store = DesktopStore::Desktop;
+    s.items = held;
+    s.links.clear();
+    f->ApplySettings(s);
+    const ULONGLONG quiet = GetTickCount64() + kReturnedQuietMs;
+    for (const auto& h : held) m_returned[shell::FoldKey(h)] = quiet;   // not "new" on the desktop
+    ReconcileLinks();   // its system icons are shown by Windows again - and held (hidden) by the frame
+    int left = 0;
+    if (!files.empty()) {
+        std::vector<fileops::MoveResult> results;
+        fileops::Move(files, desk, f->Hwnd(), fileops::MoveInteractive, results);
+        f = FindFrame(id);
+        for (const auto& r : results) {
+            const std::wstring expected = desk + L"\\" + fileops::FileNameOf(r.source);
+            if (r.dest.empty()) {
+                ++left;
+                if (f) f->RemoveItem(shell::FoldKey(expected));
+            } else if (f && !fileops::SamePath(r.dest, expected)) {   // renamed on the way
+                m_returned[shell::FoldKey(r.dest)] = quiet;
+                f->RenameItem(shell::FoldKey(expected), r.dest);
+            }
+        }
+    }
+    if (f) {
+        FrameSettings now = f->Settings();
+        if (left == 0 && fileops::RemoveEmptyFrameFolder(folder)) now.folder.clear();   // (else kept: what stayed is in there)
+        f->ApplySettings(now);
+        f->OnItemsChanged();
+    }
+    UpdateManagedSnapshot();
+    RequestIconSync(0);
+    SaveSoon();
+    SettingsWindow::OnFramesChanged();
+    if (left)
+        ShowBalloon(Balloon::Info, L"Some items stayed in the frame's folder",
+                    (left == 1 ? std::wstring(L"1 item is") : std::to_wstring(left) + L" items are") + L" still in " + folder +
+                        L" (in use, or skipped).");
 }
 
 // Other desktop-level windows (other fence programs, desktop widgets) sit between the desktop and
@@ -1595,7 +2207,12 @@ int App::SortDesktopNow() {
         it->second.push_back(item.path);
         ++n;
     }
-    for (auto& [frame, names] : plan) AssignDesktopItems(frame, names);
+    for (auto& [frame, names] : plan) {
+        if (frame->HasOwnFolder())   // moved into its folder right away (and again while a file is still open)
+            for (const auto& name : names) QueueRuleMove(frame, name, 0);
+        else
+            AssignDesktopItems(frame, names);
+    }
     Log(L"rules: sorted %d desktop item(s) into %zu frame(s)", n, plan.size());
     return n;
 }
@@ -1649,7 +2266,7 @@ void App::ReplaceFrames(std::vector<FrameSettings> list) {
     }
     m_cfg.global.nextId = std::max(m_cfg.global.nextId, maxId + 1);
     m_desktopFramesUsed = true;   // icons that the old frames held come back if no frame holds them now
-    UpdateManagedSnapshot();
+    ReconcileLinks();             // (also the held icons)
     EnsureZOrder();
     SaveSoon();
     OnFramesChanged();
@@ -1701,6 +2318,7 @@ std::wstring App::RunningMarker() const { return Config::Directory() + L"\\runni
 
 void App::RecoverDesktopIcons(bool report) {
     if (m_quickHidden) SetQuickHidden(false);
+    ReconcileLinks();   // system icons hidden for DeskFrames links that are gone come back
     RefreshDesktopWindows();
     if (m_desk.listView && !IsWindowVisible(m_desk.listView)) ShowDesktopIcons(m_desk.listView, true);
     m_desktopFramesUsed = true;   // a pass also when no frame holds icons: parked icons come back
@@ -1875,27 +2493,15 @@ LRESULT App::OnCtrlMessage(UINT msg, WPARAM wp, LPARAM lp) {
         OnDeskDrag(wp, POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
         return 0;
     case WM_DF_REMOVEFRAME: {
+        // (In line with the file moves: a frame whose items go back to the desktop moves them first.)
         const int id = (int)wp;
-        auto it = std::find_if(m_frames.begin(), m_frames.end(), [id](const std::unique_ptr<Frame>& f) { return f->Id() == id; });
-        if (it != m_frames.end()) {
-            DetachFromGroup(it->get());   // (normally done already)
-            // A removed desktop item frame leaves its icons on the desktop, where the frame was.
-            deskicons::Group g;
-            if ((*it)->IsDesktopFrame()) {
-                for (const auto& k : (*it)->Settings().items) g.keys.push_back(shell::FoldKey(k));
-                g.target = (*it)->Settings().rect;
-                g.inside = true;
-            }
-            (*it)->Destroy();
-            m_frames.erase(it);
-            UpdateManagedSnapshot();
-            if (!g.keys.empty()) PostRelease({std::move(g)});
-            SaveSoon();
-            OnFramesChanged();
-            RequestIconSync();
-        }
+        const bool putBack = lp != 0;
+        QueueFileJob([this, id, putBack]() { RemoveFrameNow(id, putBack); });
         return 0;
     }
+    case WM_DF_FILEJOBS:
+        RunFileJobs();
+        return 0;
     case WM_DF_DESKTOPNOTIFY: {
         PIDLIST_ABSOLUTE* pidls = nullptr;
         LONG ev = 0;
@@ -1927,8 +2533,9 @@ LRESULT App::OnCtrlMessage(UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == TmrSave) { KillTimer(m_ctrl, TmrSave); SaveNow(); }
         else if (wp == TmrZCheck) {
             EnsureZOrder();
-            // Safety net for icon moves nobody announced: re-check every 30 s while frames hold icons.
-            if (++m_zTicks % 15 == 0 && !ManagedSnapshot()->empty()) RequestIconSync(0);
+            // Safety net for icon moves nobody announced: re-check every 30 s while frames hold icons (not needed while
+            // the Explorer add-in hides them).
+            if (++m_zTicks % 15 == 0 && !ManagedSnapshot()->empty() && !explorer_addin::Attached()) RequestIconSync(0);
         }
         else if (wp == TmrZSoon) { KillTimer(m_ctrl, TmrZSoon); EnsureZOrder(); }
         else if (wp == TmrSync) { KillTimer(m_ctrl, TmrSync); SyncIconsNow(); }
@@ -1944,6 +2551,7 @@ LRESULT App::OnCtrlMessage(UINT msg, WPARAM wp, LPARAM lp) {
             SetTimer(m_ctrl, TmrUpdate, kUpdateTimerMs, nullptr);
         }
         else if (wp == TmrMonitors) { KillTimer(m_ctrl, TmrMonitors); OnMonitorsChanged(); }
+        else if (wp == TmrRuleMoves) RunRuleMoves();
         return 0;
     case WM_HOTKEY:
         if (wp == (WPARAM)(kHotkeyBase + HotkeyPeek)) {

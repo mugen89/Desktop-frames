@@ -377,6 +377,25 @@ int SaveLayout(const std::wstring& file) {
     return WriteLayout(d, file);
 }
 
+int CountPresent(const std::vector<std::wstring>& keys) {
+    if (keys.empty()) return 0;
+    std::lock_guard<std::mutex> guard(g_iconLock);
+    ComPtr<IFolderView> view;
+    ComPtr<IShellFolder> desktop;
+    ComPtr<IEnumIDList> en;
+    if (FAILED(GetDesktopView(view)) || FAILED(SHGetDesktopFolder(&desktop)) || FAILED(view->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&en))) || !en)
+        return -1;
+    KeySet want(keys.begin(), keys.end());
+    int n = 0;
+    LPITEMIDLIST pidl = nullptr;
+    while (!want.empty() && en->Next(1, &pidl, nullptr) == S_OK && pidl) {
+        if (want.erase(shell::FoldKey(shell::NameOf(desktop.Get(), pidl, SHGDN_FORPARSING)))) ++n;
+        CoTaskMemFree(pidl);
+        pidl = nullptr;
+    }
+    return n;
+}
+
 std::vector<std::wstring> ItemsInRect(const RECT& screenRect) {
     std::lock_guard<std::mutex> guard(g_iconLock);
     std::vector<std::wstring> names;

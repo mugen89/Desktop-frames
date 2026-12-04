@@ -15,11 +15,21 @@ rem    local (default) update check, download and verification against a test se
 rem          (reads build\DeskFramesSetup.exe and build\bin\DeskFrames.exe: run build.bat first).
 rem    online / all  also asks the real GitHub API. No setup is ever started.
 rem
-rem  build\test\features_test.exe <empty work folder> [safe|desktop]
-rem    safe (default) quick-hide, Peek, shortcuts, sorting rules, saved layouts, frame places per monitor setup and
-rem          the crash marker, in an isolated config (Peek darkens the screen for a moment).
-rem    desktop  also hides the real desktop icons for a moment and sorts test files created on the real desktop
-rem          (deleted at the end) - back up the icon layout first.
+rem  build\test\features_test.exe <empty work folder> [safe|desktop|windows|addin|explorer]
+rem    safe (default) quick-hide, Peek, shortcuts, sorting rules, saved layouts, frame places per monitor setup,
+rem          the crash marker, double-click to open a frame's folder, frames with folders of their own (test files)
+rem          - in an isolated config (Peek darkens the screen for a moment; ExplorerAddin=0).
+rem    desktop  also hides the real desktop icons for a moment, sorts test files created on the real desktop, takes
+rem          test files and This PC into a frame's folder and back, converts a frame both ways (all put back at
+rem          the end) - back up the icon layout first.
+rem    windows  also opens real Explorer windows (closed again). addin  also the Explorer add-in in the real
+rem          explorer.exe and a second DeskFrames (build\bin) ended by force. explorer  only measures.
+rem
+rem  build\test\addin_probe.exe <empty work folder> [log|hold]
+rem    The Explorer add-in in the real explorer.exe (a copy of build\bin\DeskFramesExplorer.dll stays loaded there,
+rem    idle, until Explorer restarts). log: attaches with nothing held and logs what Explorer does with the desktop
+rem    icons (F5, a new file, Ctrl+A, keys) to %TEMP%\DeskFramesExplorer.log. hold: also holds a test file on the
+rem    desktop and checks that it is never shown, selected or focused. Back up the icon layout first.
 rem ===========================================================================
 setlocal EnableExtensions
 cd /d "%~dp0.."
@@ -41,14 +51,17 @@ set "CFLAGS=/nologo /std:c++20 /utf-8 /W4 /permissive- /EHsc /MP /DUNICODE /D_UN
 set "LIBS=user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib comctl32.lib comdlg32.lib shlwapi.lib advapi32.lib uuid.lib propsys.lib shcore.lib dwmapi.lib windowscodecs.lib winhttp.lib bcrypt.lib version.lib ws2_32.lib"
 set "SRCS="
 for %%f in (src\app\*.cpp) do if /i not "%%~nxf"=="main.cpp" call set "SRCS=%%SRCS%% "%%f""
-rc /nologo /I src\common /I res /fo "%OBJ%\app.res" src\app\app.rc || exit /b 1
+if not exist "%ROOT%\build\bin\DeskFramesExplorer.dll" ( echo [error] run build.bat first: the tests carry build\bin\DeskFramesExplorer.dll & exit /b 1 )
+rc /nologo /I src\common /I res /I "%ROOT%\build\bin" /fo "%OBJ%\app.res" src\app\app.rc || exit /b 1
 cl %CFLAGS% /Fo"%OBJ%\app\\" /c %SRCS% || exit /b 1
-cl %CFLAGS% /Fo"%OBJ%\tests\\" /c tests\tabs_test.cpp tests\update_test.cpp tests\features_test.cpp || exit /b 1
+cl %CFLAGS% /Fo"%OBJ%\tests\\" /c tests\tabs_test.cpp tests\update_test.cpp tests\features_test.cpp tests\addin_probe.cpp || exit /b 1
 set "LFLAGS=/nologo /SUBSYSTEM:CONSOLE /MANIFEST:EMBED /MANIFESTINPUT:src\app\app.manifest"
 link %LFLAGS% /OUT:"%OUT%\tabs_test.exe" "%OBJ%\app\*.obj" "%OBJ%\tests\tabs_test.obj" "%OBJ%\app.res" %LIBS% || exit /b 1
 link %LFLAGS% /OUT:"%OUT%\update_test.exe" "%OBJ%\app\*.obj" "%OBJ%\tests\update_test.obj" "%OBJ%\app.res" %LIBS% || exit /b 1
 link %LFLAGS% /OUT:"%OUT%\features_test.exe" "%OBJ%\app\*.obj" "%OBJ%\tests\features_test.obj" "%OBJ%\app.res" %LIBS% || exit /b 1
+link %LFLAGS% /OUT:"%OUT%\addin_probe.exe" "%OBJ%\app\*.obj" "%OBJ%\tests\addin_probe.obj" "%OBJ%\app.res" %LIBS% || exit /b 1
 echo.
 echo Built %OUT%\tabs_test.exe
 echo Built %OUT%\update_test.exe
 echo Built %OUT%\features_test.exe
+echo Built %OUT%\addin_probe.exe

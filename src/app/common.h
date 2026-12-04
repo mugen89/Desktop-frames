@@ -58,6 +58,7 @@ enum : UINT {
     WM_DF_RENAMEDONE,             // frame: inline rename finished (wParam = commit)
     WM_DF_DESKTOPNOTIFY,          // controller: files appeared on the desktop (icons may need pushing)
     WM_DF_UPDATE,                 // controller: update check / download result (see updater.h)
+    WM_DF_FILEJOBS,               // controller: run the queued file moves of own-folder frames (App::QueueFileJob)
 };
 
 // PIDL ownership helper

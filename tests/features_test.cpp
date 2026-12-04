@@ -8,16 +8,30 @@
 //   desktop         also: quick-hide hides the real desktop icons for a moment, and sorting rules take test files
 //                   created on the real desktop (deleted at the end). Back up the icon layout first:
 //                   DeskFrames.exe /icons-save <file>
+//   windows         also: double-clicks open real Explorer windows (the test folder, the Recycle Bin) - each is
+//                   closed again as soon as it is found
+//   addin           also: the Explorer add-in in the real explorer.exe - a test icon held through F5 and Ctrl+A, and
+//                   a second DeskFrames (build\bin) ended by force (its add-in shows its icon again). A copy of the
+//                   add-in stays loaded, idle, in Explorer until it restarts.
+//   explorer        only: measures what the calls DeskFrames makes into Explorer cost Explorer's memory
+//                   (read-only: reads the desktop icons' positions many times)
 // Mouse input is sent as window messages; the real mouse pointer never moves.
 #include "app.h"
 #include "frame.h"
 #include "shell.h"
 #include "desktop.h"
+#include "desktopicons.h"
 #include "hotkeys.h"
 #include "rules.h"
 #include "layouts.h"
 #include "settings_window.h"
+#include "fileops.h"
+#include "explorer_addin.h"
+#include "addin_protocol.h"
 #include <wincodec.h>
+#include <exdisp.h>
+#include <shlguid.h>
+#include <psapi.h>
 #include <cstdio>
 #include <cstdarg>
 #include <fstream>
@@ -80,6 +94,16 @@ static bool SameRect(const RECT& a, const RECT& b) { return EqualRect(&a, &b) !=
 class FrameTest {
 public:
     static bool Loaded(Frame* f) { return f->m_state == Frame::State::Normal && !f->m_loading; }
+    // Names (in-folder parsing names) of the items shown, in display order, joined with " | ".
+    static std::wstring Shown(Frame* f) {
+        std::wstring s;
+        for (const auto& it : f->m_items) s += (s.empty() ? L"" : L" | ") + it->key;
+        return s;
+    }
+    static size_t ItemCount(Frame* f) { return f->m_items.size(); }
+    static void Arrange(Frame* f, const std::vector<std::wstring>& names, int at) { f->ArrangeItems(names, at); }
+    static bool Missing(Frame* f) { return f->m_state == Frame::State::Missing; }
+    static void Retry(Frame* f) { f->DoAction(Frame::ActRetry); }
     static int IndexOfKey(Frame* f, const std::wstring& key) {
         for (size_t i = 0; i < f->m_items.size(); ++i)
             if (_wcsicmp(f->m_items[i]->key.c_str(), key.c_str()) == 0) return (int)i;
@@ -88,6 +112,40 @@ public:
     static bool NavigateInto(Frame* f, int i) { return f->TryNavigateInto(i); }   // (what a double-click tries first)
     static size_t Depth(Frame* f) { return f->m_history.size(); }
     static void Back(Frame* f) { f->GoBack(); }
+    enum Opens { InFrame, OwnWindow, Verb };
+    // How item i opens; `target` gets the comparison form of the folder's parsing name.
+    static Opens OpensAs(Frame* f, int i, std::wstring* target = nullptr) {
+        PidlPtr t;
+        const Frame::OpenKind k = f->OpenTargetOf(i, t);
+        if (target) *target = t ? shell::FoldKey(shell::ParsingName(t.get())) : std::wstring();
+        return k == Frame::OpenKind::InFrame ? InFrame : k == Frame::OpenKind::OwnWindow ? OwnWindow : Verb;
+    }
+    // A point (client coordinates) on item i - or, for i < 0, on empty space; false if there is none.
+    static bool FindPoint(Frame* f, int i, POINT& out) {
+        RECT rc{};
+        GetClientRect(f->Hwnd(), &rc);
+        for (int y = rc.bottom - 24; y >= rc.top + 4; y -= 4)
+            for (int x = rc.left + 24; x < rc.right - 24; x += 4) {
+                const Frame::Hit h = f->HitTest(POINT{x, y});
+                if (i < 0 ? h.kind == Frame::HitKind::Empty : (h.kind == Frame::HitKind::Item && h.index == i)) {
+                    out = POINT{x, y};
+                    return true;
+                }
+            }
+        return false;
+    }
+    // A double-click as window messages (`keys`: MK_CONTROL / MK_SHIFT held); returns how long the frame took to
+    // handle it (ms).
+    static DWORD DoubleClick(Frame* f, POINT pt, WPARAM keys = 0) {
+        const LPARAM lp = MAKELPARAM(pt.x, pt.y);
+        SendMessageW(f->Hwnd(), WM_LBUTTONDOWN, MK_LBUTTON | keys, lp);
+        SendMessageW(f->Hwnd(), WM_LBUTTONUP, keys, lp);
+        const ULONGLONG t0 = GetTickCount64();
+        SendMessageW(f->Hwnd(), WM_LBUTTONDBLCLK, MK_LBUTTON | keys, lp);
+        const DWORD took = (DWORD)(GetTickCount64() - t0);
+        SendMessageW(f->Hwnd(), WM_LBUTTONUP, keys, lp);
+        return took;
+    }
 };
 
 class AppTest {
@@ -105,6 +163,18 @@ public:
     static void EnsureOnScreen() { A().EnsureFramesOnScreen(); }
     static bool AboveDesktop(HWND h) { return A().IsAboveDesktop(h, A().DesktopHost()); }
     static void SaveNow() { A().SaveNow(); }
+    // Own folders
+    static std::vector<App::TakeFailure> TakeNow(Frame* f, const std::vector<std::wstring>& names, int at, bool silent) {
+        return A().TakeIntoFolderNow(f->Id(), names, at >= 0 ? f->ItemKeyAt(at) : std::wstring(), silent);
+    }
+    static void RuleMove(Frame* f, const std::wstring& name, ULONGLONG delayMs) { A().QueueRuleMove(f, name, delayMs); }
+    static size_t PendingRuleMoves() { return A().m_ruleMoves.size(); }
+    static void RemoveNow(int id, bool putBack) { A().RemoveFrameNow(id, putBack); }
+    static void Convert(int id, DesktopStore to) {   // what Settings → "Keep their files" does after the question
+        A().m_cfg.global.desktopStore = to;
+        A().ConvertFrame(id, to);
+    }
+    static bool FileJobsIdle() { return A().m_fileJobs.empty() && !A().m_fileJobRunning; }
 };
 
 static App& A() { return App::Get(); }
@@ -221,6 +291,78 @@ static void TestLayoutFiles() {
     Check(!setup.empty() && setup == layouts::MonitorSetup(), L"current monitors: %s", setup.c_str());
 }
 
+static void TestFolderNames() {
+    wprintf(L"\n== frame folders: names and where they are ==\n");
+    using fileops::SafeFolderName;
+    Check(SafeFolderName(L"Work") == L"Work" && SafeFolderName(L"a/b:c*?") == L"a_b_c__" && SafeFolderName(L"  Tabs \t") == L"Tabs",
+          L"plain names stay; forbidden characters become _ (\"%s\")", SafeFolderName(L"a/b:c*?").c_str());
+    Check(SafeFolderName(L"CON") == L"CON_" && SafeFolderName(L"nul.txt") == L"nul_.txt" && SafeFolderName(L"LPT9") == L"LPT9_" &&
+              SafeFolderName(L"COM0") == L"COM0" && SafeFolderName(L"Console") == L"Console",
+          L"reserved device names get a _ (CON, nul.txt, LPT9), others do not (COM0, Console)");
+    Check(SafeFolderName(L"Notes...") == L"Notes" && SafeFolderName(L"") == L"Desktop items" && SafeFolderName(L" . . ") == L"Desktop items",
+          L"no trailing dots or spaces; nothing left = \"Desktop items\"");
+    Check(SafeFolderName(std::wstring(100, L'x')).size() == 80, L"at most 80 characters");
+    const std::wstring dir = g_work + L"\\names";
+    SHCreateDirectoryExW(nullptr, (dir + L"\\Work").c_str(), nullptr);
+    SHCreateDirectoryExW(nullptr, (dir + L"\\Work 2").c_str(), nullptr);
+    WriteText(dir + L"\\a.txt", "x");
+    Check(fileops::UniqueChildName(dir, L"Work") == L"Work 3" && fileops::UniqueChildName(dir, L"Play") == L"Play",
+          L"a name that is taken gets a number (Work -> %s)", fileops::UniqueChildName(dir, L"Work").c_str());
+    Check(fileops::UniqueChildName(dir, L"a.txt", true) == L"a (2).txt" && fileops::UniqueChildName(dir, L"Work", false, dir + L"\\Work") == L"Work",
+          L"files: \"a (2).txt\"; the folder being renamed counts as free");
+    const std::wstring desk = KnownFolderPath(FOLDERID_Desktop);
+    const std::wstring def = fileops::DefaultRoot();
+    Check(fileops::SamePath(def, fileops::ParentOf(desk) + L"\\DeskFrames"), L"the frames' folders are next to the Desktop folder: %s", def.c_str());
+    const std::wstring root = fileops::Root();
+    Check(fileops::SamePath(root, g_work + L"\\DeskFrames") && fileops::FolderExists(root),
+          L"an instance with its own config file keeps them next to it: %s", root.c_str());
+}
+
+static void TestStoreConfig() {
+    wprintf(L"\n== where desktop item frames keep their files (config) ==\n");
+    const std::wstring file = g_work + L"\\store-test.ini";
+    Config c;
+    c.global.desktopStore = DesktopStore::Folder;
+    c.global.openOnDoubleClick = false;
+    c.global.storeTipShown = true;
+    FrameSettings f;
+    f.id = 5;
+    f.kind = FrameKind::DesktopItems;
+    f.store = DesktopStore::Folder;
+    f.folder = g_work + L"\\DeskFrames\\Work";
+    f.items = {L"b.txt", L"This PC.lnk", L"a.txt"};
+    f.links = {LinkEntry{L"This PC.lnk", L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"}};
+    f.rect = RECT{10, 10, 410, 310};
+    c.frames.push_back(f);
+    FrameSettings g = f;   // another frame with a folder of its own may have a file of the same name
+    g.id = 6;
+    g.folder = g_work + L"\\DeskFrames\\Play";
+    g.items = {L"a.txt"};
+    g.links.clear();
+    c.frames.push_back(g);
+    c.SaveTo(file);
+    Config d;
+    d.LoadFrom(file);
+    const bool same = d.frames.size() == 2 && d.frames[0].store == DesktopStore::Folder && d.frames[0].folder == f.folder &&
+                      d.frames[0].items == f.items && d.frames[0].links.size() == 1 && d.frames[0].links[0].file == L"This PC.lnk" &&
+                      d.frames[0].links[0].original == f.links[0].original && d.frames[1].items == g.items;
+    Check(same, L"Store, Folder, Item (in-folder names, both frames keep a.txt) and Link= read back");
+    Check(d.global.desktopStore == DesktopStore::Folder && !d.global.openOnDoubleClick && d.global.storeTipShown,
+          L"DesktopStore, OpenOnDoubleClick and StoreTipShown read back");
+    // A config from 1.4.x: desktop item frames, no DesktopStore / Store - they keep their files on the desktop.
+    WriteText(file, "[General]\r\nWelcomed=1\r\n\r\n[Frame1]\r\nKind=desktop\r\nFolder=\r\nItem=C:\\Users\\x\\Desktop\\a.txt\r\n"
+                    "Rect=10,10,400,300\r\n\r\n[Frame2]\r\nKind=folder\r\nFolder=C:\\\r\nRect=500,10,400,300\r\n");
+    d.LoadFrom(file);
+    Check(d.global.desktopStore == DesktopStore::Desktop && d.frames.size() == 2 && d.frames[0].store == DesktopStore::Desktop &&
+              d.frames[0].items.size() == 1,
+          L"a 1.4 config with desktop item frames: files stay on the desktop (DesktopStore=desktop)");
+    WriteText(file, "[General]\r\nWelcomed=1\r\n\r\n[Frame2]\r\nKind=folder\r\nFolder=C:\\\r\nRect=500,10,400,300\r\n");
+    d.LoadFrom(file);
+    Check(d.global.desktopStore == DesktopStore::Folder, L"... without any: new desktop item frames get folders of their own");
+    Check(d.global.openOnDoubleClick, L"double-click opens the folder by default");
+    DeleteFileW(file.c_str());
+}
+
 // ---- with the app ----------------------------------------------------------------------------------------
 static void WriteConfig(const std::wstring& cfg, const std::wstring& data) {
     auto frame = [&](int id, const wchar_t* kind, const std::wstring& folder, const wchar_t* title, int x, int y, const wchar_t* rules) {
@@ -229,8 +371,10 @@ static void WriteConfig(const std::wstring& cfg, const std::wstring& data) {
         if (*rules) s += std::wstring(L"Rules=") + rules + L"\r\n";
         return s;
     };
+    // (ExplorerAddin=0: nothing goes into Explorer - the "addin" phase turns it on)
     std::wstring t = L"[General]\r\nDrawToCreate=0\r\nPushIcons=0\r\nWelcomed=1\r\nNextId=20\r\nCheckForUpdates=0\r\nLastVersion=" DF_VERSION_STR
-                     L"\r\nQuickHide=1\r\nQuickHideIcons=1\r\nQuickHideTipShown=1\r\nPeekHotkey=Ctrl+Alt+Shift+F11\r\nMonitorLayouts=1\r\n";
+                     L"\r\nQuickHide=1\r\nQuickHideIcons=1\r\nQuickHideTipShown=1\r\nPeekHotkey=Ctrl+Alt+Shift+F11\r\nMonitorLayouts=1\r\n"
+                     L"ExplorerAddin=0\r\n";
     // (QuickHideIcons=1 is how 1.4.0 saved its default: 1.4.1 no longer reads it - quick-hide hides frames only)
     t += frame(1, L"folder", data + L"\\Alpha", L"Alpha", 200, 300, L"");
     t += frame(2, L"folder", data + L"\\Beta", L"Beta", 700, 300, L"");
@@ -316,10 +460,18 @@ static void TestPeek() {
     SendMessageW(AppTest::Ctrl(), WM_HOTKEY, 0x4446 + App::HotkeyPeek, 0);
     Check(on && !A().Peeking(), L"the Peek shortcut starts and ends it");
     A().SetQuickHidden(true);
-    A().StartPeek();
+    // (Peek cancels itself when Windows keeps the foreground elsewhere - a test run in the background, while
+    // someone works, sometimes gets that answer: try again.)
+    for (int i = 0; i < 4 && !A().Peeking(); ++i) {
+        if (i) Pump(400);
+        A().StartPeek();
+    }
+    const bool peekStarted = A().Peeking();
     const bool shownDuringPeek = Visible(alpha);
     A().EndPeek();
-    Check(shownDuringPeek && !Visible(alpha) && A().QuickHidden(), L"Peek shows quick-hidden frames and hides them again after");
+    const bool hiddenAfter = !Visible(alpha) && A().QuickHidden();
+    Check(shownDuringPeek && hiddenAfter, L"Peek shows quick-hidden frames and hides them again after (peek %d, shown %d, hidden after %d)",
+          peekStarted, shownDuringPeek, hiddenAfter);
     A().SetQuickHidden(false);
     SendMessageW(AppTest::Ctrl(), WM_HOTKEY, 0x4446 + App::HotkeyQuickHide, 0);
     const bool hid = A().QuickHidden();
@@ -472,6 +624,10 @@ static void TestSpecialFolders(const std::wstring& data) {
           L"the Recycle Bin is a folder, but it is not opened inside a frame");
     Check(pc && !shell::OpensInFrame(AttrsOf(pc.get())), L"neither is This PC");
     Check(alpha && shell::OpensInFrame(AttrsOf(alpha.get())), L"a folder on disk is");
+    // (A desktop item frame holding the Recycle Bin asks the desktop folder - SHBindToParent's parent here.)
+    const bool own = shell::IsVirtualFolder(AttrsOf(bin.get())) && shell::IsVirtualFolder(AttrsOf(pc.get())) &&
+                     !shell::IsVirtualFolder(AttrsOf(alpha.get()));
+    Check(own, L"the Recycle Bin and This PC open in their own window; a folder on disk does not");
     // A folder frame with a shortcut to the Recycle Bin, one to a folder, and a .zip file.
     const std::wstring links = data + L"\\Links";
     SHCreateDirectoryExW(nullptr, links.c_str(), nullptr);
@@ -488,11 +644,397 @@ static void TestSpecialFolders(const std::wstring& data) {
     Check(binStays, L"a shortcut to the Recycle Bin is not opened inside the frame (it opens its own window)");
     const bool zipStays = iZip >= 0 && !FrameTest::NavigateInto(f, iZip) && FrameTest::Depth(f) == 0;
     Check(zipStays, L"a .zip file is not browsed inside the frame");
+    std::wstring binTarget;
+    const bool binOwn = iBin >= 0 && FrameTest::OpensAs(f, iBin, &binTarget) == FrameTest::OwnWindow &&
+                        binTarget == shell::FoldKey(L"::{645FF040-5081-101B-9F08-00AA002F954E}");
+    Check(binOwn, L"... it opens the Recycle Bin in a window of its own (target %s)", binTarget.c_str());
+    const bool kinds = iZip >= 0 && iAlpha >= 0 && FrameTest::OpensAs(f, iZip) == FrameTest::Verb &&
+                       FrameTest::OpensAs(f, iAlpha) == FrameTest::InFrame;
+    Check(kinds, L"the .zip file gets its default verb, the folder shortcut the frame");
+    POINT empty{};
+    Check(FrameTest::FindPoint(f, -1, empty), L"the frame has empty space to double-click (at %ld,%ld)", empty.x, empty.y);
     const bool alphaIn = iAlpha >= 0 && FrameTest::NavigateInto(f, iAlpha) && FrameTest::Depth(f) == 1;
     Check(alphaIn, L"a shortcut to a folder still opens inside the frame");
     FrameTest::Back(f);
     A().RemoveFrame(f, false);
     Pump(300);
+}
+
+// A double-click on an empty spot of a frame opens the folder it shows (windows are not opened: the test hook
+// reports what would open).
+static void TestOpenOnDoubleClick(const std::wstring& data) {
+    wprintf(L"\n== double-click an empty spot: the frame's folder opens in Explorer ==\n");
+    std::vector<std::pair<std::wstring, size_t>> opened;
+    shell::SetOpenFolderHookForTests([&](const std::wstring& folder, size_t selected) { opened.emplace_back(shell::FoldKey(folder), selected); });
+    Frame* alpha = ById(1);
+    Frame* inbox = ById(3);   // a desktop item frame that keeps its files on the desktop
+    POINT pt{}, inboxPt{};
+    const bool found = alpha && inbox && PumpUntil([&] { return FrameTest::Loaded(alpha) && FrameTest::Loaded(inbox); }, 5000) &&
+                       FrameTest::FindPoint(alpha, -1, pt) && FrameTest::FindPoint(inbox, -1, inboxPt);
+    Check(found, L"Alpha and Inbox have empty space (Alpha at %ld,%ld)", pt.x, pt.y);
+    if (!found) { shell::SetOpenFolderHookForTests(nullptr); return; }
+    const DWORD took = FrameTest::DoubleClick(alpha, pt);
+    const bool one = opened.size() == 1 && opened[0].first == shell::FoldKey(data + L"\\Alpha") && opened[0].second == 0;
+    Check(one, L"a double-click opens Alpha's folder, nothing selected (%zu opened, %lu ms)", opened.size(), took);
+    opened.clear();
+    FrameTest::DoubleClick(alpha, pt, MK_CONTROL);
+    FrameTest::DoubleClick(alpha, pt, MK_SHIFT);
+    Check(opened.empty(), L"not with Ctrl or Shift held (they add to the selection)");
+    FrameTest::DoubleClick(inbox, inboxPt);
+    Check(opened.empty(), L"not in a frame that keeps its files on the desktop (it would open the whole Desktop folder)");
+    A().Global().openOnDoubleClick = false;
+    FrameTest::DoubleClick(alpha, pt);
+    A().Global().openOnDoubleClick = true;
+    Check(opened.empty(), L"not with the option turned off");
+    shell::SetOpenFolderHookForTests(nullptr);
+}
+
+static bool Exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+
+// Desktop item frames that keep their files in a folder of their own - with stand-ins for desktop files (files in
+// a test folder): nothing on the real desktop changes.
+static void TestOwnFolders() {
+    wprintf(L"\n== desktop item frames with a folder of their own (test files, not the desktop) ==\n");
+    Frame* inbox = ById(3);
+    Check(inbox && inbox->KeepsFilesOnDesktop() && A().Global().desktopStore == DesktopStore::Desktop,
+          L"the 1.4 test config: its desktop item frames keep their files on the desktop");
+    A().Global().desktopStore = DesktopStore::Folder;   // new desktop item frames get folders of their own
+    Frame* f = A().CreateFrame(RECT{300, 650, 760, 930}, L"", FrameKind::DesktopItems);
+    if (!f || !f->HasOwnFolder()) { Check(false, L"a new desktop item frame with a folder of its own"); return; }
+    const int id = f->Id();
+    std::wstring folder = f->Settings().folder;
+    Check(fileops::SamePath(folder, fileops::Root() + L"\\Desktop items") && fileops::FolderExists(folder),
+          L"a new desktop item frame has its own folder: %s", folder.c_str());
+    Check(PumpUntil([&] { return FrameTest::Loaded(f); }, 4000), L"it shows that (empty) folder");
+    const std::wstring src = g_work + L"\\src";
+    SHCreateDirectoryExW(nullptr, src.c_str(), nullptr);
+    for (const wchar_t* n : {L"DFTEST-a.txt", L"DFTEST-b.txt", L"DFTEST-c.txt"}) WriteText(src + L"\\" + n, "DeskFrames round 8 test file\r\n");
+
+    auto failed = AppTest::TakeNow(f, {src + L"\\DFTEST-a.txt", src + L"\\DFTEST-b.txt"}, -1, false);
+    PumpUntil([&] { return FrameTest::ItemCount(f) == 2; }, 4000);
+    Check(failed.empty() && Exists(folder + L"\\DFTEST-a.txt") && !Exists(src + L"\\DFTEST-a.txt") &&
+              FrameTest::Shown(f) == L"DFTEST-a.txt | DFTEST-b.txt",
+          L"taken in: the files moved into its folder, shown in that order (%s)", FrameTest::Shown(f).c_str());
+    failed = AppTest::TakeNow(f, {src + L"\\DFTEST-c.txt"}, 0, false);
+    PumpUntil([&] { return FrameTest::ItemCount(f) == 3; }, 4000);
+    Check(failed.empty() && FrameTest::Shown(f) == L"DFTEST-c.txt | DFTEST-a.txt | DFTEST-b.txt",
+          L"dropped in front of the first item: shown first (%s)", FrameTest::Shown(f).c_str());
+    FrameTest::Arrange(f, {L"DFTEST-a.txt"}, 3);
+    const auto& order = f->Settings().items;
+    Check(FrameTest::Shown(f) == L"DFTEST-c.txt | DFTEST-b.txt | DFTEST-a.txt" && order.size() == 3 && order[2] == L"DFTEST-a.txt",
+          L"its own items rearranged (manual order, saved by name): %s", FrameTest::Shown(f).c_str());
+
+    // A name clash, silently (sorting rules): Windows names it "name - Copy", nothing is replaced.
+    WriteText(src + L"\\DFTEST-b.txt", "the second b\r\n");
+    failed = AppTest::TakeNow(f, {src + L"\\DFTEST-b.txt"}, -1, true);
+    PumpUntil([&] { return FrameTest::ItemCount(f) == 4; }, 4000);
+    std::ifstream firstB(folder + L"\\DFTEST-b.txt");
+    const std::string firstText((std::istreambuf_iterator<char>(firstB)), std::istreambuf_iterator<char>());
+    firstB.close();
+    const std::wstring shownClash = FrameTest::Shown(f);
+    Check(failed.empty() && fileops::FolderContents(folder).size() == 4 && firstText.find("round 8") != std::string::npos &&
+              !Exists(src + L"\\DFTEST-b.txt"),
+          L"a name clash without dialogs: renamed, the first one is kept (%s)", shownClash.c_str());
+
+    // A file that is still open (a download being written): tried again until it is closed.
+    const std::wstring busy = src + L"\\DFTEST-busy.txt";
+    HANDLE h = CreateFileW(busy.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD written = 0;
+    WriteFile(h, "busy", 4, &written, nullptr);
+    AppTest::RuleMove(f, busy, 0);
+    Pump(3000);
+    const bool waited = Exists(busy) && !Exists(folder + L"\\DFTEST-busy.txt") && AppTest::PendingRuleMoves() == 1;
+    CloseHandle(h);
+    const bool moved = PumpUntil([&] { return Exists(folder + L"\\DFTEST-busy.txt"); }, 6000);
+    Check(waited && moved, L"a file that is open is tried again, and moves once it is closed (waited %d, moved %d)", waited, moved);
+
+    // Renamed outside DeskFrames (as in Explorer): it keeps its place.
+    PumpUntil([&] { return FrameTest::ItemCount(f) == 5; }, 3000);
+    // (Windows' own watch on the folder reports new files, but not renames: Explorer - and programs that use the
+    // shell - announce them, as here.)
+    const ULONGLONG t0 = GetTickCount64();
+    const std::wstring oldC = folder + L"\\DFTEST-c.txt", newC = folder + L"\\DFTEST-c renamed.txt";
+    MoveFileW(oldC.c_str(), newC.c_str());
+    SHChangeNotify(SHCNE_RENAMEITEM, SHCNF_PATHW | SHCNF_FLUSH, oldC.c_str(), newC.c_str());
+    const bool keptPlace = PumpUntil([&] { return FrameTest::Shown(f).rfind(L"DFTEST-c renamed.txt |", 0) == 0; }, 8000);
+    const ULONGLONG tookRename = GetTickCount64() - t0;
+    const std::wstring shownRename = FrameTest::Shown(f);
+    Check(keptPlace, L"an item renamed in its folder keeps its place (%llu ms: %s)", tookRename, shownRename.c_str());
+    // (Windows does not always report files that other programs save: the frame also checks its folder every 3 s.)
+    const ULONGLONG t1 = GetTickCount64();
+    WriteText(folder + L"\\DFTEST-new.txt", "saved by another program\r\n");
+    const bool seen = PumpUntil([&] { return FrameTest::IndexOfKey(f, L"DFTEST-new.txt") >= 0; }, 6000);
+    const ULONGLONG tookNew = GetTickCount64() - t1;
+    Check(seen, L"a file another program saves in the folder shows up (%llu ms)", tookNew);
+    DeleteFileW((folder + L"\\DFTEST-new.txt").c_str());
+    PumpUntil([&] { return FrameTest::IndexOfKey(f, L"DFTEST-new.txt") < 0; }, 15000);
+
+    // The frame's title names its folder - unless a file in it is open.
+    A().UpdateFrames(id, [](FrameSettings& s) { s.title = L"DFTEST Work"; });
+    f->RenameOwnFolder();
+    const std::wstring renamed = fileops::Root() + L"\\DFTEST Work";
+    const bool follows = fileops::SamePath(f->Settings().folder, renamed) && fileops::FolderExists(renamed) && !fileops::FolderExists(folder);
+    PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 5; }, 4000);
+    Check(follows && FrameTest::Shown(f).rfind(L"DFTEST-c renamed.txt |", 0) == 0, L"renaming the frame renames its folder: %s (%s)",
+          f->Settings().folder.c_str(), FrameTest::Shown(f).c_str());
+    folder = f->Settings().folder;
+    HANDLE open = CreateFileW((folder + L"\\DFTEST-a.txt").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    A().UpdateFrames(id, [](FrameSettings& s) { s.title = L"DFTEST Office"; });
+    f->RenameOwnFolder();
+    const bool kept = f->Settings().folder == folder && fileops::FolderExists(folder);
+    CloseHandle(open);
+    Check(kept, L"with a file in it open, the folder keeps its name (the title is still changed)");
+
+    // DeskFrames links (to a test file here - system icons are tried with the real desktop).
+    const std::wstring target = src + L"\\DFTEST-target.txt";
+    WriteText(target, "x");
+    PidlPtr tp = shell::ParseName(target);
+    const std::wstring lf = fileops::CreateLink(tp.get(), folder, L"DFTEST target");
+    std::wstring original;
+    const bool isLink = fileops::ReadDeskFramesLink(folder + L"\\" + lf, original);
+    Check(lf == L"DFTEST target.lnk" && isLink && fileops::SamePath(original, target),
+          L"a DeskFrames link is marked as one and knows what it stands for (%s)", original.c_str());
+    const bool adopted = PumpUntil([&] { return f->IsLinkFile(lf); }, 5000);
+    Check(adopted && A().ManagedSnapshot()->count(shell::FoldKey(target)) == 1,
+          L"a DeskFrames link that turns up in a frame's folder: the frame stands for its original (hidden)");
+    MakeShortcut(folder + L"\\DFTEST plain.lnk", tp.get());
+    Pump(1200);
+    Check(!f->IsLinkFile(L"DFTEST plain.lnk") && !fileops::IsDeskFramesLink(folder + L"\\DFTEST plain.lnk"), L"a plain shortcut is not one");
+    DeleteFileW((folder + L"\\" + lf).c_str());
+    const bool released = PumpUntil([&] { return !f->IsLinkFile(lf) && !A().ManagedSnapshot()->count(shell::FoldKey(target)); }, 8000);
+    Check(released, L"the link deleted: a moment later its original is no longer hidden");
+
+    // Its Folder page in the settings (a picture in the work folder).
+    SettingsWindow::Show(id, SettingsWindow::PageFolder);
+    Pump(500);
+    HWND win = FindWindowW(L"DeskFrames.Settings", nullptr);
+    Check(win && SaveWindowPng(win, g_work + L"\\settings_own_folder.png"), L"settings_own_folder.png");
+    SettingsWindow::Close();
+    Pump(100);
+    // Removing the frame and keeping its files: the folder stays.
+    AppTest::RemoveNow(id, false);
+    Check(!ById(id) && fileops::FolderExists(folder) && fileops::FolderContents(folder).size() >= 6,
+          L"removed, items kept: the folder stays with %zu items", fileops::FolderContents(folder).size());
+    // An empty frame: its folder goes with it.
+    Frame* e = A().CreateFrame(RECT{300, 650, 760, 930}, L"", FrameKind::DesktopItems);
+    const int eid = e ? e->Id() : 0;
+    const std::wstring ef = e ? e->Settings().folder : std::wstring();
+    if (e) A().RemoveFrame(e, false);
+    PumpUntil([&] { return !ById(eid); }, 3000);
+    Check(e && !ef.empty() && !ById(eid) && !fileops::FolderExists(ef), L"an empty frame removed: its folder too (%s)", ef.c_str());
+    // A frame whose folder is gone shows that; Retry makes the folder again.
+    Frame* m = A().CreateFrame(RECT{300, 650, 760, 930}, L"", FrameKind::DesktopItems);
+    const std::wstring mf = m ? m->Settings().folder : std::wstring();
+    if (m) {
+        PumpUntil([&] { return FrameTest::Loaded(m); }, 3000);
+        RemoveDirectoryW(mf.c_str());
+        m->Refresh();
+        const bool missing = PumpUntil([&] { return FrameTest::Missing(m); }, 4000);
+        FrameTest::Retry(m);
+        const bool back = PumpUntil([&] { return FrameTest::Loaded(m); }, 4000) && fileops::FolderExists(mf);
+        Check(missing && back, L"its folder deleted: the frame says so (%d), Retry makes it again (%d)", missing, back);
+        AppTest::RemoveNow(m->Id(), false);
+    }
+    A().Global().desktopStore = DesktopStore::Desktop;   // (the test config's setting)
+}
+
+// ---- Explorer windows (opt-in) -------------------------------------------------------------------------
+struct ExplorerWindow {
+    HWND hwnd = nullptr;
+    std::wstring location;   // FoldKey of the folder's parsing name
+    ComPtr<IWebBrowser2> browser;
+};
+
+static std::vector<ExplorerWindow> ExplorerWindows() {
+    std::vector<ExplorerWindow> out;
+    ComPtr<IShellWindows> windows;
+    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&windows)))) return out;
+    long n = 0;
+    windows->get_Count(&n);
+    for (long i = 0; i < n; ++i) {
+        VARIANT v{};
+        v.vt = VT_I4;
+        v.lVal = i;
+        ComPtr<IDispatch> disp;
+        ComPtr<IWebBrowser2> wb;
+        if (FAILED(windows->Item(v, &disp)) || !disp || FAILED(disp.As(&wb))) continue;
+        ExplorerWindow w;
+        SHANDLE_PTR h = 0;
+        wb->get_HWND(&h);
+        w.hwnd = reinterpret_cast<HWND>(h);
+        w.browser = wb;
+        ComPtr<IServiceProvider> sp;
+        ComPtr<IShellBrowser> sb;
+        ComPtr<IShellView> sv;
+        ComPtr<IFolderView> fv;
+        ComPtr<IPersistFolder2> pf;
+        LPITEMIDLIST pidl = nullptr;
+        if (SUCCEEDED(wb.As(&sp)) && SUCCEEDED(sp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&sb))) &&
+            SUCCEEDED(sb->QueryActiveShellView(&sv)) && SUCCEEDED(sv.As(&fv)) && SUCCEEDED(fv->GetFolder(IID_PPV_ARGS(&pf))) &&
+            SUCCEEDED(pf->GetCurFolder(&pidl)) && pidl) {
+            w.location = shell::FoldKey(shell::ParsingName(pidl));
+            CoTaskMemFree(pidl);
+        }
+        out.push_back(std::move(w));
+    }
+    return out;
+}
+
+// Waits for an Explorer window on `location` that was not open before, and closes it again.
+static bool AwaitNewExplorerWindow(const std::wstring& location, const std::vector<HWND>& before, DWORD timeoutMs) {
+    ComPtr<IWebBrowser2> found;
+    PumpUntil([&] {
+        for (auto& w : ExplorerWindows())
+            if (w.location == location && std::find(before.begin(), before.end(), w.hwnd) == before.end()) {
+                found = w.browser;
+                return true;
+            }
+        return false;
+    }, timeoutMs);
+    if (!found) return false;
+    found->Quit();
+    Pump(300);
+    return true;
+}
+
+static void TestOpenWindows(const std::wstring& data) {
+    wprintf(L"\n== double-clicks open Explorer windows (real windows, closed again) ==\n");
+    const std::wstring links = data + L"\\Links";
+    PidlPtr pc = shell::ParseName(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+    Check(MakeShortcut(links + L"\\This PC.lnk", pc.get()), L"shortcut to This PC made");
+    // Windows that are open already are never touched; a target with one open is not tried (Explorer may just
+    // bring that window forward).
+    std::vector<HWND> before;
+    std::vector<std::wstring> openOn;
+    for (const auto& w : ExplorerWindows()) {
+        before.push_back(w.hwnd);
+        openOn.push_back(w.location);
+    }
+    auto isOpen = [&](const std::wstring& key) { return std::find(openOn.begin(), openOn.end(), key) != openOn.end(); };
+    Frame* f = A().CreateFrame(RECT{260, 700, 660, 940}, links);
+    const bool loaded = f && PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::IndexOfKey(f, L"This PC.lnk") >= 0; }, 6000);
+    Check(loaded, L"frame on the test folder loaded");
+    if (!loaded) return;
+    std::vector<DWORD> took;
+    POINT pt{};
+    const std::wstring linksKey = shell::FoldKey(links);
+    if (FrameTest::FindPoint(f, -1, pt)) {
+        took.push_back(FrameTest::DoubleClick(f, pt));
+        Check(AwaitNewExplorerWindow(linksKey, before, 15000), L"a double-click on empty space opens the frame's folder in Explorer");
+    } else {
+        Check(false, L"empty space to double-click");
+    }
+    struct Target { const wchar_t* link; const wchar_t* key; const wchar_t* name; };
+    for (const Target& t : {Target{L"Recycle Bin.lnk", L"::{645FF040-5081-101B-9F08-00AA002F954E}", L"the Recycle Bin"},
+                            Target{L"This PC.lnk", L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", L"This PC"}}) {
+        const std::wstring key = shell::FoldKey(t.key);
+        if (isOpen(key)) {
+            wprintf(L"  skip: a window on %s is open already\n", t.name);
+            continue;
+        }
+        const int i = FrameTest::IndexOfKey(f, t.link);
+        if (i < 0 || !FrameTest::FindPoint(f, i, pt)) {
+            Check(false, L"%s shown in the frame", t.link);
+            continue;
+        }
+        took.push_back(FrameTest::DoubleClick(f, pt));
+        const bool own = AwaitNewExplorerWindow(key, before, 30000) && FrameTest::Depth(f) == 0;
+        Check(own, L"a double-click on the shortcut opens %s in a window of its own, not in the frame", t.name);
+    }
+    DWORD longest = 0;
+    for (DWORD ms : took) longest = std::max(longest, ms);
+    Check(!took.empty() && longest < 1000, L"the frame never waits for Explorer (longest double-click: %lu ms)", longest);
+    A().RemoveFrame(f, false);
+    Pump(300);
+}
+
+// ---- what DeskFrames' calls cost Explorer (opt-in, read-only) ------------------------------------------
+static DWORD DesktopExplorerPid() {
+    DWORD pid = 0;
+    const DesktopWindows d = FindDesktopWindows();
+    if (d.listView) GetWindowThreadProcessId(d.listView, &pid);
+    return pid;
+}
+
+static double PrivateMB(DWORD pid) {
+    double mb = 0;
+    if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        PROCESS_MEMORY_COUNTERS_EX pmc{};
+        pmc.cb = sizeof(pmc);
+        if (GetProcessMemoryInfo(h, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) mb = pmc.PrivateUsage / 1048576.0;
+        CloseHandle(h);
+    }
+    return mb;
+}
+
+// The same calls as deskicons' GetDesktopView.
+static HRESULT ProbeDesktopView(ComPtr<IFolderView>& view) {
+    ComPtr<IShellWindows> windows;
+    HRESULT hr = CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&windows));
+    if (FAILED(hr)) return hr;
+    VARIANT loc{}, empty{};
+    loc.vt = VT_I4;
+    loc.lVal = CSIDL_DESKTOP;
+    long hwnd = 0;
+    ComPtr<IDispatch> disp;
+    hr = windows->FindWindowSW(&loc, &empty, SWC_DESKTOP, &hwnd, SWFO_NEEDDISPATCH, &disp);
+    if (hr != S_OK || !disp) return E_FAIL;
+    ComPtr<IServiceProvider> sp;
+    ComPtr<IShellBrowser> browser;
+    ComPtr<IShellView> sv;
+    if (FAILED(hr = disp.As(&sp)) || FAILED(hr = sp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser))) ||
+        FAILED(hr = browser->QueryActiveShellView(&sv)))
+        return hr;
+    return sv.As(&view);
+}
+
+static void TestExplorerMemory() {
+    wprintf(L"\n== what DeskFrames' calls cost the desktop's explorer.exe (private memory) ==\n");
+    const DWORD pid = DesktopExplorerPid();
+    Check(pid != 0, L"desktop's explorer.exe: pid %lu, %.0f MB private", pid, PrivateMB(pid));
+    auto measure = [&](const wchar_t* what, int n, const std::function<void()>& op) {
+        Pump(2000);
+        const double before = PrivateMB(pid);
+        const ULONGLONG t0 = GetTickCount64();
+        for (int i = 0; i < n; ++i) {
+            op();
+            if (i % 20 == 19) Pump(5);
+        }
+        const ULONGLONG took = GetTickCount64() - t0;
+        Pump(3000);
+        const double after = PrivateMB(pid);
+        wprintf(L"  %-62s x%-4d %6llu ms   explorer %+8.1f MB  (%+7.1f KB per call)\n", what, n, took, after - before,
+                (after - before) * 1024.0 / n);
+        fflush(stdout);
+    };
+    measure(L"nothing (noise)", 1, [] {});
+    measure(L"get the desktop's IFolderView (ShellWindows / FindWindowSW)", 200, [] {
+        ComPtr<IFolderView> v;
+        ProbeDesktopView(v);
+    });
+    ComPtr<IFolderView> view;
+    std::vector<PidlPtr> pidls;
+    if (SUCCEEDED(ProbeDesktopView(view))) {
+        ComPtr<IEnumIDList> en;
+        LPITEMIDLIST p = nullptr;
+        if (SUCCEEDED(view->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&en))) && en)
+            while (en->Next(1, &p, nullptr) == S_OK && p) pidls.emplace_back(p);
+    }
+    Check(!pidls.empty(), L"%zu desktop icons", pidls.size());
+    measure(L"read every icon's position (one IFolderView, GetItemPosition)", 50, [&] {
+        for (const auto& p : pidls) {
+            POINT pt{};
+            view->GetItemPosition(p.get(), &pt);
+        }
+    });
+    measure(L"enumerate the desktop's icons (IFolderView::Items)", 50, [&] {
+        ComPtr<IEnumIDList> en;
+        LPITEMIDLIST p = nullptr;
+        if (SUCCEEDED(view->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&en))) && en)
+            while (en->Next(1, &p, nullptr) == S_OK && p) CoTaskMemFree(p);
+    });
+    measure(L"everything a sync reads (deskicons::ItemsInRect)", 50, [] { deskicons::ItemsInRect(RECT{-30000, -30000, 30000, 30000}); });
+    measure(L"nothing again (noise)", 1, [] {});
 }
 
 // ---- with the real desktop (opt-in) --------------------------------------------------------------------
@@ -501,11 +1043,12 @@ static void TestQuickHideIcons() {
     const DesktopWindows d = FindDesktopWindows();
     if (!d.listView || !IsWindowVisible(d.listView) || ExplorerHidesDesktopIcons()) { Check(false, L"desktop icons visible to start with"); return; }
     A().SetQuickHideOptions(true, true);
-    A().SetQuickHidden(true);
-    const bool hidden = !IsWindowVisible(d.listView) && AppTest::HiddenList() == d.listView;
+    A().SetQuickHidden(true);   // (Explorer's window is shown and hidden asynchronously)
+    const bool hidden = PumpUntil([&] { return !IsWindowVisible(d.listView); }, 2000) && AppTest::HiddenList() == d.listView;
     A().SetQuickHidden(false);
     Check(hidden, L"the desktop icons were hidden with the frames");
-    Check(IsWindowVisible(d.listView) && !AppTest::HiddenList(), L"... and are back");
+    const bool back = PumpUntil([&] { return IsWindowVisible(d.listView) != FALSE; }, 2000) && !AppTest::HiddenList();
+    Check(back, L"... and are back");
     A().SetQuickHideOptions(true, false);
 }
 
@@ -532,14 +1075,374 @@ static void TestRulesOnDesktop() {
     Check(n == 1 && inbox->HoldsItem(shell::FoldKey(txt)), L"after a new rule, \"Sort now\" moved exactly that one in (%d)", n);
 }
 
+// Where a desktop icon is (screen coordinates of its cell), from a saved layout; false if it is not on the desktop.
+static bool IconPos(const std::wstring& fullName, POINT& screen) {
+    const std::wstring tmp = g_work + L"\\probe-layout.txt";
+    if (deskicons::SaveLayout(tmp) < 0) return false;
+    std::ifstream in(tmp, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const int n = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), (int)bytes.size(), nullptr, 0);
+    std::wstring text((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, bytes.data(), (int)bytes.size(), text.data(), n);
+    const std::wstring want = fileops::FileNameOf(fullName);
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find(L'\n', pos);
+        if (eol == std::wstring::npos) eol = text.size();
+        std::wstring line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        const size_t t1 = line.find(L'\t'), t2 = t1 == std::wstring::npos ? std::wstring::npos : line.find(L'\t', t1 + 1);
+        if (t2 == std::wstring::npos || _wcsicmp(line.substr(t2 + 1).c_str(), want.c_str()) != 0) continue;
+        POINT p{_wtoi(line.substr(0, t1).c_str()), _wtoi(line.substr(t1 + 1, t2 - t1 - 1).c_str())};
+        const DesktopWindows d = FindDesktopWindows();
+        if (d.listView) ClientToScreen(d.listView, &p);
+        screen = p;
+        return true;
+    }
+    return false;
+}
+
+static double DistToRect(POINT p, const RECT& r) {
+    const double dx = p.x < r.left ? r.left - p.x : (p.x > r.right ? p.x - r.right : 0);
+    const double dy = p.y < r.top ? r.top - p.y : (p.y > r.bottom ? p.y - r.bottom : 0);
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+// This PC in a frame with a folder of its own: a DeskFrames link, the desktop icon hidden with Windows' own setting.
+// Whatever happens, the setting and the icon's place are put back as they were.
+static void TestSystemIconLink(Frame* f) {
+    const std::wstring pc = L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", clsid = L"{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+    const wchar_t* key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\HideDesktopIcons\\NewStartPanel";
+    if (deskicons::CountPresent({shell::FoldKey(pc)}) != 1) {
+        wprintf(L"  skip: This PC is not on the desktop\n");
+        return;
+    }
+    auto readValue = [&](DWORD& v) { DWORD cb = sizeof(v); return RegGetValueW(HKEY_CURRENT_USER, key, clsid.c_str(), RRF_RT_REG_DWORD, nullptr, &v, &cb) == ERROR_SUCCESS; };
+    DWORD before = 0;
+    const bool had = readValue(before);
+    const std::wstring layout = g_work + L"\\pc-before.txt";
+    deskicons::SaveLayout(layout);
+    POINT orig{};
+    IconPos(pc, orig);
+    const std::wstring folder = f->Settings().folder;
+    A().TakeIntoFolder(f, {pc});
+    const bool hidden = PumpUntil([&] { return Exists(folder + L"\\This PC.lnk") && deskicons::CountPresent({shell::FoldKey(pc)}) == 0; }, 5000);
+    DWORD v = 0;
+    const bool set = readValue(v) && v == 1;
+    const auto noted = fileops::HiddenSystemIcons();
+    Check(hidden && set && noted.size() == 1 && _wcsicmp(noted[0].c_str(), clsid.c_str()) == 0 && f->IsLinkFile(L"This PC.lnk"),
+          L"This PC dropped in: a DeskFrames link in the frame, the desktop icon hidden by Windows' setting (noted first)");
+    A().PutBackOnDesktop(f, {L"This PC.lnk"}, nullptr);
+    const bool back = PumpUntil([&] { return deskicons::CountPresent({shell::FoldKey(pc)}) == 1 && !Exists(folder + L"\\This PC.lnk"); }, 5000);
+    DWORD after = 0;
+    const bool hasAfter = readValue(after);
+    Check(back && hasAfter == had && (!had || after == before) && fileops::HiddenSystemIcons().empty() && !f->IsLinkFile(L"This PC.lnk"),
+          L"put back: the link is gone, the setting is as it was (%s), the icon is back", had ? std::to_wstring(before).c_str() : L"none");
+    // Cleanup, whatever happened above.
+    readValue(after);
+    if (!fileops::HiddenSystemIcons().empty() || (had && after != before)) {
+        fileops::ShowSystemIcon(clsid);
+        HKEY k = nullptr;
+        if (had && RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+            RegSetValueExW(k, clsid.c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE*>(&before), sizeof(before));
+            RegCloseKey(k);
+        }
+        fileops::NotifyDesktopIconsChanged();
+        PumpUntil([&] { return deskicons::CountPresent({shell::FoldKey(pc)}) == 1; }, 3000);
+    }
+    // The icon was placed next to the frame, and that place is guarded for a few seconds (Explorer may move a
+    // newly shown icon once more): only then can it go back to where it was.
+    Pump(5000);
+    std::ifstream in(layout, std::ios::binary);
+    std::string line, keep = "; This PC\r\n";
+    while (std::getline(in, line))
+        if (line.find("20D04FE0") != std::string::npos) keep += line + "\n";
+    in.close();
+    WriteText(layout, keep);
+    POINT was{}, now{};
+    const bool hadPos = IconPos(pc, was);   // (next to the frame)
+    const int restored = deskicons::RestoreLayout(layout);
+    Pump(1500);
+    const bool samePlace = IconPos(pc, now) && now.x == orig.x && now.y == orig.y;
+    Check(restored == 1 && samePlace, L"This PC is back in its place %ld,%ld (it was put at %ld,%ld)", orig.x, orig.y,
+          hadPos ? was.x : -1, hadPos ? was.y : -1);
+}
+
+static void TestOwnFoldersOnDesktop() {
+    wprintf(L"\n== frames with a folder of their own, with the real desktop (DFTEST files, This PC) ==\n");
+    A().Global().desktopStore = DesktopStore::Folder;
+    Frame* f = A().CreateFrame(RECT{300, 650, 760, 930}, L"", FrameKind::DesktopItems);
+    if (!f || !f->HasOwnFolder()) { Check(false, L"a frame with a folder of its own"); return; }
+    const int id = f->Id();
+    A().UpdateFrames(id, [](FrameSettings& s) { s.title = L"DFTEST Desk"; });
+    f->RenameOwnFolder();
+    const std::wstring folder = f->Settings().folder;
+    PumpUntil([&] { return FrameTest::Loaded(f); }, 3000);
+    const std::wstring desk = KnownFolderPath(FOLDERID_Desktop);
+    const std::wstring one = desk + L"\\DFTEST-own 1.txt", two = desk + L"\\DFTEST-own 2.txt";
+    for (const auto& p : {one, two}) {
+        WriteText(p, "DeskFrames round 8 test file - safe to delete\r\n");
+        g_testFiles.push_back(p);
+    }
+    const bool shown = PumpUntil([&] { return deskicons::CountPresent({shell::FoldKey(one), shell::FoldKey(two)}) == 2; }, 6000);
+    Check(shown, L"two test files on the desktop");
+    A().TakeIntoFolder(f, {one, two});
+    const bool inFolder = PumpUntil([&] { return Exists(folder + L"\\DFTEST-own 1.txt") && Exists(folder + L"\\DFTEST-own 2.txt") && FrameTest::ItemCount(f) == 2; }, 6000);
+    const bool offDesk = PumpUntil([&] { return deskicons::CountPresent({shell::FoldKey(one), shell::FoldKey(two)}) == 0; }, 4000);
+    const std::wstring shownAfter = FrameTest::Shown(f);
+    Check(inFolder && offDesk && !Exists(one) && shownAfter == L"DFTEST-own 1.txt | DFTEST-own 2.txt",
+          L"dropped into the frame: the files are in its folder, their icons gone from the desktop (%s)", shownAfter.c_str());
+    A().PutBackOnDesktop(f, {L"DFTEST-own 1.txt"}, nullptr);
+    const bool back = PumpUntil([&] { return Exists(one) && deskicons::CountPresent({shell::FoldKey(one)}) == 1 && FrameTest::ItemCount(f) == 1; }, 6000);
+    Pump(1500);   // (placed next to the frame)
+    POINT at{};
+    const bool found = IconPos(one, at);
+    const double dist = found ? DistToRect(at, f->Settings().rect) : 1e9;
+    Check(back && found && dist < 400, L"put back: on the desktop again, next to the frame (%.0f px away)", dist);
+
+    // Sorting rules move new desktop files into the folder - an open file once it is closed.
+    A().UpdateFrames(id, [](FrameSettings& s) { s.rules = L"DFTEST-ownrule*"; });
+    const std::wstring r1 = desk + L"\\DFTEST-ownrule 1.txt", r2 = desk + L"\\DFTEST-ownrule 2.txt";
+    WriteText(r1, "DeskFrames round 8 test file - safe to delete\r\n");
+    g_testFiles.push_back(r1);
+    const bool ruled = PumpUntil([&] { return Exists(folder + L"\\DFTEST-ownrule 1.txt") && !Exists(r1); }, 10000);
+    Check(ruled, L"a new matching desktop file moved into the frame's folder by itself");
+    HANDLE h = CreateFileW(r2.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    g_testFiles.push_back(r2);
+    DWORD written = 0;
+    WriteFile(h, "being written", 13, &written, nullptr);
+    Pump(4000);
+    const bool waited = Exists(r2) && !Exists(folder + L"\\DFTEST-ownrule 2.txt");
+    CloseHandle(h);
+    const bool after = PumpUntil([&] { return Exists(folder + L"\\DFTEST-ownrule 2.txt"); }, 8000);
+    Check(waited && after, L"... a file still being written waits on the desktop, and moves once it is closed (%d, %d)", waited, after);
+    const std::wstring s1 = desk + L"\\DFTEST-ownsort 1.txt";
+    WriteText(s1, "DeskFrames round 8 test file - safe to delete\r\n");
+    g_testFiles.push_back(s1);
+    Pump(2500);
+    const bool stayed = Exists(s1);
+    A().UpdateFrames(id, [](FrameSettings& s) { s.rules = L"DFTEST-ownrule*; DFTEST-ownsort*"; });
+    const int n = A().SortDesktopNow();
+    const bool sorted = PumpUntil([&] { return Exists(folder + L"\\DFTEST-ownsort 1.txt"); }, 6000);
+    Check(stayed && n == 1 && sorted, L"\"Sort now\" after a new rule moved exactly that one file (%d)", n);
+    A().UpdateFrames(id, [](FrameSettings& s) { s.rules.clear(); });
+
+    TestSystemIconLink(f);
+
+    // Removed, putting everything back: the files are on the desktop, laid out where the frame was; the folder goes.
+    PumpUntil([&] { return FrameTest::ItemCount(f) == 4; }, 3000);
+    AppTest::RemoveNow(id, true);
+    const bool allBack = PumpUntil([&] { return Exists(two) && Exists(r1) && Exists(r2) && Exists(s1); }, 8000);
+    Check(allBack && !ById(id) && !fileops::FolderExists(folder), L"removed with \"put back\": its 4 files are on the desktop, its folder is gone");
+    Pump(2000);
+    A().Global().desktopStore = DesktopStore::Desktop;
+}
+
+// Switching where desktop item frames keep their files, both ways: nothing lost, the order kept.
+static void TestConversion() {
+    wprintf(L"\n== switching where a desktop item frame keeps its files (DFTEST files) ==\n");
+    A().Global().desktopStore = DesktopStore::Desktop;
+    Frame* f = A().CreateFrame(RECT{300, 650, 760, 930}, L"", FrameKind::DesktopItems);
+    if (!f || !f->KeepsFilesOnDesktop()) { Check(false, L"a frame that keeps its files on the desktop"); return; }
+    const int id = f->Id();
+    A().UpdateFrames(id, [](FrameSettings& s) { s.title = L"DFTEST Convert"; });
+    const std::wstring desk = KnownFolderPath(FOLDERID_Desktop);
+    std::vector<std::wstring> paths;
+    for (int i = 1; i <= 3; ++i) {
+        const std::wstring p = desk + L"\\DFTEST-conv " + std::to_wstring(i) + L".txt";
+        WriteText(p, "DeskFrames round 8 test file - safe to delete\r\n");
+        g_testFiles.push_back(p);
+        paths.push_back(p);
+    }
+    std::vector<std::wstring> keys;
+    for (const auto& p : paths) keys.push_back(shell::FoldKey(p));
+    PumpUntil([&] { return deskicons::CountPresent(keys) == 3; }, 6000);
+    A().AssignDesktopItems(f, {paths[2], paths[0], paths[1]});
+    PumpUntil([&] { return FrameTest::ItemCount(f) == 3; }, 4000);
+    const std::wstring order = L"DFTEST-conv 3.txt | DFTEST-conv 1.txt | DFTEST-conv 2.txt";
+    const std::wstring shown0 = FrameTest::Shown(f);
+    Check(shown0 == order, L"it holds 3 desktop files: %s", shown0.c_str());
+
+    AppTest::Convert(id, DesktopStore::Folder);
+    const std::wstring folder = f->Settings().folder;
+    const bool moved = PumpUntil([&] { return f->HasOwnFolder() && FrameTest::ItemCount(f) == 3 && fileops::FolderContents(folder).size() == 3; }, 8000);
+    const std::wstring shown1 = FrameTest::Shown(f);
+    Check(moved && shown1 == order && !Exists(paths[0]) && f->Settings().items.size() == 3,
+          L"→ its own folder: the files moved into %s, same order (%s)", folder.c_str(), shown1.c_str());
+
+    AppTest::Convert(id, DesktopStore::Desktop);
+    const bool back = PumpUntil([&] { return f->KeepsFilesOnDesktop() && FrameTest::ItemCount(f) == 3 && Exists(paths[0]) && Exists(paths[2]); }, 8000);
+    const std::wstring shown2 = FrameTest::Shown(f);
+    const auto held = A().ManagedSnapshot();
+    Check(back && shown2 == order && held->count(keys[0]) && held->count(keys[2]) && !fileops::FolderExists(folder),
+          L"→ back on the desktop: the files are there and held (hidden), same order, the folder is gone (%s)", shown2.c_str());
+    A().RemoveFrame(f, false);
+    PumpUntil([&] { return !ById(id); }, 3000);
+    Pump(1500);
+}
+
+// ---- the Explorer add-in (opt-in: it goes into the real explorer.exe) ------------------------------------
+static ComPtr<IShellView> DesktopShellView() {
+    ComPtr<IShellWindows> windows;
+    ComPtr<IShellView> sv;
+    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&windows)))) return sv;
+    VARIANT loc{}, empty{};
+    loc.vt = VT_I4;
+    loc.lVal = CSIDL_DESKTOP;
+    long hwnd = 0;
+    ComPtr<IDispatch> disp;
+    ComPtr<IServiceProvider> sp;
+    ComPtr<IShellBrowser> browser;
+    if (windows->FindWindowSW(&loc, &empty, SWC_DESKTOP, &hwnd, SWFO_NEEDDISPATCH, &disp) == S_OK && disp && SUCCEEDED(disp.As(&sp)) &&
+        SUCCEEDED(sp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser))))
+        browser->QueryActiveShellView(&sv);
+    return sv;
+}
+
+static void RefreshDesktop() {
+    if (ComPtr<IShellView> sv = DesktopShellView()) sv->Refresh();
+}
+
+// Is a desktop icon on the visible desktop (not parked)? Fast enough to ask every 10 ms (the view and the item id are
+// kept, and looked up again after a refresh).
+struct IconWatch {
+    std::wstring full;
+    ComPtr<IFolderView> view;
+    PidlPtr child;
+    bool Visible() {
+        if (!view) {
+            ComPtr<IShellView> sv = DesktopShellView();
+            if (!sv || FAILED(sv.As(&view))) return false;
+        }
+        if (!child) {
+            ComPtr<IShellFolder> desk;
+            ComPtr<IEnumIDList> en;
+            SHGetDesktopFolder(&desk);
+            LPITEMIDLIST p = nullptr;
+            if (desk && SUCCEEDED(view->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&en))) && en)
+                while (!child && en->Next(1, &p, nullptr) == S_OK && p) {
+                    PidlPtr pp(p);
+                    if (shell::FoldKey(shell::NameOf(desk.Get(), pp.get(), SHGDN_FORPARSING)) == shell::FoldKey(full)) child = std::move(pp);
+                }
+            if (!child) return false;
+        }
+        POINT pt{};
+        if (FAILED(view->GetItemPosition(child.get(), &pt))) {
+            child.reset();
+            view.Reset();
+            return false;
+        }
+        RECT rc{};
+        const DesktopWindows d = FindDesktopWindows();
+        return d.listView && GetClientRect(d.listView, &rc) && pt.x < rc.right;
+    }
+};
+
+static bool OnVisibleDesktop(const std::wstring& full) {
+    IconWatch w{full};
+    return w.Visible();
+}
+
+// A second DeskFrames (the built one, with a config in the work folder) holds a test icon with its own add-in, and
+// is ended by force: the add-in's watchdog notices and shows every icon again.
+static void TestWatchdog() {
+    const std::wstring exe = fileops::ParentOf(fileops::ParentOf(ModulePath())) + L"\\bin\\DeskFrames.exe";
+    const std::wstring dir = g_work + L"\\second";
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    const std::wstring desk = KnownFolderPath(FOLDERID_Desktop);
+    const std::wstring w = desk + L"\\DFTEST-addin watchdog.txt";
+    WriteText(w, "DeskFrames round 8 test file - safe to delete\r\n");
+    g_testFiles.push_back(w);
+    PumpUntil([&] { return deskicons::CountPresent({shell::FoldKey(w)}) == 1; }, 6000);
+    Pump(1500);
+    const std::wstring cfg = dir + L"\\config.ini";
+    WriteText(cfg, Utf8(L"[General]\r\nDrawToCreate=0\r\nPushIcons=0\r\nWelcomed=1\r\nCheckForUpdates=0\r\nLastVersion=" DF_VERSION_STR
+                        L"\r\nDesktopStore=desktop\r\nStoreTipShown=1\r\nMonitorLayouts=0\r\nExplorerAddinLog=1\r\n\r\n[Frame1]\r\nKind=desktop\r\n"
+                        L"Store=desktop\r\nFolder=\r\nItem=" + w + L"\r\nTitle=DFTEST watchdog\r\nRect=320,660,720,900\r\n"));
+    std::wstring cmd = L"\"" + exe + L"\" /config \"" + cfg + L"\" /log";
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi)) {
+        Check(false, L"second DeskFrames started (%s)", exe.c_str());
+        return;
+    }
+    const bool hidden = PumpUntil([&] { return !OnVisibleDesktop(w); }, 10000);
+    Pump(1000);
+    TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 5000);
+    const ULONGLONG t0 = GetTickCount64();
+    const bool back = PumpUntil([&] { return OnVisibleDesktop(w); }, 8000);
+    const ULONGLONG took = GetTickCount64() - t0;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    Check(hidden && back && took <= 4000, L"another DeskFrames ended by force: its add-in shows the icon it hid again (hidden %d, back after %llu ms)",
+          hidden, took);
+}
+
+static void TestAddin() {
+    wprintf(L"\n== the Explorer add-in (in the real explorer.exe; test icons held) ==\n");
+    const std::wstring off = A().IconHidingStatus();
+    Check(!A().AddinAttached() && off.find(L"turned off") != std::wstring::npos, L"ExplorerAddin=0: not attached, icons are parked (\"%s\")", off.c_str());
+    A().Global().explorerAddin = true;
+    A().Global().explorerAddinLog = true;
+    A().UpdateAddin();
+    const std::wstring on = A().IconHidingStatus();
+    Check(A().AddinAttached(), L"turned on: attached (\"%s\")", on.c_str());
+    Frame* inbox = ById(3);
+    if (!A().AddinAttached() || !inbox) return;
+    const std::wstring desk = KnownFolderPath(FOLDERID_Desktop);
+    const std::wstring p = desk + L"\\DFTEST-addin held.txt";
+    WriteText(p, "DeskFrames round 8 test file - safe to delete\r\n");
+    g_testFiles.push_back(p);
+    PumpUntil([&] { return deskicons::CountPresent({shell::FoldKey(p)}) == 1; }, 6000);
+    Pump(1500);
+    A().AssignDesktopItems(inbox, {p});
+    const bool parked = PumpUntil([&] { return !OnVisibleDesktop(p) && explorer_addin::Probe(addin::ProbeHeldVisible) == 0; }, 4000);
+    Check(parked, L"a held icon: hidden by the add-in");
+    // F5: Explorer puts it back where it remembers it; the add-in never lets it be painted and parks it again.
+    const LRESULT skipped0 = explorer_addin::Probe(addin::ProbeHeldSkipped);
+    IconWatch watch{p};
+    RefreshDesktop();
+    int seen = 0, samples = 0;
+    const ULONGLONG until = GetTickCount64() + 1500;
+    while (GetTickCount64() < until) {
+        ++samples;
+        if (watch.Visible()) ++seen;
+        Pump(10);
+    }
+    const LRESULT skipped = explorer_addin::Probe(addin::ProbeHeldSkipped) - skipped0;
+    // (Explorer may put it on the desktop for a moment - the add-in parks it again in the same message cycle and it
+    // is not painted there; sampled from outside every 10 ms.)
+    Check(explorer_addin::Probe(addin::ProbeHeldVisible) == 0 && seen <= 3,
+          L"F5: the held icon is parked again at once, never painted (at a visible spot in %d of %d samples; %ld paint(s) of it skipped)", seen,
+          samples, (long)skipped);
+    const LRESULT all = explorer_addin::Probe(addin::ProbeSelectAll);
+    const LRESULT heldSel = explorer_addin::Probe(addin::ProbeHeldSelected);
+    explorer_addin::Probe(addin::ProbeSelectNone);
+    Check(all > 0 && heldSel == 0, L"Ctrl+A selects %ld icons, not the held one", (long)all);
+    // Put back: the add-in lets go of it first, then it is placed next to the frame.
+    A().ReleaseDesktopItems(inbox, {p}, nullptr);
+    const bool shown = PumpUntil([&] { return OnVisibleDesktop(p); }, 5000);
+    Check(shown, L"put back on the desktop: shown again");
+    TestWatchdog();
+    A().Global().explorerAddin = false;
+    A().UpdateAddin();
+    Check(!A().AddinAttached(), L"turned off again: the add-in lets go of the desktop");
+}
+
 int wmain(int argc, wchar_t** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (argc < 2) {
-        wprintf(L"usage: features_test <empty work folder> [safe|desktop]\n");
+        wprintf(L"usage: features_test <empty work folder> [safe|desktop|windows|explorer]\n");
         return 2;
     }
     g_work = argv[1];
     const std::wstring phase = argc > 2 ? argv[2] : L"safe";
+    if (fileops::FolderExists(g_work) && !fileops::FolderContents(g_work).empty()) {   // a run's leftovers change the results
+        wprintf(L"the work folder must be empty (or not exist yet): %s\n", g_work.c_str());
+        return 2;
+    }
     SHCreateDirectoryExW(nullptr, g_work.c_str(), nullptr);
     const std::wstring data = g_work + L"\\data";
     for (const wchar_t* d : {L"Alpha", L"Beta"}) {
@@ -554,10 +1457,20 @@ int wmain(int argc, wchar_t** argv) {
     const std::wstring marker = Config::Directory() + L"\\running.marker";
     WriteText(marker, "12345");   // as if an earlier run had crashed
 
+    if (phase == L"explorer") {   // measurements only: no app, no frames
+        if (FAILED(OleInitialize(nullptr))) return 1;
+        TestExplorerMemory();
+        OleUninitialize();
+        wprintf(L"\nRESULT: %d passed, %d failed\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
+
     TestShortcuts();
     TestRules();
     TestDoubleClick();
     TestLayoutFiles();
+    TestFolderNames();
+    TestStoreConfig();
 
     if (FAILED(OleInitialize(nullptr))) return 1;
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES | ICC_WIN95_CLASSES};
@@ -573,10 +1486,16 @@ int wmain(int argc, wchar_t** argv) {
     TestLayouts();
     TestMonitorPlaces();
     TestSpecialFolders(data);
+    TestOpenOnDoubleClick(data);
+    TestOwnFolders();
     TestSettingsPages();
+    if (phase == L"windows") TestOpenWindows(data);
+    if (phase == L"addin") TestAddin();
     if (phase == L"desktop") {
         TestQuickHideIcons();
         TestRulesOnDesktop();
+        TestOwnFoldersOnDesktop();
+        TestConversion();
     }
     wprintf(L"\n== shutdown ==\n");
     app.Shutdown();

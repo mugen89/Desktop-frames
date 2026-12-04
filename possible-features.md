@@ -7,12 +7,13 @@ A menu of upgrades we can build, grouped by area. Each one says what it brings a
 
 What has been built so far is in `SESSION_LOG.md`.
 
-## Where DeskFrames is today (1.4.0)
+## Where DeskFrames is today (1.5.0)
 
 DeskFrames already covers the core of Fences:
 
-- folder frames (Fences' *Folder Portals*);
-- desktop item frames: draw around icons to keep them, arrange them by hand, **sorting rules**;
+- folder frames (Fences' *Folder Portals*); double-click an empty spot to open the folder in Explorer;
+- desktop item frames: draw around icons to keep them, arrange them by hand, **sorting rules**; their files in a
+  **folder of their own** or on the desktop, hidden there **from inside Explorer** (no flashing icons);
 - tabs, and roll-up with a hover peek;
 - **quick-hide** and **Peek**;
 - **saved layouts**, and frame places per monitor setup;
@@ -21,6 +22,17 @@ DeskFrames already covers the core of Fences:
 - a settings window, an installer, an uninstaller, and updates from GitHub.
 
 The biggest gaps to Fences now are desktop pages, icon tinting and colors taken from the wallpaper.
+
+## Done in 1.5.0 (round 8)
+
+1. **Flash-free desktop item frames, two ways and a switch** (*Settings → Desktop & behavior → Keep their files*):
+   - *In the frame's own folder* – dropped icons move into `<parent of Desktop>\DeskFrames\<frame name>`; system
+     icons (This PC, the Recycle Bin …) get a DeskFrames link and are hidden with Windows' own setting; removing a
+     frame asks whether to put its files back. (This is also section 2's *Frame ↔ folder*, in a different form.)
+   - *On the desktop* – an **Explorer add-in** hides held icons from inside Explorer: never painted, parked again
+     at once, never selected or focused; parking is the fallback; `ExplorerAddin=0` turns it off.
+   - Converting frames both ways, the upgrade default (1.4 configs keep the desktop), the uninstaller puts files back.
+2. **Double-click an empty spot inside a frame** opens its folder in Explorer (option, on by default).
 
 ## Done in 1.4.0 (round 6)
 
@@ -65,7 +77,7 @@ The biggest gaps to Fences now are desktop pages, icon tinting and colors taken 
 | --- | --- | --- | --- |
 | Type to filter | Start typing while a frame has focus to show only the matching icons. | S | |
 | Smart frames | Frames that show a live list: *Added this week*, *Large files*, *Screenshots*, *Recent downloads*. | M | |
-| Frame ↔ folder | Turn a desktop item frame into a real folder `Desktop\<frame name>` (the files move there), and back. | S–M | |
+| ~~Frame ↔ folder~~ – **done in 1.5.0** as *Keep their files → In the frame's own folder* (folders in `…\DeskFrames`, not on the desktop). | S–M | |
 | Labels and notes | A colored dot or a short note on an icon, kept in the settings. | S | |
 | Undo | *Frame removed – Undo* for a few seconds, and undo for icons moved between frames. | S–M | |
 | Positions that survive restarts | On PCs without Stardock Fences, test whether Explorer keeps icon positions set by another program. If it does, icons put back on the desktop keep their spot after a restart. | S | |

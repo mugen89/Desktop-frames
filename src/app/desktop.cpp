@@ -38,7 +38,9 @@ bool IsEmptyDesktopAt(POINT pt) {
 void ShowDesktopIcons(HWND listView, bool show) {
     if (!listView || !IsWindow(listView)) return;
     if (show && ExplorerHidesDesktopIcons()) return;   // the user turned them off in Explorer: leave it so
-    if ((IsWindowVisible(listView) != FALSE) != show) ShowWindow(listView, show ? SW_SHOWNA : SW_HIDE);
+    // Async: the list view belongs to Explorer, and a synchronous ShowWindow waits for a busy Explorer -
+    // DeskFrames would stop responding meanwhile.
+    if ((IsWindowVisible(listView) != FALSE) != show) ShowWindowAsync(listView, show ? SW_SHOWNA : SW_HIDE);
 }
 
 bool ExplorerHidesDesktopIcons() {

@@ -7,6 +7,7 @@
 #include "hotkeys.h"
 #include "rules.h"
 #include "layouts.h"
+#include "fileops.h"
 #include "resource.h"
 
 namespace {
@@ -14,6 +15,7 @@ namespace {
 constexpr wchar_t kWndClass[] = L"DeskFrames.Settings";
 constexpr wchar_t kPanelClass[] = L"DeskFrames.SettingsPage";
 constexpr UINT WM_APP_UPDATESTATE = WM_APP + 60;   // the updater changed: refresh the About page
+constexpr UINT WM_APP_REBUILD = WM_APP + 61;       // build the current page again (its texts changed)
 
 enum CtlId : int {
     IdFrameCombo = 1001, IdReset,
@@ -24,6 +26,7 @@ enum CtlId : int {
     IdLabelLines, IdSort, IdSortDesc, IdFoldersFirst, IdShowHidden, IdThumbs, IdShowExt,
     IdTitleEdit = 1400, IdFolderEdit, IdBrowse, IdOpenExplorer, IdRemoveFrame, IdNewFrame, IdNewDesktopFrame, IdReturnAll,
     IdLock = 1500, IdSnap, IdHoverExpand, IdDrawToCreate, IdPushIcons, IdSaveIcons, IdRestoreIcons, IdAutostart,
+    IdOpenOnDblClick, IdDesktopStore, IdAddinStatus,
     IdOpenConfig = 1600, IdProjectPage, IdCheckUpdates, IdInstallUpdate, IdCancelUpdate, IdReleasePage, IdAutoUpdate,
     IdQuickHide = 1700, IdQuickHideIcons, IdQuickHideKey, IdPeekKey, IdRecoverIcons,
     IdRules = 1800, IdRuleGroup, IdSortNow,
@@ -194,6 +197,7 @@ public:
     int page = SettingsWindow::PageAppearance;
     int target = 0;
     bool folderPageForDesktop = false;   // the Folder page was built for a desktop item frame
+    bool folderPageOwnFolder = false;    // ... that keeps its files in a folder of its own
     bool folderPageForTab = false;       // ... for a tab of a tabbed frame
     std::vector<int> comboIds;
     int navHot = -1;
@@ -249,8 +253,11 @@ public:
     void SetRowValue(int id, const std::wstring& text);
     void SetRowDesc(int id, const std::wstring& text);
     bool TargetIsDesktopFrame() const;
+    bool TargetHasOwnFolder() const;
     bool TargetIsTab() const;
-    bool FolderPageStale() const { return TargetIsDesktopFrame() != folderPageForDesktop || TargetIsTab() != folderPageForTab; }
+    bool FolderPageStale() const {
+        return TargetIsDesktopFrame() != folderPageForDesktop || TargetHasOwnFolder() != folderPageOwnFolder || TargetIsTab() != folderPageForTab;
+    }
     const FrameSettings& Cur() const;
     int NavAt(POINT pt) const;
     RECT NavRect(int i) const;
@@ -584,6 +591,11 @@ bool Impl::TargetIsDesktopFrame() const {
     return f && f->IsDesktopFrame();
 }
 
+bool Impl::TargetHasOwnFolder() const {
+    const Frame* f = App::Get().FindFrame(target);
+    return f && f->HasOwnFolder();
+}
+
 void Impl::BuildFolder() {
     folderPageForDesktop = TargetIsDesktopFrame();
     folderPageForTab = TargetIsTab();
@@ -593,7 +605,17 @@ void Impl::BuildFolder() {
     t.edit = EditCtl(IdTitleEdit);
     SendMessageW(t.edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(folderPageForDesktop ? L"Desktop items" : L"Folder name"));
     fr.rows.push_back(std::move(t));
-    if (folderPageForDesktop) {
+    folderPageOwnFolder = TargetHasOwnFolder();
+    if (folderPageForDesktop && folderPageOwnFolder) {
+        fr.rows.push_back(MakeRow(RowKind::Control, L"Its folder", L" ",
+                                  {Add(ui::CreateButton(panel, IdReturnAll, L"Put everything back on the desktop"), IdReturnAll)}));
+        fr.rows.push_back(MakeRow(RowKind::Text, L"How it works",
+                                  L"Drag icons from the desktop into the frame: the files move into the frame's own folder, so "
+                                  L"nothing is hidden on the desktop. Drag them out onto the desktop - or right-click → Put back "
+                                  L"on the desktop - to move them back. This PC, the Recycle Bin and other system icons stay "
+                                  L"where they are: the frame gets a shortcut to them, and the icon on the desktop is hidden while "
+                                  L"the shortcut is in the frame. With Sort by → Manual, items stay where you drop them.", {}));
+    } else if (folderPageForDesktop) {
         fr.rows.push_back(MakeRow(RowKind::Control, L"Icons from the desktop", L" ",
                                   {Add(ui::CreateButton(panel, IdReturnAll, L"Put all back on the desktop"), IdReturnAll)}));
         fr.rows.push_back(MakeRow(RowKind::Text, L"How it works",
@@ -647,6 +669,9 @@ void Impl::BuildBehavior() {
                               {Add(ui::CreateToggle(panel, IdSnap, true), IdSnap)}));
     fr.rows.push_back(MakeRow(RowKind::Control, L"Expand collapsed frames on hover", L"A rolled-up frame opens while the mouse is over it",
                               {Add(ui::CreateToggle(panel, IdHoverExpand, true), IdHoverExpand)}));
+    fr.rows.push_back(MakeRow(RowKind::Control, L"Double-click an empty spot inside a frame to open its folder in Explorer",
+                              L"Also in the frame menu: Open in Explorer",
+                              {Add(ui::CreateToggle(panel, IdOpenOnDblClick, true), IdOpenOnDblClick)}));
     Section& dk = Sec(L"Desktop");
     dk.rows.push_back(MakeRow(RowKind::Control, L"Draw new frames by right-dragging on the desktop",
                               L"A normal right-click still opens the desktop menu",
@@ -660,6 +685,19 @@ void Impl::BuildBehavior() {
     dk.rows.push_back(MakeRow(RowKind::Control, L"Desktop icons missing?",
                               L"Shows icons that are still hidden although no frame holds them (e.g. after a crash)",
                               {Add(ui::CreateButton(panel, IdRecoverIcons, L"Bring them back"), IdRecoverIcons)}));
+    Section& di = Sec(L"Desktop item frames");
+    di.rows.push_back(MakeRow(RowKind::Control, L"Keep their files", L"Switching moves their files",
+                              {Add(ui::CreateSegmented(panel, IdDesktopStore, {L"In the frame's own folder", L"On the desktop"}, 0),
+                                   IdDesktopStore)}));
+    const GlobalSettings& gs = App::Get().Global();
+    di.rows.push_back(MakeRow(RowKind::Text, gs.desktopStore == DesktopStore::Folder ? L"In the frame's own folder" : L"On the desktop",
+                              gs.desktopStore == DesktopStore::Folder
+                                  ? L"Dropping an icon into a frame moves its file into the frame's folder in " + fileops::RootPath() +
+                                        L" - nothing has to be hidden on the desktop, so nothing flashes. This PC, the Recycle Bin and "
+                                        L"other system icons get a shortcut in the frame; their desktop icon is hidden with Windows' own "
+                                        L"setting while the shortcut is there."
+                                  : L"The files stay on the desktop, and DeskFrames hides their icons there. " + App::Get().IconHidingStatus(),
+                              {}));
     Section& qh = Sec(L"Quick-hide and Peek");
     qh.rows.push_back(MakeRow(RowKind::Control, L"Double-click an empty spot of the desktop to hide or show all frames",
                               L"Quick-hide, like in Fences - also from the tray icon",
@@ -987,18 +1025,27 @@ void Impl::LoadValues() {
         if (HWND e = C(IdRules)) SetWindowTextW(e, target ? s.rules.c_str() : L"");
         SetCombo(IdRuleGroup, 0);
         if (C(IdReturnAll)) {
-            const size_t n = s.items.size();
-            SetRowDesc(IdReturnAll, n == 0 ? std::wstring(L"None yet - drag icons from the desktop into the frame")
-                                  : n == 1 ? std::wstring(L"This frame holds 1 icon")
-                                           : L"This frame holds " + std::to_wstring(n) + L" icons");
+            if (IsFolderStore(s)) {   // the folder and what is in it
+                const Frame* f = App::Get().FindFrame(target);
+                const size_t n = f ? f->ItemNames().size() : 0;
+                SetRowDesc(IdReturnAll, (s.folder.empty() ? std::wstring(L"(no folder)") : s.folder) + L"  ·  " +
+                                            (n == 0 ? std::wstring(L"empty") : n == 1 ? std::wstring(L"1 item") : std::to_wstring(n) + L" items"));
+            } else {
+                const size_t n = s.items.size();
+                SetRowDesc(IdReturnAll, n == 0 ? std::wstring(L"None yet - drag icons from the desktop into the frame")
+                                      : n == 1 ? std::wstring(L"This frame holds 1 icon")
+                                               : L"This frame holds " + std::to_wstring(n) + L" icons");
+            }
         }
         break;
     case SettingsWindow::PageBehavior:
         SetVal(IdLock, g.locked ? 1 : 0);
         SetVal(IdSnap, g.snap ? 1 : 0);
         SetVal(IdHoverExpand, g.hoverExpand ? 1 : 0);
+        SetVal(IdOpenOnDblClick, g.openOnDoubleClick ? 1 : 0);
         SetVal(IdDrawToCreate, g.drawToCreate ? 1 : 0);
         SetVal(IdPushIcons, g.pushIcons ? 1 : 0);
+        SetVal(IdDesktopStore, g.desktopStore == DesktopStore::Desktop ? 1 : 0);
         SetVal(IdAutostart, IsAutostartEnabled() ? 1 : 0);
         SetVal(IdQuickHide, g.quickHide ? 1 : 0);
         SetVal(IdQuickHideIcons, g.quickHideIcons ? 1 : 0);
@@ -1036,7 +1083,8 @@ void Impl::LoadValues() {
         if (page == SettingsWindow::PageFolder) {
             const bool single = target != 0 && haveFrames;
             for (int id : {IdTitleEdit, IdFolderEdit, IdBrowse, IdOpenExplorer, IdRemoveFrame, IdRules, IdRuleGroup}) Enable(id, single);
-            Enable(IdReturnAll, single && !s.items.empty());
+            const Frame* tf = single ? App::Get().FindFrame(target) : nullptr;
+            Enable(IdReturnAll, single && (IsFolderStore(s) ? (tf && !tf->ItemNames().empty()) : !s.items.empty()));
             Enable(IdNewFrame, true);
             Enable(IdNewDesktopFrame, true);
             note = !haveFrames ? L"You don't have any frames yet. Right-click and drag on an empty part of the desktop, or use New frame."
@@ -1501,6 +1549,9 @@ void Impl::OnCommand(int id, int code, HWND from) {
             const std::wstring title = buf;
             Update([title](FrameSettings& s) { s.title = title; });
         } else if (code == EN_SETFOCUS || code == EN_KILLFOCUS) {
+            // Done typing: a frame with a folder of its own renames the folder after the new title.
+            if (code == EN_KILLFOCUS && target)
+                if (Frame* f = app.FindFrame(target)) f->RenameOwnFolder();
             InvalidateRect(panel, nullptr, FALSE);
         }
         break;
@@ -1520,7 +1571,7 @@ void Impl::OnCommand(int id, int code, HWND from) {
         break;
     case IdOpenExplorer:
         if (clicked && target) {
-            if (TargetIsDesktopFrame()) {
+            if (TargetIsDesktopFrame() && !IsFolderStore(Cur())) {
                 const std::wstring desk = KnownFolderPath(FOLDERID_Desktop);
                 if (!desk.empty()) ShellExecuteW(hwnd, L"open", desk.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 break;
@@ -1541,13 +1592,20 @@ void Impl::OnCommand(int id, int code, HWND from) {
         break;
     case IdReturnAll:
         if (clicked && target)
-            if (Frame* f = app.FindFrame(target)) app.ReleaseDesktopItems(f, f->Settings().items, nullptr);
+            if (Frame* f = app.FindFrame(target)) app.PutBackOnDesktop(f, f->ItemNames(), nullptr);
         break;
     // ---- behavior
     case IdLock: if (changed) { app.Global().locked = v != 0; app.SaveSoon(); } break;
     case IdSnap: if (changed) { app.Global().snap = v != 0; app.SaveSoon(); } break;
     case IdHoverExpand: if (changed) { app.Global().hoverExpand = v != 0; app.SaveSoon(); } break;
+    case IdOpenOnDblClick: if (changed) { app.Global().openOnDoubleClick = v != 0; app.SaveSoon(); } break;
     case IdDrawToCreate: if (changed) app.SetDrawToCreate(v != 0); break;
+    case IdDesktopStore:
+        if (changed) {
+            app.SetDesktopStore(v ? DesktopStore::Desktop : DesktopStore::Folder, hwnd);   // (asks first; "no" keeps it as it was)
+            PostMessageW(hwnd, WM_APP_REBUILD, 0, 0);   // the explanation below it changes (rebuilt after this click)
+        }
+        break;
     case IdPushIcons: if (changed) app.SetPushIcons(v != 0); break;
     case IdSaveIcons: if (clicked) app.SaveIconLayout(hwnd); break;
     case IdRestoreIcons: if (clicked) app.RestoreIconLayout(hwnd); break;
@@ -1722,6 +1780,13 @@ LRESULT CALLBACK Impl::MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         self->updateRefreshPosted = false;
         self->RefreshUpdates();
         return 0;
+    case WM_APP_REBUILD: {   // the page's texts depend on a choice just made: built again, where it was scrolled to
+        const int keep = self->scroll;
+        self->BuildPage();
+        self->SetScroll(keep);
+        InvalidateRect(self->hwnd, nullptr, FALSE);
+        return 0;
+    }
     case WM_COMMAND:
         if (LOWORD(wp) == IDCANCEL) { DestroyWindow(h); return 0; }       // Esc
         if (LOWORD(wp) == IDOK) {                                        // Enter

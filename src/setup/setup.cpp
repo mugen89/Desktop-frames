@@ -68,6 +68,7 @@ struct CmdLine {
     bool help      = false;   // /?
     bool launch    = false;   // /launch    (silent install: start the app afterwards)
     bool purge     = false;   // /purge     (uninstall: also delete settings)
+    bool keepFiles = false;   // /keepfiles (uninstall: the files of desktop item frames stay in their folders)
     int  desktop   = -1;      // /desktop | /nodesktop       (-1 = not specified)
     int  startMenu = -1;      // /startmenu | /nostartmenu
     int  autostart = -1;      // /autostart | /noautostart
@@ -84,6 +85,9 @@ struct State {
     std::wstring existingVersion;
     bool runningFromInstallDir = false;    // uninstall mode: we are <dir>\Uninstall.exe
     bool ownsRegistration      = true;     // uninstall mode: registry points at our dir
+    bool putBack               = true;     // uninstall mode: files of desktop item frames back on the desktop
+    bool hasFrameFolders       = false;    // uninstall mode: desktop item frames keep files in folders of their own
+    std::wstring leftovers;                // uninstall mode: where files of such frames still are (finish page)
 } g;
 
 bool         g_busy                = false;   // worker thread running
@@ -668,6 +672,7 @@ std::wstring InstallArgs(bool silent) {
 std::wstring UninstallArgs(bool silent) {
     std::wstring a = L"/uninstall /elevated /confirmed";
     if (g.purge) a += L" /purge";
+    if (!g.putBack) a += L" /keepfiles";
     if (silent) a += L" /S";
     return a;
 }
@@ -859,12 +864,217 @@ bool DoInstall(const Progress& progress, std::wstring& err) {
     return true;
 }
 
+// -----------------------------------------------------------------------------
+// Desktop item frames that keep their files in folders of their own (DeskFrames 1.5): on uninstall their files go
+// back onto the desktop. The setup does not run DeskFrames' code: it works from config.ini and the folders, and it
+// only empties folders that are directly in a DeskFrames folder (<parent of Desktop>\DeskFrames or
+// %USERPROFILE%\DeskFrames) - nothing else the user keeps there is touched.
+// -----------------------------------------------------------------------------
+struct FrameFolder {
+    std::wstring folder;
+    std::vector<std::wstring> links;   // DeskFrames links in it (file names)
+};
+
+std::wstring ReadUtf8File(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return std::wstring();
+    std::string bytes;
+    LARGE_INTEGER size = {};
+    if (GetFileSizeEx(h, &size) && size.QuadPart > 0 && size.QuadPart < (16 << 20)) {
+        bytes.resize(static_cast<size_t>(size.QuadPart));
+        DWORD read = 0;
+        if (!ReadFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr)) read = 0;
+        bytes.resize(read);
+    }
+    CloseHandle(h);
+    if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xEF) bytes.erase(0, 3);
+    const int n = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    std::wstring text(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), text.data(), n);
+    return text;
+}
+
+std::vector<std::wstring> Lines(const std::wstring& text) {
+    std::vector<std::wstring> out;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find(L'\n', pos);
+        if (eol == std::wstring::npos) eol = text.size();
+        out.push_back(Trim(text.substr(pos, eol - pos)));
+        pos = eol + 1;
+    }
+    return out;
+}
+
+std::vector<std::wstring> FrameRoots() {
+    std::vector<std::wstring> roots;
+    const std::wstring desk = StripTrailingSlashes(KnownFolder(FOLDERID_Desktop));
+    if (desk.size() > 3 && !DirOf(desk).empty()) roots.push_back(Join(DirOf(desk), L"DeskFrames"));
+    const std::wstring profile = KnownFolder(FOLDERID_Profile);
+    if (!profile.empty()) roots.push_back(Join(profile, L"DeskFrames"));
+    return roots;
+}
+
+// The frames in config.ini that keep their files in a folder of their own (in a DeskFrames folder).
+std::vector<FrameFolder> ReadFrameFolders() {
+    std::vector<FrameFolder> out;
+    const std::wstring text = ReadUtf8File(Join(SettingsDir(), DF_CONFIG_FILE));
+    const std::vector<std::wstring> roots = FrameRoots();
+    bool inFrame = false, desktop = false, own = false;
+    FrameFolder cur;
+    auto flush = [&]() {
+        if (inFrame && desktop && own && !cur.folder.empty())
+            for (const auto& r : roots)
+                if (PathsEqual(DirOf(StripTrailingSlashes(cur.folder)), r)) { out.push_back(cur); break; }
+        cur = FrameFolder();
+        desktop = own = false;
+    };
+    for (const auto& line : Lines(text)) {
+        if (line.empty() || line[0] == L';') continue;
+        if (line.front() == L'[' && line.back() == L']') {
+            flush();
+            inFrame = _wcsnicmp(line.c_str() + 1, L"Frame", 5) == 0;
+            continue;
+        }
+        const size_t eq = line.find(L'=');
+        if (!inFrame || eq == std::wstring::npos) continue;
+        const std::wstring key = Trim(line.substr(0, eq)), value = Trim(line.substr(eq + 1));
+        if (EqualsI(key, L"Kind")) desktop = EqualsI(value, L"desktop");
+        else if (EqualsI(key, L"Store")) own = EqualsI(value, L"folder");
+        else if (EqualsI(key, L"Folder")) cur.folder = StripTrailingSlashes(value);
+        else if (EqualsI(key, L"Link")) {
+            const size_t bar = value.find(L'|');
+            if (bar != std::wstring::npos && bar > 0) cur.links.push_back(Trim(value.substr(0, bar)));
+        }
+    }
+    flush();
+    return out;
+}
+
+bool IsDeskFramesLinkFile(const std::wstring& path) {
+    ComPtr<IShellLinkW> link;
+    ComPtr<IPersistFile> file;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) || FAILED(link.As(&file)) ||
+        FAILED(file->Load(path.c_str(), STGM_READ)))
+        return false;
+    wchar_t desc[INFOTIPSIZE] = {};
+    return SUCCEEDED(link->GetDescription(desc, ARRAYSIZE(desc))) && _wcsnicmp(desc, L"DeskFrames link", 15) == 0;
+}
+
+// System icons (This PC, the Recycle Bin ...) that DeskFrames hid with Windows' own setting while a DeskFrames link
+// stood for them: shown again, exactly as they were before (hidden-system-icons.txt has the old values).
+void RestoreHiddenSystemIcons() {
+    const std::wstring list = Join(SettingsDir(), L"hidden-system-icons.txt");
+    const std::wstring text = ReadUtf8File(list);
+    bool changed = false;
+    for (const auto& line : Lines(text)) {
+        if (line.empty() || line[0] == L';') continue;
+        std::vector<std::wstring> f;
+        size_t pos = 0;
+        while (pos <= line.size()) {
+            size_t tab = line.find(L'\t', pos);
+            if (tab == std::wstring::npos) tab = line.size();
+            f.push_back(line.substr(pos, tab - pos));
+            pos = tab + 1;
+        }
+        if (f.empty() || f[0].size() != 38 || f[0][0] != L'{') continue;
+        const wchar_t* keys[] = {L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\HideDesktopIcons\\NewStartPanel",
+                                 L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\HideDesktopIcons\\ClassicStartMenu"};
+        for (int k = 0; k < 2; ++k) {
+            const std::wstring prev = f.size() > (size_t)k + 1 ? f[(size_t)k + 1] : std::wstring(L"0");
+            if (prev.empty() || prev == L"-") {
+                RegDeleteKeyValueW(HKEY_CURRENT_USER, keys[k], f[0].c_str());
+            } else {
+                HKEY key = nullptr;
+                if (RegCreateKeyExW(HKEY_CURRENT_USER, keys[k], 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
+                    const DWORD v = wcstoul(prev.c_str(), nullptr, 10);
+                    RegSetValueExW(key, f[0].c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v), sizeof(v));
+                    RegCloseKey(key);
+                }
+            }
+        }
+        changed = true;
+    }
+    if (changed) {
+        DeleteFileW(list.c_str());
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT, nullptr, nullptr);
+    }
+}
+
+std::vector<std::wstring> FolderEntries(const std::wstring& dir) {
+    std::vector<std::wstring> out;
+    WIN32_FIND_DATAW fd = {};
+    HANDLE h = FindFirstFileExW(Join(dir, L"*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        const std::wstring n = fd.cFileName;
+        if (n != L"." && n != L".." && !EqualsI(n, L"desktop.ini") && !EqualsI(n, L"Thumbs.db")) out.push_back(n);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return out;
+}
+
+void RemoveIfEmpty(const std::wstring& dir) {
+    if (!DirExists(dir) || !FolderEntries(dir).empty()) return;
+    for (const wchar_t* n : {L"desktop.ini", L"Thumbs.db"}) {
+        const std::wstring p = Join(dir, n);
+        SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+        DeleteFileW(p.c_str());
+    }
+    RemoveDirectoryW(dir.c_str());
+}
+
+// Moves the files of every such frame onto the desktop (a name clash: "name - Copy"), deletes its DeskFrames links
+// and removes the emptied folders (and the DeskFrames folder, when empty). Returns what stayed, for the finish page.
+std::wstring PutBackFrameFiles() {
+    const std::wstring desk = KnownFolder(FOLDERID_Desktop);
+    std::wstring left;
+    if (desk.empty()) return left;
+    for (const auto& ff : ReadFrameFolders()) {
+        if (!DirExists(ff.folder)) continue;
+        std::vector<std::wstring> names = FolderEntries(ff.folder);
+        ComPtr<IFileOperation> op;
+        ComPtr<IShellItem> dest;
+        size_t queued = 0;
+        if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op))) &&
+            SUCCEEDED(op->SetOperationFlags(FOF_NO_UI | FOF_RENAMEONCOLLISION)) &&
+            SUCCEEDED(SHCreateItemFromParsingName(desk.c_str(), nullptr, IID_PPV_ARGS(&dest)))) {
+            for (const auto& n : names) {
+                const std::wstring p = Join(ff.folder, n);
+                if (EqualsI(PathFindExtensionW(n.c_str()), L".lnk") && IsDeskFramesLinkFile(p)) {   // a link: its original is back
+                    SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+                    DeleteFileW(p.c_str());
+                    continue;
+                }
+                ComPtr<IShellItem> item;
+                if (SUCCEEDED(SHCreateItemFromParsingName(p.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
+                    SUCCEEDED(op->MoveItem(item.Get(), dest.Get(), nullptr, nullptr)))
+                    ++queued;
+            }
+            if (queued) op->PerformOperations();
+        }
+        RemoveIfEmpty(ff.folder);
+        const size_t stayed = DirExists(ff.folder) ? FolderEntries(ff.folder).size() : 0;
+        if (stayed)
+            left += Format(L"\n%zu item%ls still in %ls", stayed, stayed == 1 ? L" is" : L"s are", ff.folder.c_str());
+    }
+    for (const auto& r : FrameRoots()) RemoveIfEmpty(r);
+    return left;
+}
+
 bool DoUninstall(const Progress& progress, std::wstring& err) {
     const std::wstring dir = g.dir;
     const std::wstring exe = Join(dir, DF_APP_EXE);
 
     progress.Step(10, L"Closing DeskFrames...");
     CloseRunningApp(5000);
+
+    // Nothing keeps system icons hidden for DeskFrames any more: always shown again.
+    RestoreHiddenSystemIcons();
+    if (g.hasFrameFolders && g.putBack) {
+        progress.Step(20, L"Putting the files of desktop item frames back on the desktop...");
+        g.leftovers = PutBackFrameFiles();
+    }
 
     progress.Step(30, L"Removing program files...");
     if (!DeleteFileRetry(exe, err)) return false;
@@ -973,6 +1183,8 @@ bool InitUninstallState(std::wstring& err) {
     }
     g.ownsRegistration = regDir.empty() || PathsEqual(regDir, g.dir);
     g.purge            = g_cmd.purge;
+    g.putBack          = !g_cmd.keepFiles;
+    g.hasFrameFolders  = !ReadFrameFolders().empty();
     return true;
 }
 
@@ -1357,6 +1569,11 @@ INT_PTR CALLBACK FinishProc(HWND dlg, UINT msg, WPARAM, LPARAM lParam) {
                     text += Format(L"\n\nYour frames layout and settings were kept in\n%ls\nThey will be used again "
                                    L"if you reinstall DeskFrames.",
                                    SettingsDir().c_str());
+                if (g.hasFrameFolders && !g.putBack)
+                    text += L"\n\nThe files of your desktop item frames are still in their folders in " +
+                            (FrameRoots().empty() ? std::wstring(L"your DeskFrames folder") : FrameRoots().front()) + L".";
+                else if (!g.leftovers.empty())
+                    text += L"\n\nSome files of desktop item frames could not be moved:" + g.leftovers;
             } else if (g_cmd.update) {
                 text = Format(L"DeskFrames has been updated to version %ls.", DF_VERSION_STR);
                 if (g_cmd.launch) text += L"\n\nDeskFrames is starting again with your frames and settings.";
@@ -1435,6 +1652,9 @@ INT_PTR CALLBACK UConfirmProc(HWND dlg, UINT msg, WPARAM, LPARAM lParam) {
         SetDlgItemTextW(dlg, IDC_PURGE_NOTE,
                         Format(L"Deletes %ls. The folders and files that your frames show are never touched.",
                                SettingsDir().c_str()).c_str());
+        // Only when desktop item frames keep their files in folders of their own.
+        CheckDlgButton(dlg, IDC_PUTBACK, g.putBack ? BST_CHECKED : BST_UNCHECKED);
+        ShowWindow(GetDlgItem(dlg, IDC_PUTBACK), g.hasFrameFolders ? SW_SHOW : SW_HIDE);
         return TRUE;
     case WM_DESTROY:
         DestroyBigIcon(dlg);
@@ -1446,6 +1666,7 @@ INT_PTR CALLBACK UConfirmProc(HWND dlg, UINT msg, WPARAM, LPARAM lParam) {
             return SetResult(dlg, 0);
         case PSN_WIZNEXT:
             g.purge = IsDlgButtonChecked(dlg, IDC_PURGE) == BST_CHECKED;
+            if (g.hasFrameFolders) g.putBack = IsDlgButtonChecked(dlg, IDC_PUTBACK) == BST_CHECKED;
             return SetResult(dlg, ConfirmUninstallAccess(dlg) ? 0 : -1);
         case PSN_QUERYCANCEL:
             return SetResult(dlg, OnQueryCancel(dlg));
@@ -1662,6 +1883,7 @@ void ParseCommandLine() {
         else if (EqualsI(key, L"uninstall")) g_cmd.uninstall = true;
         else if (EqualsI(key, L"update")) g_cmd.update = true;
         else if (EqualsI(key, L"purge")) g_cmd.purge = true;
+        else if (EqualsI(key, L"keepfiles")) g_cmd.keepFiles = true;
         else if (EqualsI(key, L"elevated")) g_cmd.elevated = true;
         else if (EqualsI(key, L"confirmed")) g_cmd.confirmed = true;
         else if (key == L"?" || EqualsI(key, L"h") || EqualsI(key, L"help")) g_cmd.help = true;
@@ -1676,15 +1898,17 @@ void ShowUsage() {
                 L"Update the installed copy (keeps its folder and options; used by DeskFrames itself):\n"
                 L"  DeskFramesSetup.exe /update [/launch] [/S]\n\n"
                 L"Uninstall:\n"
-                L"  Uninstall.exe [/S] [/purge]\n"
-                L"  DeskFramesSetup.exe /uninstall [/S] [/purge]\n\n"
+                L"  Uninstall.exe [/S] [/purge] [/keepfiles]\n"
+                L"  DeskFramesSetup.exe /uninstall [/S] [/purge] [/keepfiles]\n\n"
                 L"/S\t\tSilent - no user interface (exit code 0 = success)\n"
                 L"/dir=\t\tInstallation folder\n"
                 L"/nodesktop\tDo not create a desktop shortcut\n"
                 L"/nostartmenu\tDo not create a Start menu shortcut\n"
                 L"/noautostart\tDo not start DeskFrames when you sign in\n"
                 L"/launch\t\tStart DeskFrames after a silent install or an update\n"
-                L"/purge\t\tUninstall: also delete the frames layout and settings",
+                L"/purge\t\tUninstall: also delete the frames layout and settings\n"
+                L"/keepfiles\tUninstall: leave the files of desktop item frames in their folders\n"
+                L"\t\t(by default they go back onto the desktop)",
                 DF_PRODUCT_NAME L" Setup", MB_OK | MB_ICONINFORMATION);
 }
 

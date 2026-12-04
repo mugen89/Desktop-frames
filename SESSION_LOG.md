@@ -412,3 +412,112 @@ workload and the Windows SDK cannot be installed there. Findings and the detaile
 - the work PC shows hidden files (`Hidden=1`), so the hidden attribute cannot be used to hide desktop items;
 - the desktop list view there is a virtual (owner-data) list view: Explorer keeps the items, and the list view
   knows them only by index. So the Explorer add-in has to work by index (plan section 6.5).
+
+## Session 6 – 2026-12-04 (home, round 8)
+
+### Round 8 – flash-free desktop item frames (two ways + a switch), double-click opens a frame's folder (version 1.5.0)
+
+Worked from [plan-round8.md](plan-round8.md). The working copy also held unlogged, uncommitted work from
+2026-12-01 (after 1.4.1, a "1.4.2" start); it is part of this round:
+- folders that open in a window of their own (the Recycle Bin, This PC …) are opened from a short-lived thread
+  (`shell::OpenFolderWindow`): a sleeping external disk never stalls the frame;
+- the desktop's icon view is shown/hidden with `ShowWindowAsync` (quick-hide; a busy Explorer never blocks DeskFrames);
+- `features_test` phases `windows` (real Explorer windows) and `explorer` (what DeskFrames' calls cost Explorer), Peek
+  retries.
+
+**1. Double-click an empty spot inside a frame** opens the folder it shows (also a subfolder it browsed into) in
+Explorer, nothing selected. Not with Ctrl/Shift held, not in a frame that keeps its files on the desktop (it would
+open the whole Desktop folder). `[General] OpenOnDoubleClick=1`, *Settings → Desktop & behavior → Frames*.
+
+**2. Desktop item frames keep their files in a folder of their own** (`Store=folder`, new `fileops.*`):
+- the folder: `<parent of the Desktop folder>\DeskFrames\<frame name>` (`%USERPROFILE%\DeskFrames` for a Desktop at a
+  drive root; `/config` instances: `<config folder>\DeskFrames`); names made safe and unique; renaming the frame
+  renames the folder (not while a file in it is open);
+- taking in (drop, draw around → *Keep*, rules, *Sort now*): moved with `IFileOperation` after the drop returned (a
+  queue of file jobs on the UI thread; interactive = Explorer's dialogs and undo; rules = silent, a clash gives
+  "name - Copy", a file still being written is tried every 2 s for a minute); the names go into the manual order
+  first, so items land where they were dropped;
+- **DeskFrames links**: This PC, the Recycle Bin and other `::{CLSID}` items get a shortcut (description "DeskFrames
+  link: …", no arrow drawn) and are hidden with Windows' own `HideDesktopIcons` (NewStartPanel + ClassicStartMenu),
+  noted first in `hidden-system-icons.txt` with the old values, which are put back exactly; all-users shortcuts get
+  links when they cannot be moved (rules: always). A link moved to another frame is taken over there; a deleted or
+  moved-away link shows its original again after 3 s (`App::ReconcileLinks`);
+- taking out: Explorer moves real files dragged onto the desktop (not caught); with links in the selection, and
+  *Put back* / *Put everything back*, DeskFrames moves them itself and places the icons when Explorer shows them;
+  rules leave items that just came out of a frame alone for a minute;
+- removing such a frame asks (*Put its N items back* / *Keep them in the folder* / Cancel); empty folders go;
+  a folder that is gone: the frame says so, *Make the folder again* or *Remove* (no "choose another folder");
+- the folder is also checked every 3 s (its change time): Windows' notifications for files other programs save
+  there did not always arrive in the tests.
+
+**3. Desktop store: the Explorer add-in** (`src\addin\addin.cpp` → `DeskFramesExplorer.dll`, carried in
+`DeskFrames.exe` as `IDR_ADDIN_DLL`; `explorer_addin.*`; `addin_protocol.h`). Injected with a `WH_GETMESSAGE` hook
+into the desktop's thread while a frame keeps its files on the desktop; pins itself; subclasses the list view and
+DefView; never paints held icons (custom draw), re-parks them the moment Explorer shows one, deselects them
+(Ctrl+A, keys) and skips them for type-to-select; a watchdog lets go and refreshes the desktop when DeskFrames is
+gone. While attached, the settle watcher and the 30 s safety sync are off; at exit the add-in lets go of the held
+icons first, then they are put back, then it detaches. `ExplorerAddin=0` (kill switch), `ExplorerAddinLog=1`
+(`%TEMP%\DeskFramesExplorer.log`). The DLL is written to `<settings>\addin\DeskFramesExplorer-<version>-<hash>.dll`.
+
+The experiment (plan 6.8; `tests\addin_probe.cpp`, modes `log`, `hold`, `baseline`) – answers:
+1. The home PC's desktop list view is owner-data too (style `0x56003A40`, under `Progman`, Explorer's main thread;
+   Windows 10 22H2 19045.6466). **DefView adds and places items without window messages**: no `LVM_SETITEMCOUNT`,
+   `LVM_INSERTITEM` or `LVM_SETITEMPOSITION(32)` reached the subclass during F5, a new file, a file moved into a
+   folder or a folder deleted (it uses the list view's internal interface).
+2. So a subclass cannot see position changes – the plan's fallback applies: **custom draw hides, the add-in
+   re-parks**. Measured: after F5 the held test icon got one paint request (skipped) and was parked again in the same
+   message cycle – sampling its position from outside every 10 ms never found it on the visible desktop (0 of 156 and
+   0 of 153 samples). **Baseline** without the add-in (parked from outside, nobody re-parking): F5 – through
+   `IShellView::Refresh` or the F5 key – put it back on the visible desktop at once (154 of 156 samples); a new file,
+   a move into a desktop folder and deleting the folder did not move it (0).
+3. `CDRF_SKIPDEFAULT` hides the held item (counted); whether other labels/shadows/selection look right was not seen
+   (Chrome covers the desktop here) – please look at it.
+4. No `LVN_ITEMCHANGING` for single items; `LVN_ITEMCHANGED` per item (keys, typing) and with index -1 for Ctrl+A
+   (`LVM_SETITEMSTATE -1` also arrives as a message); typing a name → `LVN_ODFINDITEM`. All are handled: held icons
+   were never selected or focused.
+5. Fighting back (Fences): not tested – Stardock Fences was not running at home today.
+6. Bonus: `IFolderView::SelectAndPositionItems` **works from inside Explorer** (it moved the test icon; from outside it
+   does nothing). Not used yet – it could place icons put back on the desktop for good.
+- `WM_GETISHELLBROWSER` to `Progman` returns nothing on Windows 10: the add-in finds the desktop's view through
+  `IShellWindows` in Explorer and checks that its window is the list view's DefView.
+
+**4. The switch, conversion, upgrade, uninstaller.** *Settings → Desktop & behavior → Desktop item frames → Keep
+their files* (`DesktopStore=folder|desktop`) asks, then converts every desktop item frame (in order; desktop → folder
+keeps the icons hidden until moved; folder → desktop holds the files before they arrive; links ↔ held originals).
+A config without `DesktopStore` keeps `desktop` when it has desktop item frames (`Store=` missing = desktop), else
+`folder`; a one-time note (`StoreTipShown`). Uninstaller: *Put the files from desktop item frames back on the desktop*
+(on; `/keepfiles`), only for folders directly in a `DeskFrames` folder; system icons hidden for links are always
+restored. *Bring back missing desktop icons* also reconciles links.
+
+Verified (`features_test`, `tabs_test`, `update_test`, `addin_probe`):
+- `features_test` safe 112 (+4 Peek, see below), `desktop` 129 (+4 Peek), `addin` 119 (+4 Peek; an earlier `addin`
+  run had Peek passing: 123/123); `tabs_test all` 72/72; `update_test all` 58/58; `addin_probe` log 9/9, hold 13/13.
+- New checks: folder names, config round trip and upgrade defaults, double-click (hook instead of real windows),
+  taking in at a position, arranging, silent name clash, a file in use retried, renames keeping their place, folder
+  rename (and kept while a file is open), links adopted / released, removing with keep / empty / missing + Retry;
+  with the real desktop: two DFTEST files in and out (put back 14 px from the frame), rules incl. a file being written,
+  *Sort now*, **This PC** in a frame (link, `HideDesktopIcons=1`, back to `0`, icon back in its place), remove with
+  put back, conversion both ways (order kept); add-in: attach, F5, Ctrl+A, put back, **a second DeskFrames ended by
+  force – its icon came back after ~1.07 s**, turning it off.
+- `SHCNE_ASSOCCHANGED` is enough after changing `HideDesktopIcons` (hidden in ~200 ms, back in ~250 ms, same place).
+- Desktop icon layout before/after every desktop run: 0 differences; no test files left; This PC's setting as before.
+
+Not verified / notes:
+- **The uninstaller's new part was built but not run** (running the setup needs your OK).
+- Stardock Fences together with the add-in (Fences not running at home today); an Explorer restart with the add-in
+  attached (re-attaching is in `RefreshDesktopWindows`) – both not tried, both disruptive.
+- Real mouse drags (Chrome covers the desktop): an own-folder file dragged onto the desktop is Explorer's own move;
+  whether Explorer puts it at the drop point was not seen.
+- All-users shortcuts: the move with an administrator prompt (and the link when it is refused) was not tried (it
+  needs a UAC prompt); rules and conversion give them links without asking.
+- Peek's 4 checks failed in the last runs because another program ("Cards Tidy Up") kept the foreground – Windows
+  does not let a background test take it. Peek was not changed.
+- A rename made by a program that does not tell the shell is not reported by Windows (plain `MoveFileW`): the item
+  then moves to the end of the frame's order. Explorer's renames are followed.
+- During the experiments, copies of the add-in were loaded into Explorer from the scratchpad; they stay loaded,
+  idle, until Explorer restarts (sign-out or restart).
+
+### User testing notes (round 9 input)
+_Add notes here while testing: what to change, bugs, ideas._
+
+-

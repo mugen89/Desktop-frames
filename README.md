@@ -8,11 +8,20 @@ hold icons you pull in from the desktop (*desktop item frames*, like regular fen
 Windows 10 or 11, 64-bit; no administrator rights needed.
 
 - **Folder frames** – each frame shows a folder with real shell icons, thumbnails and shortcut arrows.
+  Double-click an empty spot inside a frame to open its folder in Explorer.
 - **Desktop item frames** – drag icons from the desktop into a frame and they live there; drag them back
-  out (or right-click → *Put back on the desktop*) to return them. The files never move: they stay in your
-  Desktop folder, the frame just shows them (as if it were a folder) and their icons are hidden from the
-  desktop while the frame holds them. Files dropped from other folders land on the desktop and stay in the
-  frame; so do files you create there with *New* or *Paste*. Renames are followed.
+  out (or right-click → *Put back on the desktop*) to return them. Where their files are kept is one switch
+  (*Settings → Desktop & behavior → Keep their files*, see [below](#where-desktop-item-frames-keep-their-files)):
+  - **In the frame's own folder** (the default for new installs) – a dropped icon's file really moves into the
+    frame's folder (`C:\Users\<you>\DeskFrames\<frame name>`), so nothing has to be hidden on the desktop and
+    nothing ever flashes. This PC, the Recycle Bin and other system icons stay where they are: the frame gets a
+    shortcut to them, and their desktop icon is hidden with Windows' own setting while the shortcut is there.
+  - **On the desktop** – the files stay in your Desktop folder; the frame shows them and their icons are hidden
+    from the desktop. A small **Explorer add-in** hides them from inside Explorer, before Explorer draws them, so
+    they don't flash when the desktop refreshes either.
+
+  Files dropped from other folders, and files you create there with *New* or *Paste*, stay in the frame.
+  Renames are followed.
 - **Draw a frame around icons** – like Stardock Fences: right-drag a rectangle around desktop icons, and the
   new frame offers *Keep these N icons here* – one click and they are in it.
 - **Arrange icons by hand** – desktop item frames keep their icons in the order you put them (*Sort by →
@@ -36,7 +45,8 @@ Windows 10 or 11, 64-bit; no administrator rights needed.
 - **Crash-safe** – if DeskFrames is ever ended unexpectedly, the next start shows the icons it had hidden again
   (and tells you). *Bring back missing desktop icons* in the tray does the same on request.
 - **× to remove a frame** – the close button at the right of the title bar (it asks first; a desktop item
-  frame gives its icons back to the desktop, where the frame was).
+  frame gives its icons back to the desktop, where the frame was – one with its own folder asks whether to put
+  its files back on the desktop or keep them in the folder).
 - **Navigate inside the frame** – double-click a folder (or a shortcut to a folder) to open it in place;
   go back with the **↑** title-bar button, `Backspace`, `Alt+←` or the mouse back button. Special folders –
   the Recycle Bin, This PC, Control Panel, Network, libraries – and `.zip` files open in their own window, as
@@ -64,7 +74,7 @@ Windows 10 or 11, 64-bit; no administrator rights needed.
 - **Updates** – *Settings → About → Check for updates* (and, unless you turn it off, once a day by itself)
   looks for a newer release on GitHub. *Update now* downloads it, checks it and installs it; DeskFrames
   restarts with your frames and settings.
-- **Small** – one ~0.9 MB executable, pure Win32 + a tiny software renderer; no runtimes needed.
+- **Small** – one ~1.4 MB executable (the Explorer add-in included), pure Win32 + a tiny software renderer; no runtimes needed.
 
 ## Install / uninstall
 
@@ -78,7 +88,11 @@ To uninstall, run **`Uninstall.exe` in the install folder**, or use **Settings �
 DeskFrames → Uninstall** (it runs the same program). Its first page has a check box **Also delete my frames
 layout and settings**: leave it off to keep them for a later reinstall, tick it to remove
 `%LOCALAPPDATA%\DeskFrames` as well. The folders and files your frames show are never touched; icons held by
-desktop item frames are put back on the desktop when DeskFrames closes. Downloaded updates
+desktop item frames are put back on the desktop when DeskFrames closes. Desktop item frames that keep their
+files in folders of their own: **Put the files from desktop item frames back on the desktop** (on by default)
+moves them back onto the desktop and removes the emptied folders (only folders in `…\DeskFrames`; a name that
+is taken on the desktop gets " - Copy"); untick it to leave them where they are. System icons that DeskFrames hid
+for its shortcuts (This PC, the Recycle Bin …) are always shown again. Downloaded updates
 (`%TEMP%\DeskFrames-update`) are always removed.
 
 Setup switches (handy while iterating):
@@ -90,8 +104,9 @@ Setup switches (handy while iterating):
 | `/nodesktop` `/nostartmenu` `/noautostart` | skip a shortcut / autostart |
 | `/launch` | start DeskFrames after a silent install or an update |
 | `DeskFramesSetup.exe /update /launch` | update the installed copy in its folder with its current options, showing only the progress (what *Update now* runs) |
-| `Uninstall.exe /S` | silent uninstall (keeps settings) |
+| `Uninstall.exe /S` | silent uninstall (keeps settings; files of desktop item frames go back onto the desktop) |
 | `Uninstall.exe /S /purge` | silent uninstall and delete settings |
+| `/keepfiles` | uninstall: leave the files of desktop item frames in their folders |
 
 ## Updates
 
@@ -131,9 +146,11 @@ Installed copies see the new release on their next check. Drafts and pre-release
 | --- | --- |
 | New frame | right-drag on empty desktop, or tray icon → *New frame…* |
 | New desktop item frame | right-drag on empty desktop → *Desktop icons*, or tray icon / frame menu → *New desktop items frame* |
-| Put icons into a desktop item frame | drag them from the desktop onto the frame (several at once work too) – or draw a new frame around them |
-| Take icons out again | drag them onto an empty spot of the desktop, or right-click → *Put back on the desktop* (frame menu: *Put all icons back on the desktop*) |
+| Put icons into a desktop item frame | drag them from the desktop onto the frame (several at once work too) – or draw a new frame around them. Own folder: the files move into the frame's folder (system icons get a shortcut) |
+| Take icons out again | drag them onto an empty spot of the desktop, or right-click → *Put back on the desktop* (frame menu: *Put all icons back on the desktop* / *Put everything back on the desktop*). Own folder: the files move back to the desktop |
 | Arrange icons in a desktop item frame | drag them inside the frame (*Sort by → Manual*) |
+| Where desktop item frames keep their files | *Settings → Desktop & behavior → Keep their files*: *In the frame's own folder* or *On the desktop* (converts every desktop item frame; it asks first) |
+| Open a frame's folder in Explorer | double-click an empty spot inside the frame (or frame menu → *Open in Explorer*); turn it off in *Settings → Desktop & behavior → Frames* |
 | Make tabs | drag a frame by its title bar (or by a tab) onto another frame and drop it |
 | Switch tabs | click a tab, mouse wheel over the tabs, `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 | Reorder / pull out a tab | `Shift`+drag the tab along the title bar / away from it; or right-click the tab → *Move tab left / right*, *Move tab to its own frame* |
@@ -158,10 +175,11 @@ Installed copies see the new release on their next check. Drafts and pre-release
 
 The settings window has a page per topic. **Appearance**, **Title bar**, **Icons & text** and
 **Folder** apply to the frame picked at the top (or to *All frames* at once); every change shows live.
-For a desktop item frame the **Folder** page shows how many icons it holds and can put them all back.
-**Desktop & behavior** holds the global options: lock, snapping, hover-to-expand, the right-drag
-gesture, keeping icons out from under frames, icon layout backup, quick-hide and Peek (with their shortcuts)
-and start with Windows. **Layouts** saves and restores arrangements and turns per-monitor-setup places on or off.
+For a desktop item frame the **Folder** page shows how many icons it holds (or its folder) and can put them all
+back. **Desktop & behavior** holds the global options: lock, snapping, hover-to-expand, double-click to open a
+frame's folder, the right-drag gesture, keeping icons out from under frames, icon layout backup, where desktop item
+frames keep their files (and whether the Explorer add-in is working), quick-hide and Peek (with their shortcuts) and
+start with Windows. **Layouts** saves and restores arrangements and turns per-monitor-setup places on or off.
 **About** shows the version, the project page, the settings file and **Updates**.
 The notification-area (tray) icon has the most used global options and *Exit*.
 
@@ -203,22 +221,61 @@ keep their contents loaded, so switching is instant.
 - Removing the tab you see shows the one you saw before it. A frame left with one tab is a plain frame again.
 - Desktop icons in tabs you don't see stay hidden from the desktop, like the ones in the tab you see.
 
-### How desktop item frames hide icons
+### Where desktop item frames keep their files
 
-Windows has no supported way for another program to hide one desktop icon. DeskFrames therefore *parks*
-the icons that a frame holds just outside the visible desktop (to the right of the last monitor). Explorer
-does not store that position, which is what keeps this safe:
+*Settings → Desktop & behavior → Keep their files* is one switch for all desktop item frames. Changing it asks
+first and then converts every desktop item frame: its files move into a folder of its own, or back onto the
+desktop – in the order the frame shows them. New installs keep them in the frame's own folder; after an update
+from 1.4, frames keep their files on the desktop until you switch (a note says so once).
+
+**In the frame's own folder**
+
+- Every such frame has a folder in `DeskFrames` next to your Desktop folder (`C:\Users\<you>\DeskFrames\<frame
+  name>` – on the Desktop's drive, so moves are instant renames). Renaming the frame renames the folder (unless a
+  file in it is open). The frame shows that folder, in the order you arrange it.
+- An icon dropped into the frame (or drawn around, or sorted in by a rule) is moved there with Explorer's own copy
+  engine: progress, name clashes and *Undo* in Explorer work as usual. Rules move new files silently, and wait
+  while a file is still being written. Dragging files out onto the desktop is a normal Explorer move.
+- **System icons** (This PC, the Recycle Bin, your user folder, Network …) cannot be moved: the frame gets a
+  *DeskFrames link* to them instead (a shortcut without the arrow), and the desktop icon is hidden with Windows'
+  own *Desktop icon settings* – for good, without any flashing. Putting the link back on the desktop (or deleting
+  it) shows the icon again. DeskFrames notes what it hid in `hidden-system-icons.txt` first, with the setting's
+  old value, so it only ever undoes its own changes. All-users shortcuts that need administrator rights to move
+  get a link too.
+- Removing such a frame asks whether to put its items back on the desktop (they are laid out where the frame was)
+  or to keep them in the folder. Nothing is ever deleted.
+- Programs that remember where a file was (recent files lists) look for it on the desktop after it moved.
+
+**On the desktop**
+
+Windows has no supported way for another program to hide one desktop icon. Out of Explorer, DeskFrames can only
+*park* the icons that a frame holds just outside the visible desktop (to the right of the last monitor) – and every
+refresh of the desktop (F5, Explorer restarting) puts them back for a moment before DeskFrames parks them again.
+So DeskFrames puts a small add-in into Explorer (see below) that hides them before Explorer draws them. Explorer
+does not store the parked positions, which is what keeps this safe:
 
 - **Nothing can get lost.** If DeskFrames is closed, its frames' icons are put back on the desktop where the
-  frames were. If it ever stops unexpectedly, the next start shows the icons it had hidden (it keeps a list of
-  them), and **F5** on the desktop (or signing out and in) brings every icon back anyway.
+  frames were. If it ever stops unexpectedly, the add-in notices and shows every icon again, the next start shows
+  the icons it had hidden (it keeps a list of them), and **F5** on the desktop (or signing out and in) brings every
+  icon back anyway.
 - **Only its own icons.** DeskFrames only ever moves back the icons it hid itself. Other programs that keep icons
   off-screen the same way – or a second DeskFrames with another settings file – are left alone.
-- **Desktop refreshes.** A refresh (F5, Explorer restarting, and on some systems every new file on the
-  desktop) shows parked icons again for a moment; DeskFrames notices (it watches the desktop icon list) and
-  hides them again within a fraction of a second.
-- **No file is ever moved, renamed or changed** to hide it. Files dropped onto a desktop item frame from
-  *other* folders are moved or copied to the desktop exactly as if they had been dropped on the desktop.
+- **No file is ever moved, renamed or changed** to hide it. Files dropped onto such a frame from *other* folders
+  are moved or copied to the desktop exactly as if they had been dropped on the desktop.
+
+### The Explorer add-in
+
+`DeskFramesExplorer.dll` travels inside `DeskFrames.exe` and is written to `%LOCALAPPDATA%\DeskFrames\addin`
+(a name per build: a copy Explorer has loaded stays locked until Explorer restarts). DeskFrames loads it into the
+thread of Explorer's desktop (a Windows message hook) only while a frame keeps its files on the desktop. Inside,
+it never paints the icons that frames hold, keeps them parked the moment Explorer puts one back, and keeps them from
+being selected or focused (`Ctrl+A`, arrow keys, typing a name – so `Delete` never reaches a hidden file). If
+DeskFrames goes away, it lets go of the desktop within two seconds and refreshes it, so every icon comes back.
+
+If it cannot start (another Explorer version, security software), DeskFrames parks icons as before and *Settings
+→ Desktop & behavior* says so. `[General] ExplorerAddin=0` in `config.ini` turns it off completely;
+`ExplorerAddinLog=1` makes it write `%TEMP%\DeskFramesExplorer.log` (what Explorer does with the desktop icons).
+On ARM64 Windows it cannot load into Explorer: parking is used there.
 
 ## Building
 
@@ -232,14 +289,15 @@ build.bat debug      Debug build
 
 Output:
 
+- `build\bin\DeskFramesExplorer.dll` – the Explorer add-in (built first; `DeskFrames.exe` carries it)
 - `build\bin\DeskFrames.exe` – the application
 - `build\DeskFramesSetup.exe` – the installer (it embeds `DeskFrames.exe` and doubles as the uninstaller)
 
 The version number lives in `src\common\product.h` (`DF_VERSION_*`); bump it for each release so
 *Apps & features* shows the right version.
 
-Tests: `tests\build_tests.bat` builds two scripted test drivers (the app sources with a driver instead of
-`main.cpp`) in `build\test`:
+Tests: `tests\build_tests.bat` (after `build.bat`) builds scripted test drivers (the app sources with a driver
+instead of `main.cpp`) in `build\test`; each needs an empty work folder:
 
 - `tabs_test.exe <empty folder>` checks tabs in an isolated configuration without touching the desktop;
   `tabs_test.exe <empty folder> all` also checks manual order and drawing around icons with temporary files on
@@ -249,8 +307,15 @@ Tests: `tests\build_tests.bat` builds two scripted test drivers (the app sources
   `build.bat` first; it serves the built setup). `online` also asks the real GitHub API; `ui` saves pictures of
   *Settings → About* in each update state. No setup is ever started.
 - `features_test.exe <empty folder>` checks quick-hide, Peek, shortcuts, sorting rules, saved layouts, frame
-  places per monitor setup and the crash marker in an isolated configuration (Peek dims the screen for a
-  moment); `desktop` also hides the real desktop icons for a moment and sorts test files on the real desktop.
+  places per monitor setup, the crash marker, double-click to open a frame's folder and frames with folders of
+  their own (with test files) in an isolated configuration (Peek dims the screen for a moment); `desktop` also
+  hides the real desktop icons for a moment, sorts test files on the real desktop, takes test files (and This PC,
+  put back afterwards) into a frame's folder and back, and converts a frame both ways; `windows` opens real
+  Explorer windows; `addin` puts the Explorer add-in into the real Explorer (a test icon held through F5 and
+  `Ctrl+A`, and a second DeskFrames ended by force).
+- `addin_probe.exe <empty folder> [log|hold|baseline]` – the Explorer add-in on its own: `log` records what
+  Explorer does with the desktop icons, `hold` checks that a held test icon is never painted, selected or focused,
+  `baseline` measures how long an icon parked from outside shows on F5.
 
 ## Command line (DeskFrames.exe)
 
@@ -259,7 +324,7 @@ Tests: `tests\build_tests.bat` builds two scripted test drivers (the app sources
 | *(none)* | start; if already running, show the frames |
 | `/exit` | ask a running instance to save and exit |
 | `/settings` | open the settings window (starting DeskFrames again while it runs does the same) |
-| `/config <file>` | use another settings file (testing, portable use); such an instance runs separately from the normal one, and `/exit` or `/settings` with the same `/config` address it |
+| `/config <file>` | use another settings file (testing, portable use); such an instance runs separately from the normal one, and `/exit` or `/settings` with the same `/config` address it. It keeps its frames' folders in `DeskFrames` and its copy of the Explorer add-in in `addin` next to that file |
 | `/icons-save <file>` | save the desktop icon positions to a file, then exit |
 | `/icons-restore <file>` | move the desktop icons back to the positions in a file, then exit |
 | `/log` | write diagnostics to `%TEMP%\DeskFrames.log` |
@@ -267,22 +332,31 @@ Tests: `tests\build_tests.bat` builds two scripted test drivers (the app sources
 ## Files
 
 - Settings: `%LOCALAPPDATA%\DeskFrames\config.ini` (UTF-8, human-readable; written atomically). A desktop
-  item frame has `Kind=desktop` and one `Item=<full path or ::{CLSID}>` line per icon it holds (in their
-  manual order; `SortBy=manual`). The tabs of a frame share a `Group=<id>`, with `Tab=<position>` and
-  `ActiveTab=1` on the tab that is shown.
+  item frame has `Kind=desktop` and `Store=folder` (its own folder: `Folder=<the folder>`, `Item=<name in the
+  folder>` lines in its manual order, and `Link=<link file>|<what it stands for>` per DeskFrames link) or
+  `Store=desktop` (one `Item=<full path or ::{CLSID}>` line per icon it holds, in their manual order;
+  `SortBy=manual`; a config without `Store=` is from before 1.5 and means `desktop`). The tabs of a frame share a
+  `Group=<id>`, with `Tab=<position>` and `ActiveTab=1` on the tab that is shown.
   A desktop item frame's sorting rules are `Rules=*.pdf; Invoice*`.
   `[General]` also keeps the update state: `CheckForUpdates`, `LastUpdateCheck` (seconds since 1970),
   `UpdateNotified` (newest version announced) and `LastVersion` (shows *DeskFrames was updated* once); and
   `QuickHide`, `QuickHideScope` (`frames` or `all`), `QuickHideHotkey`, `PeekHotkey` (e.g. `Ctrl+Alt+Space`, empty = none),
-  `MonitorLayouts` and `MonitorSetup`.
+  `MonitorLayouts`, `MonitorSetup`, `OpenOnDoubleClick`, `DesktopStore` (`folder` or `desktop`: where desktop item
+  frames keep their files), `StoreTipShown`, and – only when set – `ExplorerAddin=0` and `ExplorerAddinLog=1`.
 - Same folder: `layouts\` (saved layouts: `<name>.layout.ini` + `<name>.icons.txt`, and
   `monitors-<id>.ini` with the frame places per monitor setup), `parked-icons.txt` (the desktop icons DeskFrames
-  has hidden) and `running.marker` (exists while DeskFrames runs; left behind = it did not end normally).
+  has hidden), `hidden-system-icons.txt` (system icons hidden for DeskFrames links, with the setting's old values),
+  `addin\` (the Explorer add-in) and `running.marker` (exists while DeskFrames runs; left behind = it did not end
+  normally).
+- Frames' own folders: `DeskFrames\<frame name>` next to your Desktop folder (`%USERPROFILE%\DeskFrames` if the
+  Desktop is the root of a drive).
 - Desktop icon layouts (same folder): `desktop-icons.txt` (*Save* in settings) and
   `desktop-icons-before-deskframes.txt` (written once, before DeskFrames moves an icon for the first time)
 - Downloaded updates: `%TEMP%\DeskFrames-update` (cleared at the next start and by the uninstaller).
 - Registry (current user only): `Software\DeskFrames`, the *Apps & features* entry, and the
-  `Run` value when *Start with Windows* is on.
+  `Run` value when *Start with Windows* is on; Windows' own `HideDesktopIcons` values for system icons that
+  DeskFrames links stand for (put back as they were when the links are gone, and by the uninstaller).
+- Diagnostics (`/log`, `ExplorerAddinLog=1`): `%TEMP%\DeskFrames.log`, `%TEMP%\DeskFramesExplorer.log`.
 
 ## Source layout
 
@@ -290,6 +364,8 @@ Tests: `tests\build_tests.bat` builds two scripted test drivers (the app sources
 build.bat                 build script (finds MSVC via vswhere)
 res\app.ico               icon (generated by tools\make_icon.ps1)
 src\common\product.h      product name, version, registry keys - shared by app and setup
+src\common\addin_protocol.h  messages and shared memory between DeskFrames and its Explorer add-in
+src\addin\addin.cpp       the Explorer add-in (DeskFramesExplorer.dll): hides held desktop icons from inside Explorer
 src\app\                  the application
   main.cpp                entry point, single instance, command line
   app.*                   controller: tray icon, frames, tab groups, fonts, z-order, desktop gesture,
@@ -306,6 +382,9 @@ src\app\                  the application
   config.*                settings model and INI persistence
   desktopicons.*          desktop icon positions: park icons held by frames, push icons out from under
                           frames, put icons back, save / restore the layout
+  explorer_addin.*        puts the Explorer add-in into the desktop's thread, gives it the held icons
+  fileops.*               frames' own folders (names, the DeskFrames folder), moves with the shell's copy
+                          engine, DeskFrames links, Windows' "hide this desktop icon" setting
   settings_window.*       the settings window (sidebar pages, cards, live preview)
   ui.*                    its custom controls: toggles, gradient sliders, segmented buttons,
                           swatches, choice cards, buttons, flat combo boxes
@@ -316,6 +395,7 @@ src\app\                  the application
   hotkeys.*               global shortcuts (Peek, quick-hide): parsing and the choices in settings
 src\setup\                installer / uninstaller / updater wizard (single exe)
 tests\                    scripted test drivers (tabs, manual order, drawing around icons; updater;
-                          quick-hide, Peek, rules, layouts, crash marker) and their build script
+                          quick-hide, Peek, rules, layouts, crash marker, own folders, conversion;
+                          the Explorer add-in) and their build script
 tools\release.ps1         publishes a GitHub release with the setup attached
 ```

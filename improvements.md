@@ -5,6 +5,12 @@
 
 Effort is a rough guess: **S** = an evening, **M** = a round, **L** = several rounds.
 
+## Done in round 8
+
+- **Desktop item frames without flashing icons**: files in a folder of the frame's own, or on the desktop hidden by
+  an **Explorer add-in** (parking as the fallback), with a switch that converts frames both ways.
+- **Double-click an empty spot inside a frame** opens its folder in Explorer.
+
 ## Done in round 6
 
 - **Quick-hide**, **Peek**, **sorting rules**, **saved layouts** and frame places per monitor setup, and crash
@@ -47,8 +53,7 @@ These would make the biggest difference for someone switching from Stardock Fenc
 - **Type to filter** (S) – start typing while a frame has focus to show only matching items.
 - **Smart frames** (M) – rule-based views such as "Added this week", "Large files" or "Screenshots",
   built on the same filtered-desktop view the desktop item frames use.
-- **Turn a desktop item frame into a real folder** (S–M), and back – move its files into
-  `Desktop\<frame name>` and make it a folder frame (useful for archiving a project).
+- ~~**Turn a desktop item frame into a real folder**~~ – done in round 8 (frames' own folders, see above).
 - **Labels and notes** (S) – a colored dot or short note per item, stored in the config.
 
 ## Folder frames

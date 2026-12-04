@@ -143,10 +143,40 @@ public:
     void RestoreIconLayout(HWND owner);
     static std::wstring IconLayoutFile();
 
-    // Desktop item frames. An item (parsing name) belongs to at most one frame.
+    // Desktop item frames.
+    // Where a new desktop item frame keeps its files (Settings → Desktop & behavior); one that keeps them in a
+    // folder of its own gets that folder now.
+    void PrepareDesktopFrame(FrameSettings& s);
+    // Desktop store: an item (parsing name) belongs to at most one frame.
     // Take in (moves between frames); `at` = position among the icons the frame shows (-1 = at the end).
     void AssignDesktopItems(Frame* to, const std::vector<std::wstring>& names, int at = -1);
     void ReleaseDesktopItems(Frame* from, std::vector<std::wstring> names, const POINT* at);   // back on the desktop
+    // Own folder: desktop items dropped onto, drawn around or sorted into the frame move into its folder; items that
+    // cannot (This PC, the Recycle Bin, all-users shortcuts without administrator rights) get a DeskFrames link there
+    // and the original is hidden. Runs after the current message - never inside a drag & drop. `at` = display
+    // position (-1 = at the end); `silent` = no dialogs (sorting rules: a name clash gives "name (2)").
+    void TakeIntoFolder(Frame* to, const std::vector<std::wstring>& names, int at = -1, bool silent = false);
+    // Back onto the desktop (`names` as Frame::ItemNames gives them): desktop store - the icons are shown again;
+    // own folder - the files move to the Desktop folder, DeskFrames links are deleted and their originals shown
+    // again. The icons go to `at` (a screen point) or next to the frame.
+    void PutBackOnDesktop(Frame* from, const std::vector<std::wstring>& names, const POINT* at);
+    // A DeskFrames link that turned up in a frame's folder (moved or copied there from another frame).
+    void AdoptLink(Frame* to, const std::wstring& file, const std::wstring& original);
+    // Items dragged out of a frame's own folder (file names): if they land on the desktop, they are not new there -
+    // sorting rules leave them alone for a while.
+    void NoteReturnedToDesktop(const std::vector<std::wstring>& fileNames);
+    // System icons DeskFrames hid that no DeskFrames link stands for any more are shown again; the held icons follow.
+    void ReconcileLinks();
+    // Settings → Desktop & behavior: where desktop item frames keep their files. Every desktop item frame is converted
+    // (asks first, owned by `owner`): its files move into a folder of its own, or back onto the desktop, where they
+    // stay hidden while the frame holds them. False when the user said no.
+    bool SetDesktopStore(DesktopStore to, HWND owner);
+    // How held desktop icons are hidden right now, as a sentence for the settings.
+    std::wstring IconHidingStatus() const;
+    // The Explorer add-in (explorer_addin.h): attached while a frame keeps its files on the desktop or icons are held
+    // (and [General] ExplorerAddin is not 0); it gets every new held set. Without it, held icons are parked.
+    void UpdateAddin();
+    bool AddinAttached() const;
     void OnDesktopItemRenamed(const std::wstring& oldName, const std::wstring& newName);
     void OnDesktopItemCreated(const std::wstring& name);   // adopted by a frame that is expecting new items
     void OnDesktopItemsChanged();                           // some frame's items changed
@@ -191,6 +221,27 @@ private:
     void UpdateManagedSnapshot();
     void PostRelease(std::vector<deskicons::Group> groups);
     void ReleaseAllForExit();
+    // Own-folder frames. File moves run one after the other on the UI thread, never inside a drag & drop: the copy
+    // engine runs dialogs (name clashes, files in use, administrator rights) and its own message loop.
+    void QueueFileJob(std::function<void()> job);
+    void RunFileJobs();
+    struct TakeFailure { std::wstring name; HRESULT hr; };
+    // `linkAllUsers`: all-users shortcuts get links right away (no administrator prompt).
+    std::vector<TakeFailure> TakeIntoFolderNow(int frameId, const std::vector<std::wstring>& names, const std::wstring& before, bool silent,
+                                               bool linkAllUsers = false);
+    void ConvertFrame(int id, DesktopStore to);      // see SetDesktopStore
+    // Moves items of a frame's folder back to the desktop; their icons are placed at `target` (inside it, or next to
+    // it). Returns how many stayed in the folder (in use, skipped).
+    int ReturnFromFolder(Frame* from, const std::vector<std::wstring>& names, const RECT& target, bool inside);
+    void PlaceWhenShown(std::vector<std::wstring> keys, const RECT& target, bool inside);   // new desktop icons
+    // Sorting rules into frames with a folder of their own: a new desktop file moves 2 s after it appeared - and,
+    // while another program still has it open (a download being written), again every 2 s for up to a minute.
+    void QueueRuleMove(Frame* to, const std::wstring& name, ULONGLONG delayMs = 2000);
+    void RunRuleMoves();
+    // Removing frames that have their own folder: put the items back on the desktop, or keep them in the folder?
+    enum class FolderChoice { Nothing, PutBack, Keep, Cancel };   // Nothing: no such frame has anything to ask about
+    FolderChoice AskAboutFolders(const std::vector<Frame*>& frames, HWND owner);
+    void RemoveFrameNow(int id, bool putBack);
     // Takes a tab out of its group: the group shows its next tab if `f` was the one shown, and a group
     // left with one tab becomes a plain frame. `f`'s window is left to the caller (shown or removed).
     void DetachFromGroup(Frame* f);
@@ -218,6 +269,16 @@ private:
     HWND m_hookedList = nullptr;
     std::mutex m_managedLock;
     std::shared_ptr<const deskicons::KeySet> m_managed = std::make_shared<deskicons::KeySet>();
+    std::deque<std::function<void()>> m_fileJobs;
+    bool m_fileJobRunning = false;
+    deskicons::KeySet m_keepHidden;     // desktop items that stay hidden while a conversion moves them into a frame's folder
+    HWND m_addinFailedFor = nullptr;    // the desktop list view the add-in could not attach to (parking there)
+    bool m_inUpdateAddin = false;
+    struct RuleMove { int frameId = 0; std::wstring name; ULONGLONG first = 0, next = 0; };
+    std::vector<RuleMove> m_ruleMoves;
+    // Desktop items that came back out of a frame's folder a moment ago (folded, until when): sorting rules leave
+    // them on the desktop - they are not new.
+    std::unordered_map<std::wstring, ULONGLONG> m_returned;
     bool m_desktopFramesUsed = false;   // this session had desktop item frames (stray parked icons are possible)
     bool m_syncBusy = false, m_syncAgain = false;
     ULONGLONG m_syncFirstAsked = 0;     // pending sync: when it was first requested (bounded debounce)

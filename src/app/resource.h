@@ -1,6 +1,7 @@
 #pragma once
 
 #define IDI_APP                 101
+#define IDR_ADDIN_DLL           102   /* RCDATA: DeskFramesExplorer.dll (build\bin), see explorer_addin.h */
 
 #define IDD_FRAME_SETTINGS      200
 #define IDC_TITLE               201

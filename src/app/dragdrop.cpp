@@ -127,9 +127,24 @@ DWORD FrameDropTarget::UpdateTarget(DWORD keys, POINTL ptl, DWORD allowed) {
         index = -1;
     }
     const bool self = !tab && m_frame->IsDropOnSelf(index);
+    if (self && m_deskItems.empty() && f->HasOwnFolder() && f->IsManualOrder()) {
+        // Its own items dragged inside a frame with a folder of its own: they are arranged (manual order).
+        if (m_target) ReleaseTarget();
+        m_own = true;
+        m_targetFrame = f->Id();
+        m_targetIndex = -1;
+        int at = -1;
+        RECT mark{};
+        const bool slot = m_frame->InsertSlotAt(pt, at, mark);
+        m_frame->SetInsertMark(slot ? at : -1, mark);
+        m_frame->SetDropHighlight(-2);
+        SpringLoad(tab);
+        return slot ? DROPEFFECT_MOVE : DROPEFFECT_NONE;
+    }
     if (!m_deskItems.empty() && f->IsItemsView()) {
-        // Desktop icons over a desktop item frame: the frame takes them in itself (no file operation) -
-        // in manual order where they are dropped; its own icons dragged inside it change their order.
+        // Desktop icons over a desktop item frame: the frame takes them in itself - in manual order where they are
+        // dropped (desktop store: no file operation; own folder: the files move in after the drop); its own icons
+        // dragged inside it change their order.
         if (m_target) ReleaseTarget();
         m_own = true;
         m_targetFrame = f->Id();
@@ -171,6 +186,11 @@ DWORD FrameDropTarget::UpdateTarget(DWORD keys, POINTL ptl, DWORD allowed) {
         if (FAILED(m_target->DragOver(keys, ptl, &effect))) effect = DROPEFFECT_NONE;
     }
     m_frame->SetDropHighlight(!tab && m_target && effect != DROPEFFECT_NONE ? -1 : -2);
+    if (!tab && !self && effect != DROPEFFECT_NONE && f->HasOwnFolder() && f->IsManualOrder()) {
+        int at = -1;   // files from elsewhere land where they are dropped
+        RECT mark{};
+        if (m_frame->InsertSlotAt(pt, at, mark)) m_frame->SetInsertMark(at, mark);
+    }
     SpringLoad(tab);   // last: it may switch tabs
     return effect;
 }
@@ -230,6 +250,22 @@ IFACEMETHODIMP FrameDropTarget::Drop(IDataObject* data, DWORD keys, POINTL ptl, 
             TryItem(f, index, keys | MK_LBUTTON, ptl, allowed) == DROPEFFECT_NONE)
             index = -1;   // that item doesn't want it: the background does
         const bool self = !tab && m_frame->IsDropOnSelf(index);
+        if (index < 0 && self && m_deskItems.empty() && f->HasOwnFolder() && f->IsManualOrder()) {
+            // A frame with a folder of its own: its items dragged inside it are arranged.
+            ReleaseTarget();
+            int at = -1;
+            RECT mark{};
+            const bool slot = m_frame->InsertSlotAt(pt, at, mark);
+            Log(L"drop: own items of frame %d %s", f->Id(), slot ? L"rearranged" : L"(ignored)");
+            if (slot) m_frame->ArrangeItems(m_frame->SelectedItemNames(), at);
+            *effect = DROPEFFECT_NONE;
+            if (m_helper) {
+                POINT p{pt.x, pt.y};
+                m_helper->Drop(data, &p, slot ? DROPEFFECT_MOVE : DROPEFFECT_NONE);
+            }
+            Reset();
+            return S_OK;
+        }
         if (index < 0 && !m_deskItems.empty() && f->IsItemsView()) {
             ReleaseTarget();
             int at = -1;
@@ -240,6 +276,8 @@ IFACEMETHODIMP FrameDropTarget::Drop(IDataObject* data, DWORD keys, POINTL ptl, 
                 self ? (slot ? L" (rearranged)" : L" (own items, ignored)") : L"");
             if (self) {
                 if (slot) m_frame->ArrangeItems(names, at);
+            } else if (f->HasOwnFolder()) {
+                App::Get().TakeIntoFolder(f, names, slot ? at : -1);   // the files move in after this drop returns
             } else {
                 App::Get().AssignDesktopItems(f, names, slot ? at : -1);
             }
@@ -256,8 +294,15 @@ IFACEMETHODIMP FrameDropTarget::Drop(IDataObject* data, DWORD keys, POINTL ptl, 
         }
         if (index < 0) {
             // Anything else dropped on a desktop item frame lands on the desktop (the shell moves or
-            // copies it there) - and the frame keeps it.
-            if (f->IsItemsView()) f->ExpectDroppedFiles(data);
+            // copies it there) - and the frame keeps it. A frame with a folder of its own: in its folder, where
+            // it was dropped.
+            if (f->IsItemsView() && f->KeepsFilesOnDesktop()) f->ExpectDroppedFiles(data);
+            else if (f->IsItemsView() && f->HasOwnFolder() && !self) {
+                int at = -1;
+                RECT mark{};
+                const bool slot = !tab && m_frame->IsManualOrder() && m_frame->InsertSlotAt(pt, at, mark);
+                f->ExpectFilesAt(data, slot ? at : -1);
+            }
             if (self) {
                 ReleaseTarget();
             } else if (!m_target || m_targetFrame != f->Id() || m_targetIndex != -1) {

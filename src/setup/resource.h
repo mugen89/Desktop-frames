@@ -35,3 +35,4 @@
 #define IDC_DIR_LABEL       2018
 #define IDC_TASKS_NOTE      2019
 #define IDC_INTRO           2020
+#define IDC_PUTBACK         2021

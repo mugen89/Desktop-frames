@@ -81,6 +81,8 @@ public:
 
     // Desktop item frames
     bool IsDesktopFrame() const { return m_s.kind == FrameKind::DesktopItems; }
+    bool KeepsFilesOnDesktop() const { return IsDesktopStore(m_s); }   // its items stay on the desktop (hidden there)
+    bool HasOwnFolder() const { return IsFolderStore(m_s); }           // its items are in a folder of its own
     bool IsItemsView() const;                        // a desktop item frame showing its items (not browsing a folder)
     bool IsManualOrder() const { return IsItemsView() && m_s.sort == SortKey::Manual; }
     // A new frame becomes a desktop item frame (taking in `take`, e.g. the icons it was drawn around).
@@ -88,11 +90,21 @@ public:
     void SetEnclosedItems(std::vector<std::wstring> names);    // desktop icons inside a newly drawn frame
     bool HoldsItem(const std::wstring& folded) const;
     // Membership only (App keeps items unique across frames). Inserted before `beforeFolded`, or at the end.
+    // (A frame with a folder of its own: its order list - the names of the items in its folder.)
     bool AddItem(const std::wstring& name, const std::wstring& beforeFolded = std::wstring());
     bool RemoveItem(const std::wstring& folded);
     bool RenameItem(const std::wstring& oldFolded, const std::wstring& newName);
     void OnItemsChanged();                           // membership changed: re-list and save
+    // Everything the frame holds: desktop store - the parsing names of its items; own folder - the names of
+    // everything in its folder (also what it does not show).
+    std::vector<std::wstring> ItemNames() const;
+    // Own folder: DeskFrames links (see LinkEntry).
+    bool IsLinkFile(const std::wstring& name) const;
+    void AddLink(const std::wstring& file, const std::wstring& original);
+    bool RemoveLink(const std::wstring& file);
+    void RenameOwnFolder();                          // own folder: named after the frame's title (if it can be)
     void ExpectDroppedFiles(IDataObject* data);      // other files dropped on it: the shell puts them on the desktop
+    void ExpectFilesAt(IDataObject* data, int at);   // own folder: files dropped from elsewhere, at a display position
     bool AdoptWindowOpen(ULONGLONG now) const { return now < m_adoptUntil; }
     ULONGLONG AdoptWindowStart() const { return m_adoptStart; }
     void ExtendAdoptWindow();                        // a new desktop item was just adopted
@@ -153,7 +165,12 @@ private:
     void BeginLoad(bool newFolder);
     void NavigateTo(PidlPtr target, bool pushHistory);
     void GoBack();
-    bool TryNavigateInto(int index);
+    // Where an item opens: inside the frame (folders on disk and shortcuts to them), in an Explorer window of its
+    // own (the Recycle Bin, This PC ... and shortcuts to them, as from the desktop) or through its default verb.
+    enum class OpenKind { InFrame, OwnWindow, Verb };
+    OpenKind OpenTargetOf(int index, PidlPtr& target) const;
+    bool TryNavigateInto(int index);    // opens it inside the frame if it opens there
+    bool OpenFolderItem(int index);     // ... or in its own window; false: neither (use the default verb)
     void RegisterNotify();
     void UnregisterNotify();
     void SortItems();
@@ -217,7 +234,9 @@ private:
     void OnMouseMove(POINT pt);
     void OnLButtonDown(POINT pt, WPARAM keys);
     void OnLButtonUp(POINT pt);
-    void OnLButtonDblClk(POINT pt);
+    void OnLButtonDblClk(POINT pt, WPARAM keys);
+    bool OpensFolderOnDoubleClick() const;   // a double-click on empty space opens the folder shown in Explorer
+    void OpenShownFolder();                  // ... in an Explorer window, nothing selected
     void OnRButtonDown(POINT pt);
     void OnRButtonUp(POINT pt);
     void OnMouseWheel(int delta, WPARAM keys, POINT screenPt);
@@ -241,7 +260,12 @@ private:
     std::vector<LPCITEMIDLIST> SelectedPidls() const;
     std::vector<int> SelectedIndices() const;
     int SelectionCount() const;
-    std::vector<std::wstring> SelectedItemNames() const;   // parsing names (desktop item frames)
+    // Desktop item frames: the selected items - parsing names (desktop store) or names in its folder (own folder).
+    std::vector<std::wstring> SelectedItemNames() const;
+    bool SelectionHasLinks() const;
+    std::wstring OrderKey(const Item& it) const;           // folded: what the order list (items) knows it by
+    void SyncFolderItems(const std::vector<ItemInfo>& infos);   // own folder: the order list follows the folder
+    void OnOwnItemRenamed(const std::wstring& oldName, const std::wstring& newName);
     void OpenAdoptWindow();                                // keep desktop items created in the next seconds
     void PruneMissingItems(const std::unordered_set<std::wstring>& present);
     IShellFolder* BackgroundFolder() const;                // where New / Paste / drops on the background go
@@ -306,6 +330,8 @@ private:
     ComPtr<IShellFolder> m_folder;
     ComPtr<IShellFolder> m_deskDir;          // desktop item frames: the user's Desktop folder (file system)
     std::unordered_map<std::wstring, ULONGLONG> m_missingSince;   // items not found on the desktop (folded name)
+    std::unordered_set<std::wstring> m_notLinks;  // own folder: shortcuts known not to be DeskFrames links (folded)
+    FILETIME m_folderStamp{};                     // own folder: when it last changed (checked every few seconds)
     ULONGLONG m_adoptStart = 0, m_adoptUntil = 0;
     std::wstring m_curName, m_curPath;
     ImagePtr m_titleIcon;

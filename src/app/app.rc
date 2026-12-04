@@ -7,6 +7,9 @@ LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 
 IDI_APP ICON "app.ico"
 
+// The Explorer add-in travels inside DeskFrames.exe (built first by build.bat; found with rc /I build\bin).
+IDR_ADDIN_DLL RCDATA "DeskFramesExplorer.dll"
+
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION DF_VERSION_RC
  PRODUCTVERSION DF_VERSION_RC

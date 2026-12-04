@@ -1,4 +1,5 @@
 #include "shell.h"
+#include <process.h>
 
 namespace shell {
 
@@ -136,7 +137,8 @@ bool LoadItemImage(LPCITEMIDLIST abs, int size, bool thumbnails, bool linkOverla
     return true;
 }
 
-PidlPtr ResolveLinkToFolder(IShellFolder* parent, LPCITEMIDLIST child, HWND hwnd) {
+PidlPtr LinkTarget(IShellFolder* parent, LPCITEMIDLIST child, HWND hwnd, SFGAOF& attrs) {
+    attrs = 0;
     if (!parent || !child) return nullptr;
     ComPtr<IShellLinkW> link;
     LPCITEMIDLIST c = child;
@@ -148,10 +150,63 @@ PidlPtr ResolveLinkToFolder(IShellFolder* parent, LPCITEMIDLIST child, HWND hwnd
     ComPtr<IShellFolder> tp;
     LPCITEMIDLIST last = nullptr;
     if (FAILED(SHBindToParent(target, IID_PPV_ARGS(&tp), &last))) return nullptr;
-    SFGAOF attrs = SFGAO_FOLDER | SFGAO_STREAM | SFGAO_FILESYSTEM;
-    if (FAILED(tp->GetAttributesOf(1, &last, &attrs))) return nullptr;
-    if (OpensInFrame(attrs)) return t;   // a shortcut to the Recycle Bin etc. opens its own window
-    return nullptr;
+    SFGAOF a = SFGAO_FOLDER | SFGAO_STREAM | SFGAO_FILESYSTEM;
+    if (FAILED(tp->GetAttributesOf(1, &last, &a))) return nullptr;
+    attrs = a;
+    return t;
+}
+
+namespace {
+
+struct OpenRequest {
+    PidlPtr folder;
+    std::vector<PidlPtr> select;
+};
+
+unsigned __stdcall OpenFolderThread(void* param) {
+    std::unique_ptr<OpenRequest> req(static_cast<OpenRequest*>(param));
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (!req->select.empty()) {
+        std::vector<LPCITEMIDLIST> children;
+        for (const auto& p : req->select) children.push_back(p.get());
+        SHOpenFolderAndSelectItems(req->folder.get(), (UINT)children.size(), children.data(), 0);
+    } else {
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_IDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;   // (the thread ends right after)
+        sei.lpIDList = req->folder.get();
+        sei.nShow = SW_SHOWNORMAL;
+        ShellExecuteExW(&sei);   // the default verb: what a double-click on the desktop does
+    }
+    req.reset();
+    if (SUCCEEDED(init)) CoUninitialize();
+    return 0;
+}
+
+std::function<void(const std::wstring&, size_t)> g_openHook;
+
+} // namespace
+
+void SetOpenFolderHookForTests(std::function<void(const std::wstring& folder, size_t selected)> hook) { g_openHook = std::move(hook); }
+
+bool OpenFolderWindow(LPCITEMIDLIST folder, const std::vector<LPCITEMIDLIST>& select) {
+    if (g_openHook) {
+        if (!folder) return false;
+        g_openHook(ParsingName(folder), select.size());
+        return true;
+    }
+    auto req = std::make_unique<OpenRequest>();
+    req->folder = ClonePidl(folder);
+    if (!req->folder) return false;
+    for (LPCITEMIDLIST c : select) {
+        if (PidlPtr p = ClonePidl(c)) req->select.push_back(std::move(p));
+        else return false;
+    }
+    const uintptr_t h = _beginthreadex(nullptr, 0, &OpenFolderThread, req.get(), 0, nullptr);
+    if (!h) return false;
+    req.release();   // the thread owns it now
+    CloseHandle(reinterpret_cast<HANDLE>(h));
+    return true;
 }
 
 PidlPtr DesktopRoot() {

@@ -2,13 +2,24 @@
 #include "app.h"
 #include "jobs.h"
 #include "dragdrop.h"
+#include "fileops.h"
 #include "resource.h"
 
 namespace {
 
 constexpr wchar_t kFrameClass[] = L"DeskFrames.Frame";
 
-enum TimerId : UINT_PTR { TmrRefresh = 1, TmrScroll, TmrPeekOpen, TmrPeekClose, TmrTip, TmrLoading, TmrAutoScroll, TmrPrune };
+enum TimerId : UINT_PTR { TmrRefresh = 1, TmrScroll, TmrPeekOpen, TmrPeekClose, TmrTip, TmrLoading, TmrAutoScroll, TmrPrune, TmrFolderWatch };
+
+// A frame's own folder is also checked this often: Windows' change notifications for files that other programs save
+// there do not always arrive.
+constexpr UINT kFolderWatchMs = 3000;
+
+FILETIME FolderStamp(const std::wstring& folder) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (folder.empty() || !GetFileAttributesExW(folder.c_str(), GetFileExInfoStandard, &fad)) return FILETIME{};
+    return fad.ftLastWriteTime;   // (a folder's changes when something in it is added, removed or renamed)
+}
 
 // Drag & drop feedback (drop targets, insert marker, frames that would take a frame as tabs).
 constexpr COLORREF kDropAccent = RGB(120, 190, 255);
@@ -16,6 +27,9 @@ constexpr COLORREF kDropAccent = RGB(120, 190, 255);
 // Desktop item frames forget an item only after it has been gone from the desktop for a while:
 // "safe save" (delete + rename) and slow copies bring it back within this time.
 constexpr ULONGLONG kMissingGraceMs = 45000;
+// A DeskFrames link that is gone: its original comes back on the desktop after this (unless the link went into
+// another frame's folder, which takes it over).
+constexpr ULONGLONG kLinkGraceMs = 3000;
 constexpr wchar_t kDesktopItemsTitle[] = L"Desktop items";
 
 constexpr UINT kShellFirst = 1, kShellLast = 0x6FFF;
@@ -262,6 +276,7 @@ void Frame::ApplyLookFrom(const FrameSettings& src) {
 std::wstring Frame::TipText() const {
     if (IsItemsView()) {
         const size_t n = m_items.size();
+        if (HasOwnFolder()) return (n == 1 ? std::wstring(L"1 item") : std::to_wstring(n) + L" items") + L"\n" + m_s.folder;
         return n == 1 ? std::wstring(L"1 icon from the desktop") : std::to_wstring(n) + L" icons from the desktop";
     }
     if (m_state == State::NeedsFolder) return TitleText();
@@ -424,7 +439,7 @@ void Frame::ApplySettings(const FrameSettings& s) {
     m_s.id = old.id;
     m_s.rect = old.rect;
     m_s.collapsed = old.collapsed;
-    if (m_s.folder != old.folder || m_s.kind != old.kind) {
+    if (m_s.folder != old.folder || m_s.kind != old.kind || m_s.store != old.store) {
         UpdateMetrics();
         ClearTextCaches();
         InitFolder();
@@ -534,7 +549,12 @@ void Frame::InitFolder() {
     m_curName.clear();
     m_curPath.clear();
     m_loading = m_showLoading = false;
-    if (IsDesktopFrame()) {
+    m_notLinks.clear();
+    if (HasOwnFolder() && m_s.folder.empty()) {   // (a frame made while its folder could not be created)
+        m_s.folder = fileops::CreateFrameFolder(m_s.title.empty() ? std::wstring(kDesktopItemsTitle) : m_s.title);
+        if (!m_s.folder.empty()) App::Get().SaveSoon();
+    }
+    if (KeepsFilesOnDesktop()) {
         // The desktop namespace (own + public desktop + This PC, ...), filtered to the frame's items.
         // New items, pastes and other drops go to the user's Desktop folder, as on the desktop itself.
         m_root = shell::DesktopRoot();
@@ -573,7 +593,7 @@ void Frame::BeginLoad(bool newFolder) {
     m_showLoading = false;
     SetTimer(m_hwnd, TmrLoading, 300, nullptr);
     RegisterNotify();
-    PostEnumJob(m_s.id, m_navGen, m_cur.get(), m_s.showHidden, IsItemsView());
+    PostEnumJob(m_s.id, m_navGen, m_cur.get(), m_s.showHidden, KeepsFilesOnDesktop() && IsItemsView());
     Invalidate();
 }
 
@@ -613,25 +633,41 @@ void Frame::GoBack() {
     NavigateTo(std::move(prev), false);
 }
 
+Frame::OpenKind Frame::OpenTargetOf(int index, PidlPtr& target) const {
+    target.reset();
+    if (!m_cur || !m_folder || index < 0 || index >= (int)m_items.size()) return OpenKind::Verb;
+    const Item& it = *m_items[index];
+    SFGAOF attrs = it.attrs;
+    if (it.attrs & SFGAO_LINK) target = shell::LinkTarget(m_folder.Get(), it.child.get(), m_hwnd, attrs);
+    else if (shell::IsBrowsableFolder(it.attrs)) target.reset(ILCombine(m_cur.get(), it.child.get()));
+    if (target) {
+        if (shell::OpensInFrame(attrs)) return OpenKind::InFrame;
+        if (shell::IsVirtualFolder(attrs)) return OpenKind::OwnWindow;
+        target.reset();
+    }
+    return OpenKind::Verb;   // files, .zip, shortcuts to them
+}
+
 bool Frame::TryNavigateInto(int index) {
-    if (!m_cur || !m_folder || index < 0 || index >= (int)m_items.size()) return false;
-    Item& it = *m_items[index];
-    if (it.attrs & SFGAO_LINK) {
-        PidlPtr target = shell::ResolveLinkToFolder(m_folder.Get(), it.child.get(), m_hwnd);
-        if (target) {
-            NavigateTo(std::move(target), true);
-            return true;
-        }
+    PidlPtr target;
+    if (OpenTargetOf(index, target) != OpenKind::InFrame) return false;
+    NavigateTo(std::move(target), true);
+    return true;
+}
+
+bool Frame::OpenFolderItem(int index) {
+    PidlPtr target;
+    switch (OpenTargetOf(index, target)) {
+    case OpenKind::InFrame:
+        NavigateTo(std::move(target), true);
+        return true;
+    case OpenKind::OwnWindow:
+        // Like a double-click on the desktop: the Recycle Bin opens its own window, and the frame never waits
+        // for it (it looks at every drive - a sleeping external disk takes seconds to answer).
+        return shell::OpenFolderWindow(target.get());
+    default:
         return false;
     }
-    if (shell::OpensInFrame(it.attrs)) {   // (the Recycle Bin, This PC ... open in Explorer instead)
-        PidlPtr abs(ILCombine(m_cur.get(), it.child.get()));
-        if (abs) {
-            NavigateTo(std::move(abs), true);
-            return true;
-        }
-    }
-    return false;
 }
 
 void Frame::RegisterNotify() {
@@ -641,7 +677,7 @@ void Frame::RegisterNotify() {
     int n = 0;
     e[n++] = SHChangeNotifyEntry{m_cur.get(), FALSE};
     PidlPtr user, pub;
-    if (IsItemsView()) {   // the desktop merges two folders: watch them directly too
+    if (KeepsFilesOnDesktop() && IsItemsView()) {   // the desktop merges two folders: watch them directly too
         user = shell::ParseName(KnownFolderPath(FOLDERID_Desktop));
         pub = shell::ParseName(KnownFolderPath(FOLDERID_PublicDesktop));
         if (user) e[n++] = SHChangeNotifyEntry{user.get(), FALSE};
@@ -649,6 +685,10 @@ void Frame::RegisterNotify() {
     }
     m_notifyId = SHChangeNotifyRegister(m_hwnd, SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery,
                                         SHCNE_ALLEVENTS, WM_DF_SHELLNOTIFY, n, e);
+    if (HasOwnFolder() && IsItemsView()) {
+        m_folderStamp = FolderStamp(m_s.folder);
+        SetTimer(m_hwnd, TmrFolderWatch, kFolderWatchMs, nullptr);
+    }
 }
 
 void Frame::UnregisterNotify() {
@@ -656,6 +696,7 @@ void Frame::UnregisterNotify() {
         SHChangeNotifyDeregister(m_notifyId);
         m_notifyId = 0;
     }
+    if (m_hwnd) KillTimer(m_hwnd, TmrFolderWatch);
 }
 
 void Frame::OnEnumResult(uint32_t navGen, HRESULT hr, std::vector<ItemInfo>& infos) {
@@ -676,7 +717,9 @@ void Frame::OnEnumResult(uint32_t navGen, HRESULT hr, std::vector<ItemInfo>& inf
     }
     if (!m_folder) shell::BindFolder(m_cur.get(), m_folder);
 
-    if (IsItemsView()) {
+    if (IsItemsView() && HasOwnFolder()) {
+        SyncFolderItems(infos);   // it shows its folder: the order list follows what is in there
+    } else if (IsItemsView()) {
         // A desktop item frame lists only the desktop items it holds.
         std::unordered_set<std::wstring> held, present;
         for (const auto& k : m_s.items) held.insert(shell::FoldKey(k));
@@ -753,7 +796,7 @@ void Frame::SortItems() {
         for (size_t i = 0; i < m_s.items.size(); ++i) pos.emplace(shell::FoldKey(m_s.items[i]), i);
         std::vector<std::pair<size_t, Item*>> keyed;
         for (auto& it : m_items) {
-            auto p = pos.find(shell::FoldKey(it->full));
+            auto p = pos.find(OrderKey(*it));
             keyed.emplace_back(p != pos.end() ? p->second : SIZE_MAX, it.get());
         }
         std::vector<size_t> idx(m_items.size());
@@ -821,16 +864,21 @@ void Frame::SetRootFolder(const std::wstring& path) {
 bool Frame::IsItemsView() const { return IsDesktopFrame() && m_history.empty() && m_state != State::NeedsFolder; }
 
 void Frame::MakeDesktopFrame(const std::vector<std::wstring>& take) {
+    App& app = App::Get();
     m_s.kind = FrameKind::DesktopItems;
     m_s.folder.clear();
     m_s.items.clear();
+    m_s.links.clear();
     m_s.sort = SortKey::Manual;   // icons stay where they are put, as in a fence
+    app.PrepareDesktopFrame(m_s);   // where it keeps its files (its own folder is made now)
     m_enclosed.clear();
     InitFolder();
     Layout();
     Invalidate();
-    App& app = App::Get();
-    if (!take.empty()) app.AssignDesktopItems(this, take);   // hides them on the desktop and saves
+    if (!take.empty()) {
+        if (HasOwnFolder()) app.TakeIntoFolder(this, take);       // moves them into its folder (after this message)
+        else app.AssignDesktopItems(this, take);                   // hides them on the desktop and saves
+    }
     app.SaveSoon();
     app.OnFramesChanged();
     BeginTitleRename();   // name it right away (like a new folder)
@@ -861,7 +909,58 @@ bool Frame::AddItem(const std::wstring& name, const std::wstring& beforeFolded) 
 
 std::wstring Frame::ItemKeyAt(int index) const {
     if (!IsItemsView() || index < 0 || index >= (int)m_items.size()) return std::wstring();
-    return shell::FoldKey(m_items[index]->full);
+    return OrderKey(*m_items[index]);
+}
+
+std::wstring Frame::OrderKey(const Item& it) const {
+    // Desktop store: the item's full parsing name. Own folder: its name in the folder.
+    return shell::FoldKey(HasOwnFolder() ? it.key : it.full);
+}
+
+bool Frame::IsLinkFile(const std::wstring& name) const {
+    return HasOwnFolder() && std::any_of(m_s.links.begin(), m_s.links.end(), [&](const LinkEntry& l) {
+               return CompareStringOrdinal(l.file.c_str(), -1, name.c_str(), -1, TRUE) == CSTR_EQUAL;
+           });
+}
+
+void Frame::SyncFolderItems(const std::vector<ItemInfo>& infos) {
+    std::unordered_set<std::wstring> present, listed;
+    for (const auto& k : m_s.items) listed.insert(shell::FoldKey(k));
+    std::vector<const ItemInfo*> added;
+    for (const auto& info : infos) {
+        std::wstring f = shell::FoldKey(info.key);
+        if (!listed.count(f)) added.push_back(&info);
+        present.insert(std::move(f));
+    }
+    // Items that appeared by themselves (saved there, New → ..., moved in with Explorer) go after the others.
+    std::stable_sort(added.begin(), added.end(), [](const ItemInfo* a, const ItemInfo* b) { return StrCmpLogicalW(a->name.c_str(), b->name.c_str()) < 0; });
+    for (const ItemInfo* info : added) m_s.items.push_back(info->key);
+    // A DeskFrames link that arrived from another frame's folder: the frame keeps standing for its original.
+    App& app = App::Get();
+    for (const auto& info : infos) {
+        if (!(info.attrs & SFGAO_LINK) || IsLinkFile(info.key)) continue;
+        const std::wstring f = shell::FoldKey(info.key);
+        if (m_notLinks.count(f)) continue;
+        std::wstring original;
+        if (fileops::ReadDeskFramesLink(m_s.folder + L"\\" + info.key, original)) app.AdoptLink(this, info.key, original);
+        else m_notLinks.insert(f);
+    }
+    PruneMissingItems(present);
+    if (!added.empty()) app.SaveSoon();
+}
+
+void Frame::AddLink(const std::wstring& file, const std::wstring& original) {
+    if (!HasOwnFolder() || file.empty() || IsLinkFile(file)) return;
+    m_s.links.push_back(LinkEntry{file, original});
+}
+
+bool Frame::RemoveLink(const std::wstring& file) {
+    const auto it = std::find_if(m_s.links.begin(), m_s.links.end(), [&](const LinkEntry& l) {
+        return CompareStringOrdinal(l.file.c_str(), -1, file.c_str(), -1, TRUE) == CSTR_EQUAL;
+    });
+    if (it == m_s.links.end()) return false;
+    m_s.links.erase(it);
+    return true;
 }
 
 bool Frame::InsertSlotAt(POINT screenPt, int& index, RECT& mark) const {
@@ -908,7 +1007,7 @@ void Frame::ArrangeItems(const std::vector<std::wstring>& names, int at) {
     // They go in front of the first item shown at or after the drop position that is not one of them.
     std::wstring anchor;
     for (int i = std::max(0, at); i < (int)m_items.size(); ++i) {
-        std::wstring k = shell::FoldKey(m_items[i]->full);
+        std::wstring k = OrderKey(*m_items[i]);
         if (!moving.count(k)) { anchor = std::move(k); break; }
     }
     std::vector<std::wstring> moved, rest;
@@ -947,6 +1046,36 @@ bool Frame::RenameItem(const std::wstring& oldFolded, const std::wstring& newNam
     return false;
 }
 
+void Frame::OnOwnItemRenamed(const std::wstring& oldName, const std::wstring& newName) {
+    if (!HasOwnFolder() || oldName.empty() || newName.empty() || oldName == newName) return;
+    bool changed = RenameItem(shell::FoldKey(oldName), newName);
+    for (auto& l : m_s.links)
+        if (CompareStringOrdinal(l.file.c_str(), -1, oldName.c_str(), -1, TRUE) == CSTR_EQUAL) {
+            l.file = newName;
+            changed = true;
+        }
+    m_notLinks.erase(shell::FoldKey(oldName));
+    if (changed) App::Get().SaveSoon();
+}
+
+void Frame::RenameOwnFolder() {
+    if (!HasOwnFolder() || m_s.folder.empty()) return;
+    const std::wstring wanted = m_s.title.empty() ? std::wstring(kDesktopItemsTitle) : m_s.title;
+    if (fileops::FileNameOf(m_s.folder) == fileops::SafeFolderName(wanted)) return;
+    UnregisterNotify();   // (the frame's own watch must not keep the folder from being renamed)
+    const std::wstring to = fileops::RenameFrameFolder(m_s.folder, wanted);
+    if (fileops::SamePath(to, m_s.folder) && to == m_s.folder) {   // in use: the title and the folder name differ
+        RegisterNotify();
+        return;
+    }
+    m_s.folder = to;
+    InitFolder();
+    Layout();
+    Invalidate();
+    App::Get().SaveSoon();
+    App::Get().OnFramesChanged();
+}
+
 void Frame::OnItemsChanged() {
     if (IsItemsView()) {
         SortItems();   // manual order: positions changed before the new listing arrives
@@ -971,6 +1100,22 @@ void Frame::ExpectDroppedFiles(IDataObject* data) {
     if (!expected.empty()) App::Get().AssignDesktopItems(this, expected);
 }
 
+void Frame::ExpectFilesAt(IDataObject* data, int at) {
+    // Files from another folder dropped onto a frame with a folder of its own: the shell moves or copies them in;
+    // their names go into the order now, so they appear where they were dropped.
+    if (!HasOwnFolder() || m_s.folder.empty()) return;
+    const std::wstring before = at >= 0 ? ItemKeyAt(at) : std::wstring();
+    bool any = false;
+    for (const auto& p : shell::FilePathsFromData(data)) {
+        const std::wstring name = fileops::FileNameOf(p);
+        if (name.empty() || fileops::SamePath(fileops::ParentOf(p), m_s.folder)) continue;
+        if (GetFileAttributesW((m_s.folder + L"\\" + name).c_str()) != INVALID_FILE_ATTRIBUTES) continue;   // a clash: it decides
+        RemoveItem(shell::FoldKey(name));
+        any |= AddItem(name, before);
+    }
+    if (any) App::Get().SaveSoon();
+}
+
 void Frame::OpenAdoptWindow() {
     m_adoptStart = GetTickCount64();
     m_adoptUntil = m_adoptStart + 8000;
@@ -984,40 +1129,82 @@ void Frame::ExtendAdoptWindow() {
 
 void Frame::PruneMissingItems(const std::unordered_set<std::wstring>& present) {
     const ULONGLONG now = GetTickCount64();
-    bool pruned = false, waiting = false;
+    bool pruned = false, linksGone = false;
+    ULONGLONG nextLook = 0;   // ms until the next missing item's grace ends (0 = none waiting)
     std::unordered_map<std::wstring, ULONGLONG> still;
     for (size_t i = 0; i < m_s.items.size();) {
         std::wstring f = shell::FoldKey(m_s.items[i]);
         if (present.count(f)) { ++i; continue; }
         auto it = m_missingSince.find(f);
         const ULONGLONG since = it != m_missingSince.end() ? it->second : now;
-        if (now - since >= kMissingGraceMs) {
-            Log(L"frame %d: \"%s\" is no longer on the desktop", m_s.id, m_s.items[i].c_str());
+        // A DeskFrames link that is gone (deleted, moved out) shows its original again soon; a link moved to another
+        // frame is taken over there within that time.
+        const bool link = IsLinkFile(m_s.items[i]);
+        const ULONGLONG grace = link ? kLinkGraceMs : kMissingGraceMs;
+        if (now - since >= grace) {
+            Log(L"frame %d: \"%s\" is no longer %s", m_s.id, m_s.items[i].c_str(), HasOwnFolder() ? L"in its folder" : L"on the desktop");
+            if (link && RemoveLink(m_s.items[i])) linksGone = true;
             m_s.items.erase(m_s.items.begin() + (ptrdiff_t)i);
             pruned = true;
             continue;
         }
+        const ULONGLONG left = grace - (now - since);
+        nextLook = nextLook ? std::min(nextLook, left) : left;
         still.emplace(std::move(f), since);
-        waiting = true;
+        ++i;
+    }
+    // Links whose file is not in the order list at all (it was never shown) are checked the same way.
+    for (size_t i = 0; HasOwnFolder() && i < m_s.links.size();) {
+        const std::wstring f = shell::FoldKey(m_s.links[i].file);
+        const bool listed = std::any_of(m_s.items.begin(), m_s.items.end(), [&](const std::wstring& k) { return shell::FoldKey(k) == f; });
+        if (listed || present.count(f)) { ++i; continue; }
+        auto it = m_missingSince.find(f);
+        const ULONGLONG since = it != m_missingSince.end() ? it->second : now;
+        if (now - since >= kLinkGraceMs) {
+            m_s.links.erase(m_s.links.begin() + (ptrdiff_t)i);
+            linksGone = true;
+            continue;
+        }
+        const ULONGLONG left = kLinkGraceMs - (now - since);
+        nextLook = nextLook ? std::min(nextLook, left) : left;
+        still.emplace(f, since);
         ++i;
     }
     m_missingSince = std::move(still);
-    if (waiting && m_hwnd) SetTimer(m_hwnd, TmrPrune, (UINT)kMissingGraceMs + 1000, nullptr);   // look again later
-    if (pruned) {
-        App::Get().OnDesktopItemsChanged();
-        App::Get().SaveSoon();
+    if (nextLook && m_hwnd) SetTimer(m_hwnd, TmrPrune, (UINT)std::min<ULONGLONG>(nextLook + 500, kMissingGraceMs + 1000), nullptr);
+    if (pruned || linksGone) {
+        App& app = App::Get();
+        if (linksGone) app.ReconcileLinks();   // originals no link stands for any more come back
+        app.OnDesktopItemsChanged();
+        app.SaveSoon();
     }
 }
 
 std::vector<std::wstring> Frame::SelectedItemNames() const {
     std::vector<std::wstring> v;
-    for (const auto& it : m_items)
-        if (it->selected && !it->full.empty()) v.push_back(it->full);
+    for (const auto& it : m_items) {
+        if (!it->selected) continue;
+        const std::wstring& n = HasOwnFolder() ? it->key : it->full;
+        if (!n.empty()) v.push_back(n);
+    }
     return v;
 }
 
+std::vector<std::wstring> Frame::ItemNames() const {
+    if (!HasOwnFolder()) return m_s.items;
+    // Everything in the folder - also what the frame does not show (hidden files) - but not Explorer's own files.
+    std::vector<std::wstring> v;
+    for (auto& n : fileops::FolderContents(m_s.folder))
+        if (_wcsicmp(n.c_str(), L"desktop.ini") != 0 && _wcsicmp(n.c_str(), L"Thumbs.db") != 0) v.push_back(std::move(n));
+    return v;
+}
+
+bool Frame::SelectionHasLinks() const {
+    return std::any_of(m_items.begin(), m_items.end(), [&](const std::unique_ptr<Item>& it) { return it->selected && IsLinkFile(it->key); });
+}
+
 IShellFolder* Frame::BackgroundFolder() const {
-    return (IsItemsView() && m_deskDir) ? m_deskDir.Get() : m_folder.Get();
+    return (KeepsFilesOnDesktop() && IsItemsView() && m_deskDir) ? m_deskDir.Get() : m_folder.Get();
 }
 
 void Frame::ResetIcons() {
@@ -1057,7 +1244,9 @@ void Frame::RequestIcon(Item& it) {
     PidlPtr abs(ILCombine(m_cur.get(), it.child.get()));
     if (!abs) { it.iconState = Item::IconFailed; return; }
     const bool thumbs = m_s.thumbnails && m_m.icon >= Px(32, m_dpi);
-    PostIconJob(m_s.id, m_token, m_token->load(), it.uid, std::move(abs), m_m.icon, thumbs, (it.attrs & SFGAO_LINK) != 0);
+    // A DeskFrames link stands for the item itself (This PC, the Recycle Bin ...): no shortcut arrow.
+    const bool arrow = (it.attrs & SFGAO_LINK) && !(IsItemsView() && IsLinkFile(it.key));
+    PostIconJob(m_s.id, m_token, m_token->load(), it.uid, std::move(abs), m_m.icon, thumbs, arrow);
 }
 
 void Frame::RequestInfoTip(int index) {
@@ -1187,6 +1376,8 @@ void Frame::LayoutActions() {
         else defs.push_back({ActDesktopItems, L"Desktop icons"});
         defs.insert(defs.end(), {{ActBrowse, L"Choose folder…"}, {ActDesktop, L"Desktop folder"}, {ActDocuments, L"Documents"},
                                  {ActDownloads, L"Downloads"}, {ActPictures, L"Pictures"}, {ActCancel, L"Cancel"}});
+    } else if (HasOwnFolder()) {   // its own folder is gone: made again (empty), or the frame goes - no other folder
+        defs = {{ActRetry, L"Make the folder again"}, {ActRemove, IsTabbed() ? L"Remove tab" : L"Remove frame"}};
     } else {
         defs = {{ActRetry, L"Retry"}, {ActBrowse, L"Choose folder…"}, {ActRemove, IsTabbed() ? L"Remove tab" : L"Remove frame"}};
     }
@@ -1782,7 +1973,7 @@ void Frame::RenderContent(Canvas& c) {
     const COLORREF ink = UseDarkText() ? RGB(0, 0, 0) : RGB(255, 255, 255);
 
     if (m_state == State::NeedsFolder || m_state == State::Missing) {
-        std::wstring msg = L"This folder is not available:\n" + m_s.folder;
+        std::wstring msg = (HasOwnFolder() ? L"This frame's folder is gone:\n" : L"This folder is not available:\n") + m_s.folder;
         if (m_state == State::NeedsFolder)
             msg = !m_enclosed.empty() ? L"Keep the icons inside, or show a folder"
                                       : L"Show a folder in this frame, or keep icons from the desktop in it";
@@ -2236,7 +2427,7 @@ void Frame::OnLButtonUp(POINT pt) {
     }
 }
 
-void Frame::OnLButtonDblClk(POINT pt) {
+void Frame::OnLButtonDblClk(POINT pt, WPARAM keys) {
     const Hit h = HitTest(pt);
     m_mode = Mode::None;
     if (h.kind == HitKind::Title || h.kind == HitKind::Tab) {
@@ -2244,7 +2435,27 @@ void Frame::OnLButtonDblClk(POINT pt) {
     } else if (h.kind == HitKind::Item) {
         SelectOnly(h.index);
         OpenItem(h.index);
+    } else if (h.kind == HitKind::Empty && m_state == State::Normal) {
+        // A plain double-click on empty space opens the folder this frame shows in Explorer - not on the column
+        // header of the details view, and not with Ctrl or Shift (those add to the selection).
+        const RECT header = HeaderRect();
+        const bool onHeader = m_m.headerH > 0 && PtInRect(&header, pt);
+        if (!onHeader && !(keys & (MK_CONTROL | MK_SHIFT)) && OpensFolderOnDoubleClick()) {
+            SelectAll(false);
+            OpenShownFolder();
+        }
     }
+}
+
+bool Frame::OpensFolderOnDoubleClick() const {
+    if (!m_cur || !App::Get().Global().openOnDoubleClick) return false;
+    // A desktop item frame that keeps its files on the desktop shows a part of the Desktop folder: opening that
+    // would open the whole Desktop folder. (Its subfolders, browsed inside the frame, are fine.)
+    return !(KeepsFilesOnDesktop() && IsItemsView());
+}
+
+void Frame::OpenShownFolder() {
+    if (m_cur) shell::OpenFolderWindow(m_cur.get());   // (from a thread of its own: a sleeping disk never stalls the frame)
 }
 
 void Frame::OnRButtonDown(POINT pt) {
@@ -2431,6 +2642,14 @@ void Frame::OnTimer(UINT_PTR id) {
         KillTimer(m_hwnd, TmrPrune);
         if (IsItemsView()) Refresh();   // the enumeration result forgets items that stayed missing
         break;
+    case TmrFolderWatch: {   // own folder: something changed in it that no notification reported
+        const FILETIME now = FolderStamp(m_s.folder);
+        if (CompareFileTime(&now, &m_folderStamp) != 0) {
+            m_folderStamp = now;
+            if (!m_loading && IsItemsView()) Refresh();
+        }
+        break;
+    }
     case TmrLoading:
         KillTimer(m_hwnd, TmrLoading);
         if (m_loading) { m_showLoading = true; Invalidate(); }
@@ -2489,7 +2708,14 @@ void Frame::DoAction(int id) {
     case ActDocuments: SetRootFolder(KnownFolderPath(FOLDERID_Documents)); break;
     case ActDownloads: SetRootFolder(KnownFolderPath(FOLDERID_Downloads)); break;
     case ActPictures: SetRootFolder(KnownFolderPath(FOLDERID_Pictures)); break;
-    case ActRetry: InitFolder(); Layout(); Invalidate(); break;
+    case ActRetry:
+        // A frame's own folder that is gone (deleted in Explorer) is made again - empty.
+        if (HasOwnFolder() && !m_s.folder.empty() && !fileops::FolderExists(m_s.folder))
+            SHCreateDirectoryExW(nullptr, m_s.folder.c_str(), nullptr);
+        InitFolder();
+        Layout();
+        Invalidate();
+        break;
     case ActCancel: App::Get().RemoveFrame(this, false); break;   // removal is deferred
     case ActRemove: App::Get().RemoveFrame(this, true); break;
     case ActDesktopItems: MakeDesktopFrame(); break;
@@ -2601,7 +2827,7 @@ int Frame::SelectionCount() const {
 // =============================================================================================
 void Frame::OpenItem(int index) {
     if (index < 0 || index >= (int)m_items.size()) return;
-    if (TryNavigateInto(index)) return;
+    if (OpenFolderItem(index)) return;
     InvokeDefaultOnSelection();
 }
 
@@ -2765,7 +2991,9 @@ void Frame::BuildFrameMenu(HMENU menu, ComPtr<IContextMenu>& cm, std::vector<HBI
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(appearance), L"&Appearance");
     AppendMenuW(menu, MF_STRING, IdCollapse, m_s.collapsed ? L"E&xpand" : L"Colla&pse");
     AppendMenuW(menu, MF_STRING | (m_state == State::NeedsFolder ? MF_GRAYED : 0), IdRenameFrame, tabbed ? L"Rena&me tab…" : L"Rena&me frame…");
-    if (IsDesktopFrame())
+    if (HasOwnFolder())
+        AppendMenuW(menu, MF_STRING | (ItemNames().empty() ? MF_GRAYED : 0), IdReturnAll, L"Put everything back on the des&ktop");
+    else if (IsDesktopFrame())
         AppendMenuW(menu, MF_STRING | (m_s.items.empty() ? MF_GRAYED : 0), IdReturnAll, L"Put all icons back on the des&ktop");
     else
         AppendMenuW(menu, MF_STRING, IdChangeFolder, L"C&hange folder…");
@@ -2793,7 +3021,8 @@ void Frame::BuildFrameMenu(HMENU menu, ComPtr<IContextMenu>& cm, std::vector<HBI
 void Frame::HandleMenuCommand(UINT cmd, IContextMenu* cm, POINT pt, bool itemMenu) {
     if (cmd >= kShellFirst && cmd <= kShellLast) {
         if (cm) {
-            if (!itemMenu && IsItemsView()) OpenAdoptWindow();   // New / Paste: what they create stays in this frame
+            // New / Paste: what they create on the desktop stays in this frame
+            if (!itemMenu && KeepsFilesOnDesktop() && IsItemsView()) OpenAdoptWindow();
             InvokeShellCommand(cm, cmd - kShellFirst, pt, itemMenu);
         }
         return;
@@ -2845,8 +3074,8 @@ void Frame::HandleMenuCommand(UINT cmd, IContextMenu* cm, POINT pt, bool itemMen
     case IdRemove: app.RemoveFrame(this, true); break;
     case IdRemoveGroup: app.RemoveGroup(this, true); break;
     case IdRenameFrame: BeginTitleRename(); break;
-    case IdReturnToDesktop: app.ReleaseDesktopItems(this, SelectedItemNames(), nullptr); break;
-    case IdReturnAll: app.ReleaseDesktopItems(this, m_s.items, nullptr); break;   // (takes a copy)
+    case IdReturnToDesktop: app.PutBackOnDesktop(this, SelectedItemNames(), nullptr); break;
+    case IdReturnAll: app.PutBackOnDesktop(this, ItemNames(), nullptr); break;
     case IdNewTab: app.NewTab(this); break;
     case IdTabLeft: app.MoveTab(this, m_s.tab - 1); app.SaveSoon(); break;
     case IdTabRight: app.MoveTab(this, m_s.tab + 1); app.SaveSoon(); break;
@@ -2864,7 +3093,7 @@ void Frame::InvokeShellCommand(IContextMenu* cm, UINT offset, POINT pt, bool ite
             if (sel.size() == 1) BeginRename(sel[0]);
             return;
         }
-        if (_wcsicmp(verb, L"open") == 0 && SelectionCount() == 1 && TryNavigateInto(SelectedIndices()[0])) return;
+        if (_wcsicmp(verb, L"open") == 0 && SelectionCount() == 1 && OpenFolderItem(SelectedIndices()[0])) return;
     }
     CMINVOKECOMMANDINFOEX ici{};
     ici.cbSize = sizeof(ici);
@@ -2916,7 +3145,7 @@ void Frame::InvokeOnBackground(const char* verb) {
     if (!bg || !m_folder) return;
     ComPtr<IContextMenu> cm;
     if (SUCCEEDED(bg->CreateViewObject(m_hwnd, IID_PPV_ARGS(&cm)))) {
-        if (IsItemsView()) OpenAdoptWindow();   // pasted files land on the desktop and stay in this frame
+        if (KeepsFilesOnDesktop() && IsItemsView()) OpenAdoptWindow();   // pasted files land on the desktop and stay in this frame
         InvokeVerb(cm.Get(), verb, 0);
     }
 }
@@ -3092,6 +3321,7 @@ void Frame::EndRename(bool commit) {
                                (IsDesktopFrame() && text == kDesktopItemsTitle);
         m_s.title = isDefault ? std::wstring() : text;
         OnTitleChanged();
+        RenameOwnFolder();   // a frame with a folder of its own: the folder is named after it
         App::Get().SaveSoon();
         App::Get().OnFramesChanged();
         return;
@@ -3100,13 +3330,16 @@ void Frame::EndRename(bool commit) {
     auto f = m_byUid.find(uid);
     if (f == m_byUid.end()) return;
     Item& it = *f->second;
+    const std::wstring oldKey = it.key;
     LPITEMIDLIST newChild = nullptr;
     const HRESULT hr = m_folder->SetNameOf(m_hwnd, it.child.get(), text.c_str(), SHGDN_INFOLDER | SHGDN_FOREDITING, &newChild);
     if (SUCCEEDED(hr) && newChild) {
         it.child.reset(newChild);
         it.name = shell::NameOf(m_folder.Get(), newChild, SHGDN_INFOLDER | SHGDN_NORMAL);
         it.key = shell::NameOf(m_folder.Get(), newChild, SHGDN_INFOLDER | SHGDN_FORPARSING);
-        if (IsItemsView() && !it.full.empty()) {   // keep holding it under its new name
+        if (IsItemsView() && HasOwnFolder()) {   // its place in the frame and, for a link, what it stands for
+            OnOwnItemRenamed(oldKey, it.key);
+        } else if (IsItemsView() && !it.full.empty()) {   // keep holding it under its new name
             const std::wstring full = shell::NameOf(m_folder.Get(), newChild, SHGDN_FORPARSING);
             if (!full.empty()) {
                 App::Get().OnDesktopItemRenamed(it.full, full);
@@ -3149,9 +3382,11 @@ void Frame::BeginItemDrag(bool rightButton) {
             if (di.hbmpDragImage && FAILED(helper->InitializeFromBitmap(&di, data.Get()))) DeleteObject(di.hbmpDragImage);
         }
     }
-    // Desktop item frames: a drop on an empty spot of the desktop puts the icons back there.
-    const bool catchDesktop = IsItemsView();
-    const std::vector<std::wstring> names = catchDesktop ? SelectedItemNames() : std::vector<std::wstring>();
+    // Desktop item frames: a drop on an empty spot of the desktop puts the icons back there. (A frame with a folder of
+    // its own lets Explorer move real files onto the desktop, as from any folder - only DeskFrames links need it:
+    // their originals are shown again instead.)
+    const bool catchDesktop = IsItemsView() && (KeepsFilesOnDesktop() || SelectionHasLinks());
+    const std::vector<std::wstring> names = (catchDesktop || HasOwnFolder()) ? SelectedItemNames() : std::vector<std::wstring>();
     FrameDropSource* src = new FrameDropSource(rightButton, catchDesktop);
     m_dragSource = true;
     DWORD effect = DROPEFFECT_NONE;
@@ -3160,9 +3395,12 @@ void Frame::BeginItemDrag(bool rightButton) {
     POINT at{};
     const bool onDesktop = src->DroppedOnDesktop(at);
     src->Release();
+    // Files Explorer moved out of a frame's own folder onto the desktop are not new there: no sorting rule takes
+    // them straight back.
+    if (!onDesktop && IsItemsView() && HasOwnFolder() && !names.empty()) App::Get().NoteReturnedToDesktop(names);
     if (onDesktop && !names.empty()) {
         Log(L"drag: %zu item(s) out of frame %d onto the desktop at %ld,%ld", names.size(), m_s.id, at.x, at.y);
-        App::Get().ReleaseDesktopItems(this, names, &at);
+        App::Get().PutBackOnDesktop(this, names, &at);
     }
     if (m_hwnd) {
         POINT pt;
@@ -3176,19 +3414,9 @@ void Frame::BeginItemDrag(bool rightButton) {
 void Frame::OpenInExplorer() {
     if (!m_cur) return;
     auto pidls = SelectedPidls();
-    if (pidls.empty() && IsItemsView())   // the Desktop folder, with this frame's items selected
+    if (pidls.empty() && KeepsFilesOnDesktop() && IsItemsView())   // the Desktop folder, with this frame's items selected
         for (const auto& it : m_items) pidls.push_back(it->child.get());
-    if (!pidls.empty()) {
-        SHOpenFolderAndSelectItems(m_cur.get(), (UINT)pidls.size(), pidls.data(), 0);
-        return;
-    }
-    SHELLEXECUTEINFOW sei{};
-    sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_IDLIST;
-    sei.hwnd = m_hwnd;
-    sei.lpIDList = m_cur.get();
-    sei.nShow = SW_SHOWNORMAL;
-    ShellExecuteExW(&sei);
+    shell::OpenFolderWindow(m_cur.get(), pidls);   // (from a thread of its own: a sleeping disk never stalls the frame)
 }
 
 void Frame::ChangeFolderInteractive() {
@@ -3372,7 +3600,7 @@ LRESULT Frame::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         OnLButtonUp(POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
         return 0;
     case WM_LBUTTONDBLCLK:
-        OnLButtonDblClk(POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+        OnLButtonDblClk(POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, wp);
         return 0;
     case WM_RBUTTONDOWN:
         OnRButtonDown(POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
@@ -3419,8 +3647,20 @@ LRESULT Frame::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DF_SHELLNOTIFY: {
         PIDLIST_ABSOLUTE* pidls = nullptr;
         LONG ev = 0;
+        std::wstring from, to;
         HANDLE lock = SHChangeNotification_Lock(reinterpret_cast<HANDLE>(wp), static_cast<DWORD>(lp), &pidls, &ev);
-        if (lock) SHChangeNotification_Unlock(lock);
+        if (lock) {
+            // An item of a frame's own folder renamed (here or in Explorer): it keeps its place in the frame.
+            const LONG what = ev & ~SHCNE_INTERRUPT;
+            if (HasOwnFolder() && IsItemsView() && (what == SHCNE_RENAMEITEM || what == SHCNE_RENAMEFOLDER) && pidls && pidls[0] && pidls[1]) {
+                from = shell::ParsingName(pidls[0]);
+                to = shell::ParsingName(pidls[1]);
+            }
+            SHChangeNotification_Unlock(lock);
+        }
+        if (!from.empty() && !to.empty() && fileops::SamePath(fileops::ParentOf(from), m_s.folder) &&
+            fileops::SamePath(fileops::ParentOf(to), m_s.folder))
+            OnOwnItemRenamed(fileops::FileNameOf(from), fileops::FileNameOf(to));
         if (ev & SHCNE_ASSOCCHANGED) ResetIcons();
         SetTimer(m_hwnd, TmrRefresh, 200, nullptr);
         return 0;

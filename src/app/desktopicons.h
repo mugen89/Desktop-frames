@@ -45,6 +45,10 @@ struct Group {
 int Release(const std::vector<Group>& groups, const std::vector<RECT>& frames, const std::vector<RECT>& avoid,
             const ManagedFn& managed);
 
+// How many of these icons (folded parsing names) the desktop shows right now; -1 on error. (New desktop items -
+// files moved onto the desktop - appear in the desktop's view a moment after the move.)
+int CountPresent(const std::vector<std::wstring>& keys);
+
 // Saves the position of every desktop icon (by name). Returns the number of icons saved, -1 on error.
 int SaveLayout(const std::wstring& file);
 

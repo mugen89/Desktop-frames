@@ -9,6 +9,7 @@ const wchar_t* const kTitleModeKeys[] = {L"always", L"hover", L"never"};
 const wchar_t* const kAlignKeys[] = {L"left", L"center", L"right"};
 const wchar_t* const kSpacingKeys[] = {L"compact", L"normal", L"wide"};
 const wchar_t* const kKindKeys[] = {L"folder", L"desktop"};
+const wchar_t* const kStoreKeys[] = {L"folder", L"desktop"};
 
 template <size_t N>
 int IndexOf(const wchar_t* const (&arr)[N], const std::wstring& v, int def) {
@@ -81,8 +82,10 @@ std::wstring I(int v) { return std::to_wstring(v); }
 void CopyStyle(const FrameSettings& from, FrameSettings& to) {
     const int id = to.id;
     const FrameKind kind = to.kind;
+    const DesktopStore store = to.store;
     std::wstring folder = std::move(to.folder), title = std::move(to.title), rules = std::move(to.rules);
     std::vector<std::wstring> items = std::move(to.items);
+    std::vector<LinkEntry> links = std::move(to.links);
     const RECT rect = to.rect;
     const bool collapsed = to.collapsed;
     const int group = to.group, tab = to.tab;
@@ -90,8 +93,10 @@ void CopyStyle(const FrameSettings& from, FrameSettings& to) {
     to = from;
     to.id = id;
     to.kind = kind;
+    to.store = store;
     to.folder = std::move(folder);
     to.items = std::move(items);
+    to.links = std::move(links);
     to.rules = std::move(rules);
     to.title = std::move(title);
     to.rect = rect;
@@ -156,6 +161,8 @@ std::wstring Config::FilePath() {
     return g_configOverride.empty() ? Directory() + L"\\" DF_CONFIG_FILE : g_configOverride;
 }
 
+bool Config::HasFilePathOverride() { return !g_configOverride.empty(); }
+
 bool Config::LoadFrom(const std::wstring& path) {
     frames.clear();
     global = GlobalSettings{};
@@ -177,6 +184,7 @@ bool Config::LoadFrom(const std::wstring& path) {
 
     FrameSettings* cur = nullptr;
     bool inGeneral = false;
+    bool sawDesktopStore = false;
     size_t pos = 0;
     while (pos <= text.size()) {
         size_t eol = text.find(L'\n', pos);
@@ -221,15 +229,33 @@ bool Config::LoadFrom(const std::wstring& path) {
             else if (key == L"PeekHotkey") global.peekKey = tv;
             else if (key == L"MonitorLayouts") global.monitorLayouts = ParseBool(tv);
             else if (key == L"MonitorSetup") global.monitorSetup = tv;
+            else if (key == L"OpenOnDoubleClick") global.openOnDoubleClick = ParseBool(tv);
+            else if (key == L"DesktopStore") {
+                global.desktopStore = (DesktopStore)IndexOf(kStoreKeys, tv, (int)DesktopStore::Folder);
+                sawDesktopStore = true;
+            }
+            else if (key == L"StoreTipShown") global.storeTipShown = ParseBool(tv);
+            else if (key == L"ExplorerAddin") global.explorerAddin = ParseBool(tv);
+            else if (key == L"ExplorerAddinLog") global.explorerAddinLog = ParseBool(tv);
             continue;
         }
         if (!cur) continue;
         FrameSettings& f = *cur;
         if (key == L"Kind") f.kind = (FrameKind)IndexOf(kKindKeys, tv, 0);
+        else if (key == L"Store") f.store = (DesktopStore)IndexOf(kStoreKeys, tv, (int)DesktopStore::Desktop);
         else if (key == L"Item") {
             const bool dup = std::any_of(f.items.begin(), f.items.end(),
                                          [&](const std::wstring& x) { return _wcsicmp(x.c_str(), tv.c_str()) == 0; });
             if (!tv.empty() && !dup) f.items.push_back(tv);
+        }
+        else if (key == L"Link") {   // file|original
+            const size_t bar = tv.find(L'|');
+            if (bar != std::wstring::npos && bar > 0 && bar + 1 < tv.size()) {
+                LinkEntry e{Trim(tv.substr(0, bar)), Trim(tv.substr(bar + 1))};
+                const bool dup = std::any_of(f.links.begin(), f.links.end(),
+                                             [&](const LinkEntry& x) { return _wcsicmp(x.file.c_str(), e.file.c_str()) == 0; });
+                if (!e.file.empty() && !e.original.empty() && !dup) f.links.push_back(std::move(e));
+            }
         }
         else if (key == L"Folder") f.folder = tv;
         else if (key == L"Rules") f.rules = tv;
@@ -277,10 +303,17 @@ bool Config::LoadFrom(const std::wstring& path) {
     frames.erase(std::remove_if(frames.begin(), frames.end(),
                                 [](const FrameSettings& f) { return RcW(f.rect) <= 0 || RcH(f.rect) <= 0; }),
                  frames.end());
-    // A desktop item belongs to one frame only (the first one that lists it).
+    // Where desktop item frames keep their files. A config without DesktopStore= is from before 1.5.0: its desktop
+    // item frames keep their files on the desktop (as they did) - nothing moves without asking.
+    const bool anyDesktopFrames = std::any_of(frames.begin(), frames.end(), [](const FrameSettings& f) { return f.kind == FrameKind::DesktopItems; });
+    if (!sawDesktopStore) global.desktopStore = anyDesktopFrames ? DesktopStore::Desktop : DesktopStore::Folder;
+    // A desktop item belongs to one frame only (the first one that lists it). Frames with folders of their own list
+    // the names of the files in their folder: those only have to be unique in the frame.
     std::vector<std::wstring> seen;
     for (auto& f : frames) {
-        if (f.kind != FrameKind::DesktopItems) { f.items.clear(); f.rules.clear(); continue; }
+        if (f.kind != FrameKind::DesktopItems) { f.items.clear(); f.links.clear(); f.rules.clear(); continue; }
+        if (f.store == DesktopStore::Folder) continue;
+        f.links.clear();
         f.items.erase(std::remove_if(f.items.begin(), f.items.end(), [&](const std::wstring& k) {
                           const bool dup = std::any_of(seen.begin(), seen.end(),
                                                        [&](const std::wstring& s) { return _wcsicmp(s.c_str(), k.c_str()) == 0; });
@@ -339,12 +372,21 @@ bool Config::SaveTo(const std::wstring& path) const {
     out += L"PeekHotkey=" + global.peekKey + L"\r\n";
     out += L"MonitorLayouts=" + B(global.monitorLayouts) + L"\r\n";
     if (!global.monitorSetup.empty()) out += L"MonitorSetup=" + global.monitorSetup + L"\r\n";
+    out += L"OpenOnDoubleClick=" + B(global.openOnDoubleClick) + L"\r\n";
+    out += std::wstring(L"DesktopStore=") + kStoreKeys[Clamp((int)global.desktopStore, 0, (int)DesktopStore::Count - 1)] + L"\r\n";
+    out += L"StoreTipShown=" + B(global.storeTipShown) + L"\r\n";
+    if (!global.explorerAddin) out += L"ExplorerAddin=0\r\n";           // (hidden options: written only when changed)
+    if (global.explorerAddinLog) out += L"ExplorerAddinLog=1\r\n";
     for (const auto& f : frames) {
         out += L"\r\n[Frame" + I(f.id) + L"]\r\n";
         out += std::wstring(L"Kind=") + kKindKeys[Clamp((int)f.kind, 0, (int)FrameKind::Count - 1)] + L"\r\n";
+        if (f.kind == FrameKind::DesktopItems)
+            out += std::wstring(L"Store=") + kStoreKeys[Clamp((int)f.store, 0, (int)DesktopStore::Count - 1)] + L"\r\n";
         out += L"Folder=" + f.folder + L"\r\n";
         if (f.kind == FrameKind::DesktopItems) {
             for (const auto& it : f.items) out += L"Item=" + it + L"\r\n";
+            if (f.store == DesktopStore::Folder)
+                for (const auto& l : f.links) out += L"Link=" + l.file + L"|" + l.original + L"\r\n";
             if (!f.rules.empty()) out += L"Rules=" + f.rules + L"\r\n";
         }
         out += L"Title=" + f.title + L"\r\n";

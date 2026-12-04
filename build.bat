@@ -50,11 +50,23 @@ if /i "%CONFIG%"=="Release" (
 )
 set "LIBS=user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib comctl32.lib comdlg32.lib shlwapi.lib advapi32.lib uuid.lib propsys.lib shcore.lib dwmapi.lib winhttp.lib bcrypt.lib version.lib"
 
+rem ---- 0. Explorer add-in (runs inside explorer.exe; DeskFrames.exe carries it) --
+echo.
+echo === [0/2] DeskFramesExplorer.dll (%CONFIG%) ===
+if not exist "%OBJ%\addin" mkdir "%OBJ%\addin"
+del /q "%OBJ%\addin\*.obj" 2>nul
+set "ACFLAGS=/nologo /std:c++20 /utf-8 /W4 /permissive- /EHsc /GS /guard:cf /DUNICODE /D_UNICODE /DNOMINMAX /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /I src\common"
+if /i "%CONFIG%"=="Release" (set "ACFLAGS=%ACFLAGS% /O2 /MT /DNDEBUG") else (set "ACFLAGS=%ACFLAGS% /Od /Zi /MTd /D_DEBUG /Fd%OBJ%\addin\")
+cl %ACFLAGS% /Fo"%OBJ%\addin\\" /c src\addin\addin.cpp
+if errorlevel 1 goto :fail
+link /nologo /DLL /DYNAMICBASE /NXCOMPAT /GUARD:CF /OUT:"%BIN%\DeskFramesExplorer.dll" /IMPLIB:"%OBJ%\addin\DeskFramesExplorer.lib" "%OBJ%\addin\addin.obj" user32.lib shell32.lib ole32.lib oleaut32.lib shlwapi.lib uuid.lib
+if errorlevel 1 goto :fail
+
 rem ---- 1. Application --------------------------------------------------------
 echo.
 echo === [1/2] DeskFrames.exe (%CONFIG%) ===
 del /q "%OBJ%\app\*.obj" 2>nul
-rc /nologo /I src\common /I res /fo "%OBJ%\app\app.res" src\app\app.rc
+rc /nologo /I src\common /I res /I "%BIN%" /fo "%OBJ%\app\app.res" src\app\app.rc
 if errorlevel 1 goto :fail
 cl %CFLAGS% /Fo"%OBJ%\app\\" /c src\app\*.cpp
 if errorlevel 1 goto :fail
@@ -74,7 +86,7 @@ if errorlevel 1 goto :fail
 
 echo.
 echo Build succeeded:
-echo   %BIN%\DeskFrames.exe
+echo   %BIN%\DeskFrames.exe  (carries %BIN%\DeskFramesExplorer.dll)
 echo   %OUT%\DeskFramesSetup.exe
 exit /b 0
 

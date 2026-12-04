@@ -118,6 +118,18 @@ public:
     static void SetHover(Frame* f, bool on) { f->m_mouseInside = on; f->Invalidate(); }
     static bool Loaded(Frame* f) { return f->m_state == Frame::State::Normal && !f->m_loading; }
     static size_t ItemCount(Frame* f) { return f->m_items.size(); }
+    static std::vector<std::wstring> Keys(Frame* f) {   // in-folder names in display order
+        std::vector<std::wstring> v;
+        for (const auto& it : f->m_items) v.push_back(it->key);
+        return v;
+    }
+    static void SelectOnly(Frame* f, int i) { f->SelectOnly(i); }
+    static ComPtr<IDataObject> ItemData(Frame* f, int i) {   // what dragging item i out of the frame carries
+        ComPtr<IDataObject> d;
+        LPCITEMIDLIST c = f->m_items[i]->child.get();
+        if (f->m_folder) f->m_folder->GetUIObjectOf(nullptr, 1, &c, IID_IDataObject, nullptr, reinterpret_cast<void**>(d.GetAddressOf()));
+        return d;
+    }
 };
 
 class AppTest {
@@ -314,8 +326,9 @@ static void WriteConfig(const std::wstring& cfg, const std::wstring& data) {
         if (group) s += L"Group=" + std::to_wstring(group) + L"\r\nTab=" + std::to_wstring(tab) + L"\r\nActiveTab=" + (active ? L"1" : L"0") + L"\r\n";
         return s;
     };
+    // (no network, no "updated" balloon; ExplorerAddin=0: held icons are parked, nothing goes into Explorer)
     std::wstring t = L"[General]\r\nLocked=0\r\nDrawToCreate=0\r\nHoverExpand=1\r\nSnap=1\r\nPushIcons=0\r\nWelcomed=1\r\nNextId=20\r\n"
-                     L"CheckForUpdates=0\r\nLastVersion=" DF_VERSION_STR L"\r\n";   // no network, no "updated" balloon
+                     L"CheckForUpdates=0\r\nLastVersion=" DF_VERSION_STR L"\r\nExplorerAddin=0\r\n";
     t += frame(1, L"folder", data + L"\\Alpha", L"Alpha", 200, 300, 420, 260, L"#14407D", 0, 0, false, L"name");
     t += frame(2, L"folder", data + L"\\Beta", L"Beta", 700, 300, 420, 260, L"#4A2A7D", 9, 1, false, L"name");
     t += frame(3, L"folder", data + L"\\Gamma", L"Gamma", 700, 300, 420, 260, L"#4A2A7D", 9, 0, true, L"date");
@@ -743,6 +756,90 @@ static void TestDrawAround() {
     Capture(nf, L"12_kept_icons");
 }
 
+// The same with a frame that keeps its files in a folder of its own: desktop icons dropped onto it move into its
+// folder, where they were dropped; its own items dragged inside it are arranged; drawing a frame around a desktop
+// icon and keeping it moves the file into the new frame's folder. (The folders are in the work folder.)
+static void TestOwnFolderDrops() {
+    wprintf(L"\n== a frame with a folder of its own: drops at a position, arranging, drawing around icons ==\n");
+    A().Global().desktopStore = DesktopStore::Folder;
+    Frame* f = A().CreateFrame(RECT{1200, 700, 1680, 1000}, L"", FrameKind::DesktopItems);
+    if (!f || !f->HasOwnFolder()) { Check(false, L"a frame with a folder of its own"); return; }
+    A().UpdateFrames(f->Id(), [](FrameSettings& s) { s.title = L"Own"; });
+    f->RenameOwnFolder();
+    const std::wstring folder = f->Settings().folder;
+    PumpUntil([&] { return FrameTest::Loaded(f); }, 3000);
+    const std::wstring desk = KnownFolderPath(FOLDERID_Desktop);
+    std::vector<std::wstring> names;
+    for (int i = 1; i <= 3; ++i) {
+        const std::wstring p = desk + L"\\DeskFrames own test " + std::to_wstring(i) + L".txt";
+        WriteText(p, "DeskFrames round 8 test file - safe to delete\r\n");
+        g_testFiles.push_back(p);
+        names.push_back(p);
+    }
+    Pump(1500);   // let the desktop show them
+    ComPtr<IDataObject> d12 = DesktopData({names[0], names[1]});
+    const RECT fr = f->WindowRect();
+    const DWORD eff = DoDrop(f, d12.Get(), POINT{(fr.left + fr.right) / 2, (fr.top + fr.bottom) / 2}, DROPEFFECT_MOVE | DROPEFFECT_COPY);
+    PumpUntil([&] { return FrameTest::ItemCount(f) == 2; }, 6000);
+    Check(d12 && eff == DROPEFFECT_MOVE && Join(FrameTest::Keys(f)) == L"DeskFrames own test 1.txt | DeskFrames own test 2.txt" &&
+              GetFileAttributesW((folder + L"\\DeskFrames own test 1.txt").c_str()) != INVALID_FILE_ATTRIBUTES &&
+              GetFileAttributesW(names[0].c_str()) == INVALID_FILE_ATTRIBUTES,
+          L"two desktop icons dropped onto it: the files are in its folder (%s)", Join(FrameTest::Keys(f)).c_str());
+    ComPtr<IDataObject> d3 = DesktopData({names[2]});
+    if (d3 && FrameTest::ItemCount(f) == 2) {
+        const RECT r1 = FrameTest::ItemScreenRect(f, 1);
+        int mark = -2;
+        const DWORD e3 = DoDrop(f, d3.Get(), POINT{r1.left + 4, (r1.top + r1.bottom) / 2}, DROPEFFECT_MOVE | DROPEFFECT_COPY, &mark);
+        PumpUntil([&] { return FrameTest::ItemCount(f) == 3; }, 6000);
+        const std::wstring got = Join(FrameTest::Keys(f));
+        Check(e3 == DROPEFFECT_MOVE && mark == 1 && got == L"DeskFrames own test 1.txt | DeskFrames own test 3.txt | DeskFrames own test 2.txt",
+              L"a third dropped between them lands there (mark %d): %s", mark, got.c_str());
+    } else {
+        Check(false, L"desktop data object for test 3");
+    }
+    if (FrameTest::ItemCount(f) == 3) {   // its own item 2 dragged to the front
+        FrameTest::SelectOnly(f, 2);
+        ComPtr<IDataObject> own = FrameTest::ItemData(f, 2);
+        const RECT r0 = FrameTest::ItemScreenRect(f, 0);
+        FrameTest::SetDragSource(f, true);
+        int mark = -2;
+        const DWORD e = DoDrop(f, own.Get(), POINT{r0.left + 3, (r0.top + r0.bottom) / 2}, DROPEFFECT_MOVE | DROPEFFECT_COPY, &mark);
+        FrameTest::SetDragSource(f, false);
+        Pump(100);
+        const std::wstring got = Join(FrameTest::Keys(f));
+        const auto& order = f->Settings().items;
+        Check(e == DROPEFFECT_MOVE && mark == 0 && got == L"DeskFrames own test 2.txt | DeskFrames own test 1.txt | DeskFrames own test 3.txt" &&
+                  !order.empty() && order[0] == L"DeskFrames own test 2.txt",
+              L"its own item dragged inside it is arranged, the order saved by name (%s)", got.c_str());
+    }
+    Capture(f, L"13_own_folder");
+
+    // Drawn around a desktop icon, "Keep": the file moves into the new frame's folder.
+    const std::wstring p = desk + L"\\DeskFrames own draw test.txt";
+    WriteText(p, "DeskFrames round 8 test file - safe to delete\r\n");
+    g_testFiles.push_back(p);
+    POINT pos{}, sp{};
+    const bool found = PumpUntil([&] { return IconScreenPos(p, pos, sp); }, 6000);
+    if (!found) { Check(false, L"draw test icon on the desktop"); return; }
+    Pump(2500);
+    IconScreenPos(p, pos, sp);
+    const RECT around{pos.x - 20, pos.y - 20, pos.x + sp.x + 20, pos.y + sp.y + 20};
+    AppTest::DeskDrag(POINT{around.left, around.top}, POINT{around.right, around.bottom});
+    Frame* nf = A().Frames().back().get();
+    PumpUntil([&] { return !FrameTest::Enclosed(nf).empty(); }, 4000);
+    FrameTest::KeepEnclosed(nf);
+    Pump(100);
+    if (FrameTest::Renaming(nf)) FrameTest::EndRename(nf);
+    const std::wstring nfolder = nf->Settings().folder;
+    const bool kept = PumpUntil([&] { return FrameTest::ItemCount(nf) == 1 && GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES; }, 6000);
+    Check(kept && nf->HasOwnFolder() && GetFileAttributesW((nfolder + L"\\DeskFrames own draw test.txt").c_str()) != INVALID_FILE_ATTRIBUTES,
+          L"drawn around a desktop icon, \"Keep\": the file is in the new frame's folder (%s)", nfolder.c_str());
+    A().RemoveFrame(nf, false);   // (the files stay in the frames' folders, in the work folder)
+    A().RemoveFrame(f, false);
+    Pump(500);
+    A().Global().desktopStore = DesktopStore::Desktop;
+}
+
 int wmain(int argc, wchar_t** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (argc < 2) { wprintf(L"usage: tabs_test <workdir> [tabs|icons|all]   (icons/all use the real desktop)\n"); return 2; }
@@ -772,6 +869,7 @@ int wmain(int argc, wchar_t** argv) {
     if (phase == L"all" || phase == L"icons") {
         TestManualOrder();
         TestDrawAround();
+        TestOwnFolderDrops();
     }
     wprintf(L"\n== shutdown ==\n");
     app.Shutdown();   // puts the icons that frames hold back on the desktop
