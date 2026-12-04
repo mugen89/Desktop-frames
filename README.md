@@ -41,7 +41,10 @@ Windows 10 or 11, 64-bit; no administrator rights needed.
 - **Filters** – per frame: show only `*.pdf`, hide `*.tmp`, hide what was not changed for a week, a month …, hide
   small files or folders (*Settings → Folder → Filters*).
 - **Several folders in one frame** – e.g. Downloads and `Desktop\Inbox` side by side; a small colored badge shows
-  which folder each item is in.
+  which folder each item is in. Turn a folder off and on again, or group the items by folder under headings.
+- **The frame panel** – the gear in a frame's title bar opens that frame's settings right there: the title (text,
+  item count, an emoji or no icon, size, bold / italic / UPPERCASE, letter spacing, a slim or tall title bar,
+  alignment, colors), its folders, and a **note** that shows under the title bar.
 - **Smart frames** – ready-made views: *Added this week*, *Recent downloads*, *Large files*, *Screenshots*.
 - **Labels and notes** – right-click an icon → *Label* (a colored dot) or *Add a note* (shown in its tooltip).
 - **Move to frame** – right-click icons on the desktop → *Move to frame ▸ <frame>*, in Explorer's own menu.
@@ -175,7 +178,10 @@ Installed copies see the new release on their next check. Drafts and pre-release
 | Sort new desktop items into a frame | *Settings → Folder* (desktop item frame) → *Sorting rules*; *Sort now* for the icons already there (also tray → *Desktop icons*) |
 | Find an item by typing | click into the frame and type the start of its name; *Settings → Desktop & behavior → Typing in a frame* makes typing filter instead (`Backspace`, `Esc`) |
 | Show only some items | *Settings → Folder → Filters* (show only, hide, not changed for, smaller than, folders) |
-| Several folders in one frame | frame menu → *Show another folder here too…*, or *Settings → Folder* → *Add a folder…* |
+| Several folders in one frame | frame menu → *Show another folder here too…*, the frame panel (gear) → *Add a folder…*, or *Settings → Folder*; turn one off and on: the panel's switches or frame menu → *Folders in this frame*; take it out: *Remove* |
+| One frame's settings | the gear in its title bar: title, folders, note (*All settings…* opens the settings window) |
+| A note on a frame | the gear → *Note*, or frame menu → *Add a note to this frame…*; click the note to edit it (`Ctrl+Enter` saves, `Esc` cancels) |
+| Group items by folder | the gear → *Group by folder*, or frame menu → *Folders in this frame* → *Group by folder* |
 | Smart frame | tray icon or frame menu → *New smart frame*, or *Settings → Folder → New frame* |
 | Label or note on an icon | right-click it → *Label* / *Add a note…* (turn off in *Settings → Desktop & behavior*) |
 | Move desktop icons into a frame from Explorer's menu | right-click them on the desktop → *Move to frame* |
@@ -231,9 +237,15 @@ that matches.
 ### Several folders, smart frames, filters
 
 A folder frame can show more folders: *Show another folder here too…* in the frame menu, or *Settings → Folder*.
+*Stop showing a folder here* in the frame menu (or *Remove* in *Settings → Folder*) takes one out again – nothing
+in the folder changes; taking out the first folder makes the next one the frame's folder.
 Their items appear side by side, sorted together; a small badge in a color of its own, with the folder's first
 letter, shows which folder an item is in (its tooltip says it too). New items and drops go into the first folder.
 DeskFrames shows them through a Windows library file it keeps in `libraries\` next to `config.ini`.
+
+Each folder can be turned off and on again (the gear's *Folders*, or frame menu → *Folders in this frame*): it stays
+in the frame's list; the last folder that is on stays on. *Remove* takes it out of the list. *Group by folder* puts
+each folder's items under a heading with its name and count (headings in the folder's badge color).
 
 *New smart frame* (tray, frame menu, *Settings → Folder → New frame*) makes such a frame ready to use – they are
 ordinary frames, so you can change everything afterwards:
@@ -249,6 +261,22 @@ ordinary frames, so you can change everything afterwards:
 everything): *Show only* (files whose names match; folders stay), *Hide* (files and folders that match;
 `[folders]` = every folder), *Hide items not changed for* (1 day … 1 year: not created or changed in that time),
 *Hide files smaller than*, *Hide folders*. The frame's tooltip says which filters are on.
+
+### The frame panel, title options and frame notes
+
+The gear in a frame's title bar (next to **…**) opens a panel with that frame's own settings, under the button; it
+closes when you click elsewhere, press `Esc` or click the gear again, and *All settings…* opens the settings window
+for the frame.
+
+- **Title**: its text; *Item count* (`Downloads · 12`); *Icon*: the folder's icon, none, or an emoji or symbol
+  (type or paste it – `Win + .` opens Windows' emoji panel – drawn in color); size; *Style*: Bold, Italic,
+  UPPER(case); letter spacing; a slim, normal or tall title bar; alignment; background and text colors. The same
+  options are in *Settings → Title bar*. Tabs of one frame share the title style; each tab keeps its own text and icon.
+- **Folders** (folder frames): every folder with a switch and *Remove*, *Group by folder*, *Add a folder…*.
+- **Note**: a few lines of text for the frame, shown in a strip under the title bar (up to 4 lines; hover it to read
+  all of it). Click the strip to edit it in place: `Enter` starts a new line, `Ctrl+Enter` or clicking elsewhere
+  saves, `Esc` cancels. *Show it under the title bar* hides the strip and keeps the note (also in *Settings →
+  Folder → Note*).
 
 ### Labels, notes, Undo, clean-up
 
@@ -422,7 +450,10 @@ instead of `main.cpp`) in `build\test`; each needs an empty work folder:
   `CleanupSuggestions`, `CleanupDays`, `CleanupFrame`, `CleanupNotified`, `MoveToMenu`, and – only when set –
   `ExplorerAddin=0` and `ExplorerAddinLog=1`. A frame's more folders are `AlsoFolder=` lines, its filters
   `ShowOnly=`, `Hide=`, `HideOlderThan=<days>`, `MinSize=<MB>`, `FilesOnly=1`, its rule order `RuleOrder=<n>`,
-  folder sizes `FolderSizes=1`. `[Labels]` has one `Item=<color 0-7>|<path>|<note>` line per labeled item.
+  folder sizes `FolderSizes=1`, folders turned off `FolderOff=` lines, `GroupByFolder=1`. Title options: `TitleIcon=`
+  (`-` = none, or the emoji), `TitleCount=1`, `TitleItalic=1`, `TitleUpper=1`, `TitleSpacing=1|2`, `TitleBar=0|2`
+  (slim / tall); the frame's note `Note=` (one line: `\n` for a line break, `\\` for a backslash), `ShowNote=0`.
+  `[Labels]` has one `Item=<color 0-7>|<path>|<note>` line per labeled item.
 - Same folder: `layouts\` (saved layouts: `<name>.layout.ini` + `<name>.icons.txt`, and
   `monitors-<id>.ini` with the frame places per monitor setup), `parked-icons.txt` (the desktop icons DeskFrames
   has hidden), `hidden-system-icons.txt` (system icons hidden for DeskFrames links, with the setting's old values),
@@ -476,6 +507,7 @@ src\app\                  the application
                           version checks, starts the setup with /update)
   rules.*                 sorting rules of desktop item frames (patterns, exceptions, groups, desktop files)
   foldersize.*            folder sizes for the Details view (a background thread of its own)
+  emoji.*                 emoji and symbols for titles, drawn in color with DirectWrite
   move_menu.*             registers the "Move to frame" menu add-on for the current user
   layouts.*               saved layouts and frame places per monitor setup
   hotkeys.*               global shortcuts (Peek, quick-hide): parsing and the choices in settings

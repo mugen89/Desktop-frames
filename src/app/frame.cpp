@@ -4,6 +4,8 @@
 #include "dragdrop.h"
 #include "fileops.h"
 #include "foldersize.h"
+#include "emoji.h"
+#include "settings_window.h"
 #include "rules.h"
 #include "resource.h"
 
@@ -54,6 +56,11 @@ enum MenuId : UINT {
     IdNote = 0x7410,
     IdAlsoFolder = 0x7420,
     IdSmartFirst = 0x7430,   // + App::SmartFrame
+    IdFolderOnFirst = 0x7440,   // + index in AllFolders(): turn that folder on / off
+    IdFolderOnLast = 0x745F,
+    IdGroupByFolder = 0x7460,
+    IdFrameNote = 0x7461,
+    IdFramePanel = 0x7462,
 };
 
 bool PrefersDarkText(COLORREF c, int alpha) {
@@ -295,7 +302,7 @@ std::wstring Frame::TipText() const {
     std::wstring where = m_curPath.empty() ? TitleText() : m_curPath;
     if (m_library && m_history.empty()) {   // the folders it shows
         where.clear();
-        for (const auto& f : AllFolders()) where += (where.empty() ? L"" : L"\n") + f;
+        for (const auto& f : ShownFolders()) where += (where.empty() ? L"" : L"\n") + f;
     }
     return m_history.empty() && HasFilters(m_s) ? where + L"\nFilters: " + FilterSummary() : where;
 }
@@ -319,7 +326,7 @@ std::vector<Frame::TabSlot> Frame::TabSlots() const {
     const int W = RcW(m_wr), th = m_m.titleH;
     const int h = std::max(P(16), th - P(8)), y = (th - h) / 2;
     const int left = (!m_history.empty() ? ButtonRect(HitKind::BtnBack).right : 0) + P(4);
-    const int right = ButtonRect(HitKind::BtnMenu).left - P(4);
+    const int right = ButtonRect(HitKind::BtnPanel).left - P(4);
     const int gap = P(2), pad = P(8), iconW = P(16) + P(5), minW = P(30), maxW = P(190);
     const int avail = std::max(n * minW, right - left - gap * (n - 1));
 
@@ -327,7 +334,7 @@ std::vector<Frame::TabSlot> Frame::TabSlots() const {
     TextRenderer& tr = App::Get().Text();
     for (int i = 0; i < n; ++i) {
         const Frame* f = members[i];
-        const int text = tr.TextWidth(m_fontTitle, f->DisplayTitle());
+        const int text = tr.TextWidth(m_fontTitle, f->TitleLine(), TitleSpacingPx());
         want[i] = Clamp(2 * pad + text + (f->TitleIcon() ? iconW : 0), P(48), maxW);
     }
     // Share the room: narrow tabs keep their width, the others split what is left.
@@ -456,7 +463,8 @@ void Frame::ApplySettings(const FrameSettings& s) {
     m_s.id = old.id;
     m_s.rect = old.rect;
     m_s.collapsed = old.collapsed;
-    if (m_s.folder != old.folder || m_s.kind != old.kind || m_s.store != old.store || m_s.moreFolders != old.moreFolders) {
+    if (m_s.folder != old.folder || m_s.kind != old.kind || m_s.store != old.store || m_s.moreFolders != old.moreFolders ||
+        m_s.offFolders != old.offFolders) {
         UpdateMetrics();
         ClearTextCaches();
         InitFolder();
@@ -467,13 +475,20 @@ void Frame::ApplySettings(const FrameSettings& s) {
                          m_s.labelFont != old.labelFont || m_s.labelSize != old.labelSize ||
                          m_s.labelLines != old.labelLines || m_s.titleFont != old.titleFont ||
                          m_s.titleSize != old.titleSize || m_s.titleBold != old.titleBold ||
-                         m_s.titleMode != old.titleMode || m_s.radius != old.radius;
+                         m_s.titleMode != old.titleMode || m_s.radius != old.radius || m_s.titleItalic != old.titleItalic ||
+                         m_s.titleBar != old.titleBar || m_s.titleSpacing != old.titleSpacing;
     if (metrics) {
         UpdateMetrics();
         ClearTextCaches();
     }
     if (m_s.view != old.view || m_s.iconSize != old.iconSize || m_s.thumbnails != old.thumbnails) ResetIcons();
-    if (m_s.sort != old.sort || m_s.sortDesc != old.sortDesc || m_s.foldersFirst != old.foldersFirst) SortItems();
+    if (m_s.sort != old.sort || m_s.sortDesc != old.sortDesc || m_s.foldersFirst != old.foldersFirst ||
+        m_s.groupByFolder != old.groupByFolder)
+        SortItems();
+    if (m_s.titleUpper != old.titleUpper || m_s.titleCount != old.titleCount || m_s.titleIcon != old.titleIcon) {
+        m_titleMaskW = -1;   // (the title is drawn again)
+        m_tabMasks.clear();
+    }
     if (m_s.showHidden != old.showHidden || m_s.showExtensions != old.showExtensions || m_s.showOnly != old.showOnly ||
         m_s.hidePatterns != old.hidePatterns || m_s.hideOlderDays != old.hideOlderDays || m_s.minSizeMB != old.minSizeMB ||
         m_s.filesOnly != old.filesOnly)
@@ -593,16 +608,18 @@ void Frame::InitFolder() {
         m_state = State::NeedsFolder;
         return;
     }
-    std::wstring shown = m_s.folder;
+    const std::vector<std::wstring> on = ShownFolders();
+    std::wstring shown = on.empty() ? m_s.folder : on.front();
     m_library = false;
     m_sourceMasks.clear();
-    if (HasSeveralFolders()) {   // several folders: a Windows library of them shows their items side by side
+    m_groupMasks.clear();
+    if (on.size() >= 2) {   // several folders: a Windows library of them shows their items side by side
         const std::wstring lib = LibraryFile();
-        if (shell::WriteLibrary(lib, AllFolders())) {
+        if (shell::WriteLibrary(lib, on)) {
             shown = lib;
             m_library = true;
         } else {
-            Log(L"frame %d: no library of its folders could be made - it shows %s only", m_s.id, m_s.folder.c_str());
+            Log(L"frame %d: no library of its folders could be made - it shows %s only", m_s.id, shown.c_str());
         }
     }
     PidlPtr p = shell::ParseName(shown);
@@ -625,10 +642,47 @@ std::vector<std::wstring> Frame::AllFolders() const {
     return v;
 }
 
+std::vector<std::wstring> Frame::ShownFolders() const {
+    std::vector<std::wstring> v;
+    for (const auto& f : AllFolders())
+        if (std::none_of(m_s.offFolders.begin(), m_s.offFolders.end(), [&](const std::wstring& o) { return fileops::SamePath(o, f); }))
+            v.push_back(f);
+    if (v.empty()) v = AllFolders();   // (never none: all of them then)
+    return v;
+}
+
 std::wstring Frame::LibraryFile() const { return Config::Directory() + L"\\libraries\\Frame" + std::to_wstring(m_s.id) + L".library-ms"; }
 
+int Frame::TitleSpacingPx() const { return m_s.titleSpacing <= 0 ? 0 : Px(m_s.titleSpacing == 1 ? 1 : 2, m_dpi); }
+
+ImagePtr Frame::TitleIcon() const {
+    if (m_s.titleIcon == L"-") return nullptr;           // no icon
+    if (m_s.titleIcon.empty()) return m_titleIcon;      // the folder's own icon
+    const int size = std::max(Px(14, m_dpi), std::min(m_titleLineH + Px(2, m_dpi), Px(24, m_dpi)));
+    const COLORREF color = TitleTextRgb();
+    const std::wstring key = m_s.titleIcon + L"|" + std::to_wstring(size) + L"|" + std::to_wstring(color);
+    if (key != m_titleEmojiKey) {   // an emoji or symbol: drawn when it (or its size / color) changes
+        m_titleEmoji = emoji::Render(m_s.titleIcon, size, color);
+        m_titleEmojiKey = key;
+    }
+    return m_titleEmoji ? m_titleEmoji : m_titleIcon;
+}
+
+std::wstring Frame::TitleLine() const {
+    std::wstring t = TitleText();
+    // (also while a refresh runs: the count does not blink)
+    if (m_s.titleCount && m_state == State::Normal) t += L"  ·  " + std::to_wstring(m_items.size());
+    if (m_s.titleUpper && !t.empty()) {
+        std::wstring up(t.size() * 2 + 8, L'\0');
+        const int n = LCMapStringEx(LOCALE_NAME_USER_DEFAULT, LCMAP_UPPERCASE | LCMAP_LINGUISTIC_CASING, t.c_str(), (int)t.size(), up.data(),
+                                    (int)up.size(), nullptr, nullptr, 0);
+        if (n > 0) t.assign(up.c_str(), (size_t)n);
+    }
+    return t;
+}
+
 std::wstring Frame::SeveralTitle() const {
-    const std::vector<std::wstring> all = AllFolders();
+    const std::vector<std::wstring> all = ShownFolders();
     auto nameOf = [](const std::wstring& path) {
         PidlPtr p = shell::ParseName(path);
         std::wstring n = p ? shell::NameOf(p.get(), SIGDN_NORMALDISPLAY) : std::wstring();
@@ -778,7 +832,7 @@ void Frame::RegisterNotify() {
         watched.push_back(shell::ParseName(KnownFolderPath(FOLDERID_Desktop)));
         watched.push_back(shell::ParseName(KnownFolderPath(FOLDERID_PublicDesktop)));
     } else if (m_library && m_history.empty()) {    // a library of several folders: each of them
-        for (const auto& f : AllFolders()) watched.push_back(shell::ParseName(f));
+        for (const auto& f : ShownFolders()) watched.push_back(shell::ParseName(f));
     }
     for (const auto& w : watched)
         if (w) e.push_back(SHChangeNotifyEntry{w.get(), FALSE});
@@ -1003,6 +1057,11 @@ void Frame::SortItems() {
         if (c == 0) c = StrCmpLogicalW(a->name.c_str(), b->name.c_str());
         return desc ? c > 0 : c < 0;
     });
+    if (GroupsShown())   // by folder first (in the frame's order), then as sorted
+        std::stable_sort(m_items.begin(), m_items.end(), [this](const std::unique_ptr<Item>& a, const std::unique_ptr<Item>& b) {
+            const unsigned sa = (unsigned)SourceIndex(*a), sb = (unsigned)SourceIndex(*b);   // (-1 = unknown: last)
+            return sa < sb;
+        });
     RebuildUidMap();
 }
 
@@ -1529,7 +1588,7 @@ void Frame::UpdateMetrics() {
     const FontInfo& lf = app.GetFont(m_s.labelFont, labelH, FW_NORMAL);
     const FontInfo& lb = app.GetFont(m_s.labelFont, labelH, FW_SEMIBOLD);
     const int titleH = m_s.titleSize > 0 ? -MulDiv(m_s.titleSize, (int)m_dpi, 72) : labelH;
-    const FontInfo& tf = app.GetFont(m_s.titleFont, titleH, m_s.titleBold ? FW_SEMIBOLD : FW_NORMAL);
+    const FontInfo& tf = app.GetFont(m_s.titleFont, titleH, m_s.titleBold ? FW_SEMIBOLD : FW_NORMAL, m_s.titleItalic);
     m_fontLabel = lf.font;
     m_fontLabelBold = lb.font;
     m_fontTitle = tf.font;
@@ -1539,7 +1598,10 @@ void Frame::UpdateMetrics() {
     m.lineH = lf.lineH;
     // A tabbed frame always has a title band: its tabs live there (shown on hover with "never").
     const bool titleBand = m_s.titleMode != TitleMode::Never || m_s.collapsed || IsTabbed();
-    m.titleH = titleBand ? std::max(P(28), tf.lineH + P(12)) : 0;
+    // Title bar height: slim / normal / tall.
+    const int barMin = m_s.titleBar == 0 ? P(22) : m_s.titleBar == 2 ? P(36) : P(28);
+    const int barPad = m_s.titleBar == 0 ? P(6) : m_s.titleBar == 2 ? P(20) : P(12);
+    m.titleH = titleBand ? std::max(barMin, tf.lineH + barPad) : 0;
     m.edge = P(6);
     m.radius = P(Clamp(m_s.radius, 0, 20));
     const float sp = m_s.spacing == 0 ? 0.6f : (m_s.spacing == 2 ? 1.45f : 1.0f);
@@ -1586,19 +1648,61 @@ RECT Frame::TargetWindowRect() const {
 
 RECT Frame::ViewRect() const {
     const int W = RcW(m_wr), H = RcH(m_wr);
-    const int top = std::min(H, m_m.titleH + m_m.headerH);
+    const int top = std::min(H, m_m.titleH + m_noteH + m_m.headerH);
     return RECT{1, top, std::max(1, W - 1), std::max(top, H - 1)};
 }
 
 RECT Frame::HeaderRect() const {
     const int W = RcW(m_wr), H = RcH(m_wr);
-    return RECT{1, std::min(H, m_m.titleH), std::max(1, W - 1), std::min(H, m_m.titleH + m_m.headerH)};
+    return RECT{1, std::min(H, m_m.titleH + m_noteH), std::max(1, W - 1), std::min(H, m_m.titleH + m_noteH + m_m.headerH)};
+}
+
+RECT Frame::NoteRect() const {
+    const int W = RcW(m_wr), H = RcH(m_wr);
+    return RECT{1, std::min(H, m_m.titleH), std::max(1, W - 1), std::min(H, m_m.titleH + m_noteH)};
+}
+
+bool Frame::NoteShown() const {
+    return m_s.showNote && !m_s.note.empty() && !IsCollapsedNow() && m_state != State::NeedsFolder;
+}
+
+constexpr int kNoteMaxLines = 4;   // a longer note is cut (the whole note: hover it, or edit it)
+
+void Frame::UpdateNoteHeight() {
+    m_noteH = 0;
+    if (!NoteShown() || !m_hwnd) return;
+    const auto P = [this](int v) { return Px(v, m_dpi); };
+    const int tw = RcW(m_wr) - P(12) - (P(11) + P(10) + P(7));   // (as RenderNote lays it out)
+    if (tw <= P(20)) return;
+    if (m_noteMaskText != m_s.note || m_noteMaskW != tw) {
+        App::Get().Text().Render(m_fontLabel, m_s.note, tw, kNoteMaxLines * m_m.lineH, DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL | DT_LEFT,
+                                 m_noteMask);
+        m_noteMaskText = m_s.note;
+        m_noteMaskW = tw;
+    }
+    m_noteH = std::max(m_m.lineH, m_noteMask.h - 2) + P(12);
+}
+
+void Frame::RenderNote(Canvas& c) {
+    if (m_noteH <= 0) return;
+    const auto P = [this](int v) { return Px(v, m_dpi); };
+    const RECT r = NoteRect();
+    const COLORREF ink = UseDarkText() ? RGB(0, 0, 0) : RGB(255, 255, 255);
+    const bool hot = m_hot.kind == HitKind::Note;
+    c.FillRoundRect(r.left + P(5), r.top + P(3), r.right - P(5), r.bottom - P(3), (float)P(5), Premul(ink, hot ? 36 : 22));
+    const int ms = P(10), mx = r.left + P(11), my = r.top + P(6) + (m_m.lineH - ms) / 2;   // a small yellow note
+    c.FillRoundRect(mx, my, mx + ms, my + ms, (float)P(2), Premul(RGB(255, 214, 90), 240));
+    const int lh = std::max(1, (int)P(1));
+    for (int k = 1; k <= 2; ++k) c.FillRect(mx + P(2), my + k * ms / 3, mx + ms - P(2), my + k * ms / 3 + lh, Premul(RGB(150, 115, 20), 230));
+    if (!m_noteMask.Empty()) c.DrawMask(m_noteMask, mx + ms + P(7) - 1, r.top + P(6) - 1, TextColor(235));
 }
 
 void Frame::Layout() {
+    UpdateNoteHeight();
     const RECT vr = ViewRect();
     const int pad = m_m.pad;
     const int avail = std::max(1, RcW(vr) - 2 * pad);
+    m_groups.clear();
     if (m_state == State::NeedsFolder || m_state == State::Missing) {
         LayoutActions();
         m_contentH = 0;
@@ -1607,7 +1711,9 @@ void Frame::Layout() {
     }
     m_actions.clear();
     const int n = (int)m_items.size();
-    if (m_m.grid) {
+    if (GroupsShown() && n > 0) {
+        LayoutGroups(avail);
+    } else if (m_m.grid) {
         m_cols = std::max(1, avail / m_m.cellW);
         const int cw = avail / m_cols;
         for (int i = 0; i < n; ++i) {
@@ -1674,6 +1780,105 @@ void Frame::LayoutActions() {
     if (!row.empty()) flush();
 }
 
+bool Frame::GroupsShown() const { return m_s.groupByFolder && m_library && m_history.empty(); }
+
+int Frame::SourceIndex(Item& it) const {
+    if (it.source == -2) it.source = SourceOf(it);
+    return it.source;
+}
+
+void Frame::LayoutGroups(int avail) {
+    // A header over each folder's items; every group starts a new row.
+    const auto P = [this](int v) { return Px(v, m_dpi); };
+    const int pad = m_m.pad, n = (int)m_items.size();
+    const int headerH = m_m.lineH + P(10), groupGap = P(6);
+    const bool grid = m_m.grid;
+    m_cols = grid ? std::max(1, avail / m_m.cellW) : 1;
+    const int cw = grid ? avail / m_cols : avail;
+    const int rowH = grid ? m_m.cellH : m_m.rowH;
+    int y = pad;
+    for (int i = 0; i < n;) {
+        const int src = SourceIndex(*m_items[i]);
+        int j = i;
+        while (j < n && SourceIndex(*m_items[j]) == src) ++j;
+        FolderGroup g;
+        g.source = src;
+        g.first = i;
+        g.count = j - i;
+        g.rc = RECT{pad, y, pad + avail, y + headerH};
+        m_groups.push_back(g);
+        y += headerH;
+        for (int k = i; k < j; ++k) {
+            const int col = grid ? (k - i) % m_cols : 0, row = grid ? (k - i) / m_cols : k - i;
+            m_items[k]->rc = RECT{pad + col * cw, y + row * rowH, pad + (col + 1) * cw, y + (row + 1) * rowH};
+        }
+        y += (grid ? (g.count + m_cols - 1) / m_cols : g.count) * rowH + groupGap;
+        i = j;
+    }
+    m_contentH = y - groupGap + pad;
+}
+
+void Frame::RenderGroups(Canvas& c, const RECT& vr) {
+    static const COLORREF kColors[] = {RGB(0, 120, 212), RGB(202, 80, 16), RGB(16, 124, 16), RGB(136, 23, 152),
+                                       RGB(0, 140, 170), RGB(194, 57, 140), RGB(100, 100, 100), RGB(164, 38, 44)};
+    const auto P = [this](int v) { return Px(v, m_dpi); };
+    const std::vector<std::wstring> all = AllFolders();
+    for (const FolderGroup& g : m_groups) {
+        RECT r = g.rc;
+        OffsetRect(&r, vr.left, vr.top - m_scroll);
+        if (r.bottom < vr.top || r.top > vr.bottom) continue;
+        const int cy = (r.top + r.bottom) / 2;
+        const int dot = P(8);
+        if (g.source >= 0) c.FillRoundRect(r.left + P(4), cy - dot / 2, r.left + P(4) + dot, cy + dot / 2, (float)P(2),
+                                           Premul(kColors[g.source % ARRAYSIZE(kColors)], 255));
+        std::wstring name = g.source >= 0 && g.source < (int)all.size() ? fileops::FileNameOf(all[g.source]) : std::wstring(L"Other");
+        if (name.empty() && g.source >= 0 && g.source < (int)all.size()) name = all[g.source];
+        const std::wstring text = name + L"  ·  " + std::to_wstring(g.count);
+        Mask& m = m_groupMasks[text];
+        if (m.Empty()) App::Get().Text().Render(m_fontLabelBold, text, std::max(1, (int)RcW(r) - P(24)), 0,
+                                                DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_LEFT, m);
+        const int tx = r.left + P(4) + dot + P(7);
+        c.DrawMask(m, tx - 1, cy - (m.h - 2) / 2 - 1, TextColor(235));
+        const int lineX = tx + std::max(0, m.w - 2) + P(10);
+        if (lineX < r.right - P(4)) c.FillRect(lineX, cy, r.right - P(4), cy + std::max(1, (int)P(1)), TextColor(60));
+    }
+}
+
+int Frame::NavigateGrouped(int cur, UINT vk) const {
+    // Up / down: the nearest item in the row above / below (by position), across group headers.
+    const int n = (int)m_items.size();
+    if (cur < 0 || cur >= n) return 0;
+    const RECT& a = m_items[cur]->rc;
+    const int ax = (a.left + a.right) / 2;
+    if (vk == VK_PRIOR || vk == VK_NEXT) {   // a page: the item nearest to one view height away
+        const int dy = RcH(ViewRect()) * (vk == VK_PRIOR ? -1 : 1);
+        const int ty = (a.top + a.bottom) / 2 + dy;
+        int best = cur, bestD = INT_MAX;
+        for (int i = 0; i < n; ++i) {
+            const RECT& r = m_items[i]->rc;
+            const int d = std::abs((r.top + r.bottom) / 2 - ty) * 4 + std::abs((r.left + r.right) / 2 - ax);
+            if (d < bestD) { bestD = d; best = i; }
+        }
+        return best;
+    }
+    const bool up = vk == VK_UP;
+    int rowY = -1;   // the nearest row in that direction
+    for (int i = 0; i < n; ++i) {
+        const int t = m_items[i]->rc.top;
+        if (up ? t < a.top : t > a.top)
+            if (rowY < 0 || (up ? t > rowY : t < rowY)) rowY = t;
+    }
+    if (rowY < 0) return cur;
+    int best = cur, bestD = INT_MAX;
+    for (int i = 0; i < n; ++i) {
+        const RECT& r = m_items[i]->rc;
+        if (r.top != rowY) continue;
+        const int d = std::abs((r.left + r.right) / 2 - ax);
+        if (d < bestD) { bestD = d; best = i; }
+    }
+    return best;
+}
+
 int Frame::MaxScroll() const {
     const int viewH = std::max(0, RcH(ViewRect()));
     return std::max(0, m_contentH - viewH);
@@ -1696,7 +1901,10 @@ void Frame::EnsureVisible(int index) {
     const RECT& rc = m_items[index]->rc;
     const int viewH = RcH(ViewRect());
     int target = m_scrollTarget;
-    if (rc.top - m_m.pad < target) target = rc.top - m_m.pad;
+    int top = rc.top;
+    for (const FolderGroup& g : m_groups)   // (grouped: the first row of a group comes with its header)
+        if (index >= g.first && index < g.first + g.count && rc.top - g.rc.bottom < Px(4, m_dpi)) top = g.rc.top;
+    if (top - m_m.pad < target) target = top - m_m.pad;
     else if (rc.bottom + m_m.pad > target + viewH) target = rc.bottom + m_m.pad - viewH;
     ScrollTo(target, true);
 }
@@ -1856,6 +2064,7 @@ RECT Frame::ButtonRect(HitKind kind) const {
     case HitKind::BtnClose: return RECT{W - m - s, y, W - m, y + s};
     case HitKind::BtnCollapse: return RECT{W - m - 2 * s - g, y, W - m - s - g, y + s};
     case HitKind::BtnMenu: return RECT{W - m - 3 * s - 2 * g, y, W - m - 2 * s - 2 * g, y + s};
+    case HitKind::BtnPanel: return RECT{W - m - 4 * s - 3 * g, y, W - m - 3 * s - 3 * g, y + s};
     default: return RECT{};
     }
 }
@@ -1906,7 +2115,10 @@ void Frame::Render() {
         const COLORREF ink = UseDarkText() ? RGB(0, 0, 0) : RGB(255, 255, 255);
         c.FillRoundRect((W - gw) / 2, gy, (W + gw) / 2, gy + gh, gh / 2.f, Premul(ink, m_hot.kind == HitKind::Title ? 150 : 90));
     }
-    if (!IsCollapsedNow() && H > th) RenderContent(c);
+    if (!IsCollapsedNow() && H > th) {
+        RenderNote(c);
+        RenderContent(c);
+    }
 
     POINT dst{m_wr.left, m_wr.top};
     SIZE sz{W, H};
@@ -1934,6 +2146,9 @@ void Frame::RenderTitle(Canvas& c) {
     const bool buttons = m_mouseInside || m_menuOpen;
     if (buttons) {
         const RECT bc = ButtonRect(HitKind::BtnCollapse), bm = ButtonRect(HitKind::BtnMenu), bx = ButtonRect(HitKind::BtnClose);
+        const RECT bp = ButtonRect(HitKind::BtnPanel);
+        if (m_hot.kind == HitKind::BtnPanel) c.FillRoundRect(bp.left, bp.top, bp.right, bp.bottom, br, Premul(ink, m_mode == Mode::Button ? 70 : 42));
+        DrawGlyph(c, Glyph::Panel, bp, fg);
         if (m_hot.kind == HitKind::BtnCollapse) c.FillRoundRect(bc.left, bc.top, bc.right, bc.bottom, br, Premul(ink, m_mode == Mode::Button ? 70 : 42));
         if (m_hot.kind == HitKind::BtnMenu || m_menuOpen) c.FillRoundRect(bm.left, bm.top, bm.right, bm.bottom, br, Premul(ink, m_menuOpen ? 70 : 42));
         const bool closeHot = m_hot.kind == HitKind::BtnClose;
@@ -1950,24 +2165,25 @@ void Frame::RenderTitle(Canvas& c) {
 
     // Title: folder icon + text, kept clear of the buttons; aligned left / center / right.
     const int left = canBack ? ButtonRect(HitKind::BtnBack).right + P(4) : P(10);
-    const int right = buttons ? ButtonRect(HitKind::BtnMenu).left - P(4) : W - P(10);
+    const int right = buttons ? ButtonRect(HitKind::BtnPanel).left - P(4) : W - P(10);
     const bool centered = m_s.titleAlign == TitleAlign::Center;
     const int margin = std::max(left, W - right);
     const int maxW = centered ? W - 2 * margin : right - left;
-    const int iconW = m_titleIcon ? m_titleIcon->w + P(6) : 0;
+    const ImagePtr icon = TitleIcon();
+    const int iconW = icon ? icon->w + P(6) : 0;
     const int textMax = maxW - iconW;
     if (textMax > P(12)) {
-        const std::wstring text = TitleText();
+        const std::wstring text = TitleLine();
         if (m_titleMaskText != text || m_titleMaskW != textMax) {
-            App::Get().Text().Render(m_fontTitle, text, textMax, 0,
-                                     DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_LEFT, m_titleMask);
+            App::Get().Text().Render(m_fontTitle, text, textMax, 0, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_LEFT, m_titleMask,
+                                     TitleSpacingPx());
             m_titleMaskText = text;
             m_titleMaskW = textMax;
         }
         const int textW = std::max(0, m_titleMask.w - 2);
         const int x = centered ? (W - (iconW + textW)) / 2
                     : (m_s.titleAlign == TitleAlign::Left ? left : right - (iconW + textW));
-        if (m_titleIcon) c.DrawImage(*m_titleIcon, x, (th - m_titleIcon->h) / 2);
+        if (icon) c.DrawImage(*icon, x, (th - icon->h) / 2);
         const int ty = (th - (m_titleMask.h - 2)) / 2;
         c.DrawMask(m_titleMask, x + iconW - 1, ty - 1, fg);
     }
@@ -1989,8 +2205,8 @@ void Frame::RenderTabs(Canvas& c, uint32_t fg, COLORREF ink) {
     // give the room to the names (all alike).
     bool icons = true;
     for (const TabSlot& s : slots) {
-        const ImagePtr& icon = s.frame->TitleIcon();
-        if (icon && App::Get().Text().TextWidth(m_fontTitle, s.frame->DisplayTitle()) + icon->w + iconGap > RcW(s.rc) - 2 * pad)
+        const ImagePtr icon = s.frame->TitleIcon();
+        if (icon && App::Get().Text().TextWidth(m_fontTitle, s.frame->TitleLine(), TitleSpacingPx()) + icon->w + iconGap > RcW(s.rc) - 2 * pad)
             icons = false;
     }
 
@@ -2012,9 +2228,9 @@ void Frame::RenderTabs(Canvas& c, uint32_t fg, COLORREF ink) {
         const bool strong = s.active || lifted || drop;
         int x = rc.left + pad;
         const int avail = rc.right - pad - x;
-        const ImagePtr& icon = s.frame->TitleIcon();
+        const ImagePtr icon = s.frame->TitleIcon();
         const int iconW = icon ? icon->w + iconGap : 0;
-        const std::wstring title = s.frame->DisplayTitle();
+        const std::wstring title = s.frame->TitleLine();
         const bool showIcon = icon && (icons || (avail < P(34) && avail >= icon->w));   // (too narrow for text: icon)
         const int textW = avail - (showIcon ? iconW : 0);
         if (showIcon) {
@@ -2030,7 +2246,8 @@ void Frame::RenderTabs(Canvas& c, uint32_t fg, COLORREF ink) {
                 tm.id = s.id;
                 tm.text = title;
                 tm.width = textW;
-                App::Get().Text().Render(m_fontTitle, title, textW, 0, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_LEFT, tm.mask);
+                App::Get().Text().Render(m_fontTitle, title, textW, 0, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_LEFT, tm.mask,
+                                         TitleSpacingPx());
             }
             const int ty = (rc.top + rc.bottom - (tm.mask.h - 2)) / 2;
             c.DrawMask(tm.mask, x - 1, ty - 1, strong ? fg : Premul(text, 165));
@@ -2273,12 +2490,21 @@ void Frame::RenderContent(Canvas& c) {
         return;
     }
 
-    const int rowH = m_m.grid ? m_m.cellH : m_m.rowH;
-    const int first = std::max(0, (m_scroll - m_m.pad) / rowH) * m_cols;
-    const int last = std::min((int)m_items.size(), ((m_scroll + RcH(vr) - m_m.pad) / rowH + 1) * m_cols);
-    for (int i = first; i < last; ++i) {
-        Item& it = *m_items[i];
-        RenderItem(c, it, i, vr.left + it.rc.left, vr.top + it.rc.top - m_scroll);
+    if (!m_groups.empty()) {   // grouped by folder: headers, and the items that can be seen
+        RenderGroups(c, vr);
+        for (int i = 0; i < (int)m_items.size(); ++i) {
+            Item& it = *m_items[i];
+            if (it.rc.bottom < m_scroll || it.rc.top > m_scroll + RcH(vr)) continue;
+            RenderItem(c, it, i, vr.left + it.rc.left, vr.top + it.rc.top - m_scroll);
+        }
+    } else {
+        const int rowH = m_m.grid ? m_m.cellH : m_m.rowH;
+        const int first = std::max(0, (m_scroll - m_m.pad) / rowH) * m_cols;
+        const int last = std::min((int)m_items.size(), ((m_scroll + RcH(vr) - m_m.pad) / rowH + 1) * m_cols);
+        for (int i = first; i < last; ++i) {
+            Item& it = *m_items[i];
+            RenderItem(c, it, i, vr.left + it.rc.left, vr.top + it.rc.top - m_scroll);
+        }
     }
 
     if (m_mode == Mode::Marquee) {
@@ -2330,6 +2556,13 @@ int Frame::ItemAt(POINT pt) const {
     const RECT vr = ViewRect();
     if (!PtInRect(&vr, pt) || m_items.empty()) return -1;
     const int cx = pt.x - vr.left, cy = pt.y - vr.top + m_scroll;
+    if (!m_groups.empty()) {   // (grouped: rows do not line up with the item numbers)
+        for (int i = 0; i < (int)m_items.size(); ++i) {
+            const RECT& rc = m_items[i]->rc;
+            if (cx >= rc.left && cx < rc.right && cy >= rc.top && cy < rc.bottom) return i;
+        }
+        return -1;
+    }
     const int rowH = m_m.grid ? m_m.cellH : m_m.rowH;
     if (cy < m_m.pad || cx < m_m.pad) return -1;
     const int row = (cy - m_m.pad) / rowH;
@@ -2380,6 +2613,7 @@ Frame::Hit Frame::HitTest(POINT pt) const {
             if (in(HitKind::BtnClose)) { h.kind = HitKind::BtnClose; return h; }
             if (in(HitKind::BtnCollapse)) { h.kind = HitKind::BtnCollapse; return h; }
             if (in(HitKind::BtnMenu)) { h.kind = HitKind::BtnMenu; return h; }
+            if (in(HitKind::BtnPanel)) { h.kind = HitKind::BtnPanel; return h; }
         }
         if (IsTabbed()) {
             const std::vector<TabSlot> slots = TabSlots();
@@ -2390,6 +2624,10 @@ Frame::Hit Frame::HitTest(POINT pt) const {
         return h;
     }
     if (IsCollapsedNow()) return h;
+    if (m_noteH > 0) {   // the frame's note: a click edits it
+        const RECT nr = NoteRect();
+        if (PtInRect(&nr, pt)) { h.kind = HitKind::Note; return h; }
+    }
 
     if (m_state == State::Normal && m_m.headerH > 0) {
         const RECT hr = HeaderRect();
@@ -2429,6 +2667,7 @@ void Frame::UpdateHot(const Hit& h) {
     m_hot = h;
     if (h.kind == HitKind::Item) SetTimer(m_hwnd, TmrTip, 650, nullptr);
     else if (h.kind == HitKind::Title || h.kind == HitKind::Tab) SetTimer(m_hwnd, TmrTip, 900, nullptr);
+    else if (h.kind == HitKind::BtnPanel || h.kind == HitKind::Note) SetTimer(m_hwnd, TmrTip, 700, nullptr);
     Invalidate();
 }
 
@@ -2499,7 +2738,7 @@ void Frame::OnMouseMove(POINT pt) {
     case Mode::Resizing: {
         RECT r = m_downRect;
         const int e = m_resizeEdge;
-        const int minW = Px(140, m_dpi), minH = m_m.titleH + m_m.headerH + Px(48, m_dpi);
+        const int minW = Px(140, m_dpi), minH = m_m.titleH + m_noteH + m_m.headerH + Px(48, m_dpi);
         if (e == WMSZ_LEFT || e == WMSZ_TOPLEFT || e == WMSZ_BOTTOMLEFT) r.left = std::min(r.left + dx, r.right - minW);
         if (e == WMSZ_RIGHT || e == WMSZ_TOPRIGHT || e == WMSZ_BOTTOMRIGHT) r.right = std::max(r.right + dx, r.left + minW);
         if (e == WMSZ_TOP || e == WMSZ_TOPLEFT || e == WMSZ_TOPRIGHT) r.top = std::min(r.top + dy, r.bottom - minH);
@@ -2599,6 +2838,8 @@ void Frame::OnLButtonDown(POINT pt, WPARAM keys) {
     case HitKind::BtnBack:
     case HitKind::BtnCollapse:
     case HitKind::BtnMenu:
+    case HitKind::BtnPanel:
+    case HitKind::Note:
     case HitKind::BtnClose:
     case HitKind::Action:
     case HitKind::Header:
@@ -2866,7 +3107,12 @@ void Frame::OnKeyDown(WPARAM vk) {
     const int cur = (m_focus >= 0 && m_focus < n) ? m_focus : -1;
     const int perPage = std::max(1, RcH(ViewRect()) / (m_m.grid ? m_m.cellH : m_m.rowH)) * m_cols;
     int next = cur;
+    if (!m_groups.empty() && cur >= 0 && (vk == VK_UP || vk == VK_DOWN || vk == VK_PRIOR || vk == VK_NEXT)) {
+        next = NavigateGrouped(cur, (UINT)vk);
+        vk = 0;   // (done)
+    }
     switch (vk) {
+    case 0: break;
     case VK_LEFT: next = cur < 0 ? 0 : (m_cols > 1 ? cur - 1 : cur); break;
     case VK_RIGHT: next = cur < 0 ? 0 : (m_cols > 1 ? cur + 1 : cur); break;
     case VK_UP: next = cur < 0 ? 0 : cur - m_cols; break;
@@ -3004,7 +3250,13 @@ void Frame::OnTimer(UINT_PTR id) {
                                                    : L"\nClick to show this tab. Shift+drag to move it or pull it out."));
         } else if (m_hot.kind == HitKind::Title && IsItemsView()) {
             ShowTip(TipText() + L"\nDrag icons here from the desktop, or drag them out to put them back.");
-        } else if (m_hot.kind == HitKind::Title && !m_curPath.empty()) ShowTip(m_curPath);
+        } else if (m_hot.kind == HitKind::Title && !m_curPath.empty()) {
+            ShowTip(TipText());
+        } else if (m_hot.kind == HitKind::BtnPanel) {
+            ShowTip(L"Frame settings: title, folders, note");
+        } else if (m_hot.kind == HitKind::Note) {
+            ShowTip(m_s.note + L"\n\nClick to edit the note");
+        }
         break;
     case TmrPrune:
         KillTimer(m_hwnd, TmrPrune);
@@ -3060,6 +3312,14 @@ void Frame::HandleButton(const Hit& h) {
         ShowContextMenu(p, false);
         break;
     }
+    case HitKind::BtnPanel: {   // this frame's settings, in a panel under the button
+        const RECT b = ButtonRect(HitKind::BtnPanel);
+        POINT p{b.right, b.bottom};
+        ClientToScreen(m_hwnd, &p);
+        SettingsWindow::ShowPanel(m_s.id, p);
+        break;
+    }
+    case HitKind::Note: BeginNoteEdit(); break;
     case HitKind::Action:
         if (h.index >= 0 && h.index < (int)m_actions.size()) DoAction(m_actions[h.index].id);
         break;
@@ -3374,7 +3634,26 @@ void Frame::BuildFrameMenu(HMENU menu, ComPtr<IContextMenu>& cm, std::vector<HBI
     else {
         AppendMenuW(menu, MF_STRING, IdChangeFolder, L"C&hange folder…");
         AppendMenuW(menu, MF_STRING | (m_state == State::NeedsFolder ? MF_GRAYED : 0), IdAlsoFolder, L"Show another &folder here too…");
+        if (HasSeveralFolders()) {   // turn its folders on and off (they stay in the list; nothing in them changes)
+            HMENU folders = CreatePopupMenu();
+            const std::vector<std::wstring> all = AllFolders(), on = ShownFolders();
+            for (size_t i = 0; i < all.size() && IdFolderOnFirst + i <= IdFolderOnLast; ++i) {
+                std::wstring text;   // (an "&" in a path is shown as it is)
+                for (wchar_t ch : all[i]) {
+                    if (ch == L'&') text += L'&';
+                    text += ch;
+                }
+                const bool isOn = std::any_of(on.begin(), on.end(), [&](const std::wstring& f) { return fileops::SamePath(f, all[i]); });
+                AppendMenuW(folders, MF_STRING | (isOn ? MF_CHECKED : 0), IdFolderOnFirst + (UINT)i, text.c_str());
+            }
+            AppendMenuW(folders, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(folders, MF_STRING | (m_s.groupByFolder ? MF_CHECKED : 0) | (on.size() < 2 ? MF_GRAYED : 0), IdGroupByFolder,
+                        L"&Group by folder");
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(folders), L"Folders in this frame");
+        }
     }
+    AppendMenuW(menu, MF_STRING | (m_state == State::NeedsFolder ? MF_GRAYED : 0), IdFrameNote,
+                m_s.note.empty() ? L"Add a note to this frame…" : L"Edit the frame's note…");
     AppendMenuW(menu, MF_STRING, IdSettings, L"Frame se&ttings…");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
@@ -3417,6 +3696,25 @@ void Frame::HandleMenuCommand(UINT cmd, IContextMenu* cm, POINT pt, bool itemMen
     }
     if (cmd >= IdSmartFirst && cmd < IdSmartFirst + (UINT)App::SmartCount) {
         app.NewSmartFrame((int)(cmd - IdSmartFirst));
+        return;
+    }
+    if (cmd >= IdFolderOnFirst && cmd <= IdFolderOnLast) {
+        const int i = (int)(cmd - IdFolderOnFirst);
+        const std::vector<std::wstring> all = AllFolders(), on = ShownFolders();
+        if (i < (int)all.size()) {
+            const bool shown = std::any_of(on.begin(), on.end(), [&](const std::wstring& f) { return fileops::SamePath(f, all[i]); });
+            app.SetFolderShown(this, i, !shown);
+        }
+        return;
+    }
+    if (cmd == IdGroupByFolder) {
+        const bool on = !m_s.groupByFolder;
+        app.UpdateFrames(m_s.id, [on](FrameSettings& s) { s.groupByFolder = on; });
+        app.SaveSoon();
+        return;
+    }
+    if (cmd == IdFrameNote) {
+        BeginNoteEdit();
         return;
     }
     if (cmd == IdAlsoFolder) {   // several folders in this frame
@@ -3627,19 +3925,63 @@ void Frame::BeginRename(int index, bool note) {
     SendMessageW(m_renameEdit, EM_SETSEL, 0, selEnd);
 }
 
+void Frame::BeginNoteEdit() {
+    if (!m_hwnd || IsCollapsedNow() || m_state == State::NeedsFolder) return;
+    EndRename(false);
+    HideTip();
+    const auto P = [this](int v) { return Px(v, m_dpi); };
+    const int W = RcW(m_wr);
+    const int h = std::max(m_noteH, kNoteMaxLines * m_m.lineH + P(12));
+    RECT er{P(6), m_m.titleH + P(2), std::max((int)P(126), W - P(6)), m_m.titleH + P(2) + h};
+    MapWindowPoints(m_hwnd, nullptr, reinterpret_cast<POINT*>(&er), 2);
+    LOGFONTW lf{};
+    if (!m_fontLabel || !GetObjectW(m_fontLabel, sizeof(lf), &lf)) {
+        lf.lfHeight = -MulDiv(9, (int)m_dpi, 72);
+        wcscpy_s(lf.lfFaceName, L"Segoe UI");
+    }
+    lf.lfQuality = DEFAULT_QUALITY;
+    m_renameFont = CreateFontIndirectW(&lf);
+    std::wstring text;   // (the edit wants CR LF line breaks)
+    for (wchar_t ch : m_s.note) {
+        if (ch == L'\n') text += L'\r';
+        text += ch;
+    }
+    m_renameOriginal = m_s.note;
+    m_renameEdit = CreateWindowExW(WS_EX_TOOLWINDOW, L"EDIT", text.c_str(),
+                                   WS_POPUP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL, er.left, er.top,
+                                   RcW(er), RcH(er), m_hwnd, nullptr, App::Get().Inst(), nullptr);
+    if (!m_renameEdit) {
+        if (m_renameFont) { DeleteObject(m_renameFont); m_renameFont = nullptr; }
+        return;
+    }
+    SendMessageW(m_renameEdit, WM_SETFONT, reinterpret_cast<WPARAM>(m_renameFont), FALSE);
+    m_renameUid = 0;
+    m_renameTitle = false;
+    m_renameNote = false;
+    m_renameFrameNote = true;
+    ++m_renameSession;
+    SetWindowSubclass(m_renameEdit, &Frame::RenameEditProc, 1, reinterpret_cast<DWORD_PTR>(this));
+    ShowWindow(m_renameEdit, SW_SHOW);
+    SetForegroundWindow(m_renameEdit);
+    SetFocus(m_renameEdit);
+    SendMessageW(m_renameEdit, EM_SETSEL, (WPARAM)text.size(), (LPARAM)text.size());
+}
+
 LRESULT CALLBACK Frame::RenameEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
     Frame* self = reinterpret_cast<Frame*>(ref);
     switch (msg) {
     case WM_GETDLGCODE:
         return DefSubclassProc(hwnd, msg, wp, lp) | DLGC_WANTALLKEYS;
     case WM_KEYDOWN:
+        if (wp == VK_RETURN && self->m_renameFrameNote && GetKeyState(VK_CONTROL) >= 0) break;   // a new line (Ctrl+Enter saves)
         if (wp == VK_RETURN || wp == VK_ESCAPE) {
             if (self->m_hwnd) PostMessageW(self->m_hwnd, WM_DF_RENAMEDONE, wp == VK_RETURN ? 1 : 0, self->m_renameSession);
             return 0;
         }
         break;
     case WM_CHAR:
-        if (wp == VK_RETURN || wp == VK_ESCAPE) return 0;   // no beep
+        if (self->m_renameFrameNote && (wp == VK_RETURN || wp == L'\n') && GetKeyState(VK_CONTROL) >= 0) break;
+        if (wp == VK_RETURN || wp == VK_ESCAPE || wp == L'\n') return 0;   // no beep
         break;
     case WM_KILLFOCUS:
         if (self->m_hwnd) PostMessageW(self->m_hwnd, WM_DF_RENAMEDONE, 1, self->m_renameSession);
@@ -3725,6 +4067,26 @@ void Frame::EndRename(bool commit) {
     if (hadFocus && m_hwnd) SetFocus(m_hwnd);
     const uint32_t uid = m_renameUid;
     m_renameUid = 0;
+    if (m_renameFrameNote) {   // the frame's own note (several lines; "" removes it)
+        m_renameFrameNote = false;
+        if (commit && m_hwnd) {
+            std::wstring note;
+            for (wchar_t ch : text)
+                if (ch != L'\r') note += ch;
+            while (!note.empty() && iswspace(note.back())) note.pop_back();
+            if (note != m_s.note) {
+                m_s.note = note;
+                if (!note.empty()) m_s.showNote = true;   // (written: shown)
+                App::Get().SaveSoon();
+                SettingsWindow::OnFramesChanged();
+            }
+        }
+        if (m_hwnd) {
+            Layout();
+            Invalidate();
+        }
+        return;
+    }
     if (m_renameNote) {    // an item's note ("" removes it)
         m_renameNote = false;
         if (commit && m_hwnd && text != m_renameOriginal) App::Get().SetLabelNote(m_notePath, text);

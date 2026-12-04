@@ -41,6 +41,10 @@ struct FrameSettings {
     std::wstring rules;                  // DesktopItems: sorting rules, e.g. "*.pdf; Invoice*" (see rules.h)
     int ruleOrder = 0;                   // which frame's rules are checked first (1, 2, ...); 0 = after those, in frame order
     std::wstring title;                  // custom title; empty = folder name
+    std::wstring titleIcon;              // "" = the folder's own icon, "-" = no icon, else an emoji / symbol ("⭐")
+    std::wstring note;                   // the frame's note (lines separated by \n); shown under the title bar
+    bool showNote = true;
+    std::vector<std::wstring> offFolders;   // Folder frames: folders that are turned off (still listed, not shown)
     RECT rect{};                         // expanded window rect, physical screen pixels
 
     // Background
@@ -60,6 +64,11 @@ struct FrameSettings {
     COLORREF titleColor = RGB(17, 23, 31);
     bool titleTextAuto = true;
     COLORREF titleTextColor = RGB(255, 255, 255);
+    bool titleCount = false;             // the number of items after the name: "Downloads · 12"
+    bool titleItalic = false;
+    bool titleUpper = false;             // UPPERCASE
+    int titleSpacing = 0;                // letter spacing: 0 normal, 1 wide, 2 wider
+    int titleBar = 1;                    // title bar height: 0 slim, 1 normal, 2 tall
 
     // Icons & labels
     ViewMode view = ViewMode::Large;
@@ -80,6 +89,7 @@ struct FrameSettings {
     bool thumbnails = true;
     bool showExtensions = false;         // false = follow the Windows setting
     bool folderSizes = false;            // Details view: sizes of folders, worked out in the background
+    bool groupByFolder = false;          // several folders: the items in a group per folder, its name over them
 
     // Filters (what the frame shows at its top level; see rules.h for the patterns)
     std::wstring showOnly;               // files whose names match ("*.pdf; *.docx"); folders stay; empty = all
@@ -103,6 +113,8 @@ struct FrameSettings {
 void CopyStyle(const FrameSettings& from, FrameSettings& to);
 // Copies the look that the tabs of one frame share: background, shape and title bar.
 void CopyLook(const FrameSettings& from, FrameSettings& to);
+std::wstring EscapeNote(const std::wstring& note);     // a frame's note as one config.ini line, and back
+std::wstring UnescapeNote(const std::wstring& text);
 // Resets the look/behavior of a frame to defaults (keeps kind, contents, title, position and state).
 void ResetStyle(FrameSettings& s);
 // A frame that has nothing to show yet (drawn on the desktop, folder not picked) is not saved.

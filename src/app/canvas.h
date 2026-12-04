@@ -69,8 +69,9 @@ public:
     // layoutW: available width. maxH: max height (0 = unlimited). fmt: DrawText flags.
     // Centered/right aligned text produces a mask of width layoutW, left aligned text is trimmed
     // to the text extent. The mask includes a 1px transparent border (draw at x-1, y-1).
-    void Render(HFONT font, const std::wstring& text, int layoutW, int maxH, UINT fmt, Mask& out);
-    int TextWidth(HFONT font, const std::wstring& text);
+    // charExtra: extra pixels between letters (letter spacing).
+    void Render(HFONT font, const std::wstring& text, int layoutW, int maxH, UINT fmt, Mask& out, int charExtra = 0);
+    int TextWidth(HFONT font, const std::wstring& text, int charExtra = 0);
     int LineHeight(HFONT font);
 private:
     bool Ensure(int w, int h);

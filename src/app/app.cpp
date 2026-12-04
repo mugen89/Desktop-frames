@@ -346,15 +346,16 @@ LOGFONTW App::IconTitleFont(UINT dpi) const {
     return lf;
 }
 
-const FontInfo& App::GetFont(const std::wstring& face, int heightPx, int weight) {
+const FontInfo& App::GetFont(const std::wstring& face, int heightPx, int weight, bool italic) {
     std::wstring realFace = face;
     if (realFace.empty()) realFace = IconTitleFont(96).lfFaceName;
-    const std::wstring key = realFace + L"|" + std::to_wstring(heightPx) + L"|" + std::to_wstring(weight);
+    const std::wstring key = realFace + L"|" + std::to_wstring(heightPx) + L"|" + std::to_wstring(weight) + (italic ? L"|i" : L"");
     auto it = m_fontCache.find(key);
     if (it != m_fontCache.end()) return it->second;
     LOGFONTW lf{};
     lf.lfHeight = heightPx;
     lf.lfWeight = weight;
+    lf.lfItalic = italic ? TRUE : FALSE;
     lf.lfCharSet = DEFAULT_CHARSET;
     lf.lfQuality = ANTIALIASED_QUALITY;   // grayscale AA: frames composite text themselves
     lf.lfOutPrecision = OUT_TT_PRECIS;
@@ -379,6 +380,7 @@ wchar_t App::GlyphChar(Glyph g) const {
         case Glyph::Close: return 0xE8BB;      // ChromeClose
         case Glyph::SortUp: return 0xE70E;
         case Glyph::SortDown: return 0xE70D;
+        case Glyph::Panel: return 0xE713;      // Settings (gear)
         }
     }
     switch (g) {
@@ -389,6 +391,7 @@ wchar_t App::GlyphChar(Glyph g) const {
     case Glyph::Close: return 0x2715;
     case Glyph::SortUp: return 0x25B4;
     case Glyph::SortDown: return 0x25BE;
+    case Glyph::Panel: return 0x2699;
     }
     return L'?';
 }
@@ -858,12 +861,57 @@ Frame* App::NewSmartFrame(int which, const RECT* where) {
 void App::AddFolderTo(Frame* f, const std::wstring& path) {
     if (!f || path.empty() || f->IsDesktopFrame()) return;
     const FrameSettings& s = f->Settings();
-    if (fileops::SamePath(s.folder, path)) return;
-    for (const auto& m : s.moreFolders)
-        if (fileops::SamePath(m, path)) return;
+    const std::vector<std::wstring> all = f->AllFolders();
+    for (size_t i = 0; i < all.size(); ++i)
+        if (fileops::SamePath(all[i], path)) {   // already in its list: turned on, if it was off
+            SetFolderShown(f, (int)i, true);
+            return;
+        }
+    (void)s;
     UpdateFrames(f->Id(), [&](FrameSettings& x) { x.moreFolders.push_back(path); });
     Log(L"frame %d: also shows %s", f->Id(), path.c_str());
     SaveSoon();
+    OnFramesChanged();   // (Settings → Folder lists it)
+}
+
+void App::RemoveFolderFrom(Frame* f, int index) {
+    if (!f || f->IsDesktopFrame()) return;
+    const FrameSettings& s = f->Settings();
+    if (s.moreFolders.empty() || index < 0 || index > (int)s.moreFolders.size()) return;
+    const std::wstring gone = index == 0 ? s.folder : s.moreFolders[(size_t)index - 1];
+    UpdateFrames(f->Id(), [index, gone](FrameSettings& x) {
+        if (index == 0) {
+            x.folder = x.moreFolders.front();
+            x.moreFolders.erase(x.moreFolders.begin());
+        } else {
+            x.moreFolders.erase(x.moreFolders.begin() + (index - 1));
+        }
+        x.offFolders.erase(std::remove_if(x.offFolders.begin(), x.offFolders.end(),
+                                          [&](const std::wstring& o) { return fileops::SamePath(o, gone); }),
+                           x.offFolders.end());
+    });
+    Log(L"frame %d: no longer shows %s", f->Id(), gone.c_str());
+    SaveSoon();
+    OnFramesChanged();
+}
+
+bool App::SetFolderShown(Frame* f, int index, bool on) {
+    if (!f || f->IsDesktopFrame()) return false;
+    const std::vector<std::wstring> all = f->AllFolders(), shown = f->ShownFolders();
+    if (index < 0 || index >= (int)all.size()) return false;
+    const std::wstring path = all[(size_t)index];
+    const bool isOn = std::any_of(shown.begin(), shown.end(), [&](const std::wstring& s) { return fileops::SamePath(s, path); });
+    if (isOn == on) return true;
+    if (!on && shown.size() <= 1) return false;   // (one folder stays on)
+    UpdateFrames(f->Id(), [&](FrameSettings& s) {
+        auto& off = s.offFolders;
+        off.erase(std::remove_if(off.begin(), off.end(), [&](const std::wstring& o) { return fileops::SamePath(o, path); }), off.end());
+        if (!on) off.push_back(path);
+    });
+    Log(L"frame %d: %s %s", f->Id(), on ? L"shows" : L"no longer shows (kept in its list)", path.c_str());
+    SaveSoon();
+    OnFramesChanged();
+    return true;
 }
 
 RECT App::DefaultFrameRect() const {

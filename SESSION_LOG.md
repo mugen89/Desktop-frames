@@ -629,3 +629,66 @@ Not verified / notes:
 - Clean-up suggestions use the "opened" time only where Windows keeps it (on many PCs it is off for big drives:
   then created / changed decide).
 - The test configs set `CleanupSuggestions=0` (no suggestion may offer to move real desktop files into a test frame).
+
+### User testing notes (round 10 input)
+
+- *Show another folder here too* works ("cool"), but how is a folder taken out again? (Answered: *Settings → Folder →
+  Remove*; then added to the frame menu, and folders can be turned off and on.)
+- A new button at the top of a frame with settings for that frame: a list of its combined folders to uncheck what
+  should be detached; more ways to customize the title; optional grouping per folder when several folders are
+  combined; optional notes per frame.
+- Asked: title options wanted - *item count*, *own icon or none* (emoji), *text style* (italic, UPPERCASE, letter
+  spacing, title bar height) and *quick options in the panel* (text, size, bold, alignment, colors); the note shows
+  *under the title bar*.
+
+## Session 7, continued – 2026-12-04 (home, round 10)
+
+### Round 10 – the frame panel (gear): title options, folders on / off, group by folder, frame notes (version 1.7.0)
+
+**Removing a folder** (between the rounds): *Settings → Folder* had *Remove* next to each more folder; its row now
+starts with the folder's name ("Also shown here: Downloads", the path below). The frame menu's *Stop showing a folder
+here* became **Folders in this frame ▸** - a check mark per folder turns it off and on (`FolderOff=` lines: it stays
+in the list; the last one stays on) - plus *Group by folder*.
+
+**The frame panel.** A gear in the title bar (left of **…**, shown with the other buttons on mouse-over) opens the
+settings window in a compact popup mode (`SettingsWindow::ShowPanel`; same sections, rows, controls and handlers, no
+sidebar; `DeskFrames.SettingsPopup`, a shadow, 400 px wide, its right edge at the gear, moved up when it does not fit
+below). It closes on `Esc`, when something else is activated (not for its own color / folder dialogs) or on a second
+click on the gear; *All settings…* swaps it for the settings window on the *Title bar* page; it goes with its frame.
+Sections: **Title** (text, item count, icon *Folder / None / Emoji* - the Emoji box only for an emoji -, size,
+*Style* buttons Bold / Italic / UPPER that show blue when on, letter spacing, title bar *Slim / Normal / Tall*,
+alignment, background and text colors), **Folders** (folder frames: each folder with an on / off switch and *Remove*,
+*Group by folder*, *Add a folder…*), **Note** (a several-line box + *Show it under the title bar*), *All settings…*.
+The new title options are also on *Settings → Title bar* (Italic, UPPERCASE, letter spacing; a *Title bar and icon*
+section), the note and *Group by folder* on *Settings → Folder*.
+
+**Title options** (`TitleCount`, `TitleIcon`, `TitleItalic`, `TitleUpper`, `TitleSpacing`, `TitleBar`; the style ones
+are part of the look the tabs of a frame share, the icon is each tab's own): the item count after the name
+("Downloads  ·  12", also during a refresh); UPPERCASE with the user's locale; italic fonts in the font cache; letter
+spacing with `SetTextCharacterExtra` (the text renderer now measures it - `DT_CALCRECT` leaves it out - and leaves room
+for a slanted last letter); the title bar 22 / 28 / 36 px at 96 DPI. **Emoji** are drawn with Direct2D + DirectWrite
+(`emoji.*`, Segoe UI Emoji, color fonts on; other symbols in the title's text color) into an image, cached per text,
+size and color - GDI would draw them in one color. Tabs show each tab's title line and icon.
+
+**Frame notes** (`Note=`, one config line: `\n` and `\\` escaped; `ShowNote=0`): a strip under the title bar (a small
+yellow note mark, up to 4 lines, the full note in its tooltip) that pushes the items down; a click edits it in place
+(a several-line edit over it: `Enter` new line, `Ctrl+Enter` or focus elsewhere saves, `Esc` cancels; text written =
+shown); also frame menu → *Add a note to this frame… / Edit the frame's note…*, the panel and *Settings → Folder*.
+
+**Group by folder** (`GroupByFolder=1`; frames that show several folders): items sorted by folder first (in the
+frame's order), then as before; a heading per folder - its badge color, name and count, a line - and every group starts
+a new row. Hit testing, the visible range and up / down / page keys work by position over grouped items (rows no
+longer follow the item numbers); a group's first row scrolls into view with its heading.
+
+Verified: `features_test safe` 193/193 (new: item count + UPPERCASE text, no icon / a color emoji, slim < normal <
+tall, the note strip and the items below it, editing in place incl. `Esc`, all new keys round-tripped incl. a note with
+a line break and a backslash, *Show it* off; the gear opens and a second click closes the panel; grouping: 2 groups in
+order, headings between, a click and the down arrow across them; the panel: its controls, its place, item count, a
+folder off and on and the last one refused, the note typed there, *All settings…*; the frame menu's folders on / off;
+pictures `title_note.png`, `grouped.png`, `frame_panel.png`); `tabs_test tabs` 48/48; `update_test local` 48/48. In
+some runs the 4 Peek checks failed again while another program held the foreground; they passed in the others.
+
+Not verified / notes:
+- The panel's real mouse use (clicking around it, the color and folder dialogs keeping it open) was not driven -
+  only its messages. The desktop phase was not run (nothing desktop-related changed).
+- A note longer than 4 lines is cut in the strip (the tooltip and the edit show all of it).

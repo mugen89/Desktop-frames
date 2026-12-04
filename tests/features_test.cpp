@@ -25,6 +25,7 @@
 #include "rules.h"
 #include "layouts.h"
 #include "settings_window.h"
+#include "ui.h"
 #include "fileops.h"
 #include "explorer_addin.h"
 #include "addin_protocol.h"
@@ -116,6 +117,32 @@ public:
     static void Key(Frame* f, WPARAM vk) { SendMessageW(f->Hwnd(), WM_KEYDOWN, vk, 1); }
     static uint64_t ItemSize(Frame* f, int i) { return f->m_items[i]->hasSize ? f->m_items[i]->size : UINT64_MAX; }
     static std::wstring ItemPath(Frame* f, int i) { return f->ItemPath(*f->m_items[i]); }
+    static int TitleH(Frame* f) { return f->m_m.titleH; }
+    static int NoteH(Frame* f) { return f->m_noteH; }
+    static int ViewTop(Frame* f) { return f->ViewRect().top; }
+    static size_t Groups(Frame* f) { return f->m_groups.size(); }
+    static RECT GroupRect(Frame* f, size_t g) { return f->m_groups[g].rc; }
+    static RECT ItemRect(Frame* f, int i) { return f->m_items[i]->rc; }
+    static int SourceAt(Frame* f, int i) { return f->SourceIndex(*f->m_items[i]); }
+    static int Focus(Frame* f) { return f->m_focus; }
+    static void SetFocusItem(Frame* f, int i) { f->SelectOnly(i); f->m_focus = f->m_anchor = i; }
+    static int ItemAtContent(Frame* f, POINT content) {   // an item by its place in the content (scrolled to the top)
+        const RECT vr = f->ViewRect();
+        return f->ItemAt(POINT{vr.left + content.x, vr.top + content.y - f->m_scroll});
+    }
+    static bool ClickGear(Frame* f) {   // the title bar's gear button: hover, press, release
+        f->m_mouseInside = true;
+        const RECT b = f->ButtonRect(Frame::HitKind::BtnPanel);
+        const Frame::Hit h = f->HitTest(POINT{(b.left + b.right) / 2, (b.top + b.bottom) / 2});
+        if (h.kind != Frame::HitKind::BtnPanel) return false;
+        f->HandleButton(h);
+        return true;
+    }
+    static void FrameNoteEdit(Frame* f, const std::wstring& text, bool commit) {
+        f->BeginNoteEdit();
+        if (f->m_renameEdit) SetWindowTextW(f->m_renameEdit, text.c_str());
+        f->EndRename(commit);
+    }
     static int Source(Frame* f, int i) { return f->SourceOf(*f->m_items[i]); }
     static bool Capture(Frame* f, const std::wstring& file) {
         f->Render();
@@ -904,6 +931,40 @@ static void TestSeveralFolders(const std::wstring& data) {
     Check(single && f->DisplayTitle() == L"LibOne", L"the other folder removed: one folder again (%s)", FrameTest::Shown(f).c_str());
     A().UpdateFrames(id, [&](FrameSettings& s) { s.moreFolders = {two}; });
     PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 5; }, 6000);
+
+    // Taking a folder out again - in Settings → Folder (Remove next to it) ...
+    SettingsWindow::Show(id, SettingsWindow::PageFolder);
+    Pump(500);
+    HWND win = FindWindowW(L"DeskFrames.Settings", nullptr);
+    HWND panel = win ? FindWindowExW(win, nullptr, L"DeskFrames.SettingsPage", nullptr) : nullptr;
+    HWND remove = panel ? GetDlgItem(panel, 2110) : nullptr;   // (IdAlsoRemoveFirst: the first more folder)
+    Check(win && remove && SaveWindowPng(win, g_work + L"\\settings_several_folders.png"),
+          L"Settings → Folder lists the other folder with a Remove button (settings_several_folders.png)");
+    if (remove) SendMessageW(panel, WM_COMMAND, MAKEWPARAM(2110, BN_CLICKED), reinterpret_cast<LPARAM>(remove));
+    const bool removedThere = PumpUntil([&] { return f->Settings().moreFolders.empty() && FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 3; }, 5000);
+    Pump(300);   // (the page is built again without that row)
+    const bool rowGone = panel && !GetDlgItem(panel, 2110);
+    Check(removedThere && rowGone, L"... Remove: the frame shows its first folder only, the row is gone");
+    SettingsWindow::Close();
+    Pump(100);
+
+    // ... or turned off for a while - frame menu → Folders in this frame: it stays in the list, and comes back.
+    A().AddFolderTo(f, two);
+    PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 5; }, 6000);
+    FrameTest::MenuCommand(f, 0x7440 + 1);   // the second folder: off
+    const bool secondOff = PumpUntil([&] { return f->Settings().moreFolders.size() == 1 && f->Settings().offFolders.size() == 1 &&
+                                                  FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 3; }, 5000);
+    FrameTest::MenuCommand(f, 0x7440 + 1);   // ... on again
+    const bool secondOn = PumpUntil([&] { return f->Settings().offFolders.empty() && FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 5; }, 5000);
+    FrameTest::MenuCommand(f, 0x7440 + 0);   // the first one off: the frame shows the second one only
+    const bool firstOff = PumpUntil([&] {
+        return FrameTest::Loaded(f) && FrameTest::IndexOfKey(f, L"two-a.txt") >= 0 && FrameTest::IndexOfKey(f, L"one-a.txt") < 0;
+    }, 5000);
+    const bool lastStays = !A().SetFolderShown(f, 1, false) && fileops::SamePath(f->Settings().folder, one);
+    FrameTest::MenuCommand(f, 0x7440 + 0);
+    const bool allOn = PumpUntil([&] { return f->Settings().offFolders.empty() && FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 5; }, 5000);
+    Check(secondOff && secondOn && firstOff && lastStays && allOn,
+          L"frame menu → Folders in this frame: off (kept in the list) and on again; the last one stays on (%s)", FrameTest::Shown(f).c_str());
     A().RemoveFrame(f, false);
     Pump(300);
     Check(!Exists(lib), L"a removed frame's library file goes");
@@ -1029,6 +1090,155 @@ static void TestMoveMenu() {
     Check(menuOk, L"items on the desktop: \"%s\" with the frames: %s", menuText.c_str(), items.c_str());
     Check(moved, L"picking “Menu target” moves both files into that frame's folder (%s)", folder.c_str());
     if ((f = A().FindFrame(id)) != nullptr) A().RemoveFrame(f, false);   // (its folder stays: the test folder)
+    Pump(300);
+}
+
+// Round 10: the title's options, the frame's note, grouping by folder and the frame panel (the gear).
+static void TestTitleAndNote(const std::wstring& data) {
+    wprintf(L"\n== title options and the frame's note ==\n");
+    const std::wstring dir = data + L"\\TitleTest";
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    for (const wchar_t* n : {L"a.txt", L"b.txt", L"c.txt"}) WriteText(dir + L"\\" + n, "t");
+    Frame* f = A().CreateFrame(RECT{260, 700, 760, 990}, dir);
+    if (!f || !PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 3; }, 4000)) {
+        Check(false, L"a frame for the title tests");
+        return;
+    }
+    const int id = f->Id();
+    const int normalH = FrameTest::TitleH(f);
+    A().UpdateFrames(id, [](FrameSettings& s) { s.titleCount = true; });
+    const std::wstring counted = f->TitleLine();
+    A().UpdateFrames(id, [](FrameSettings& s) { s.titleUpper = true; });
+    const std::wstring upper = f->TitleLine();
+    Check(counted == L"TitleTest  ·  3" && upper == L"TITLETEST  ·  3", L"item count and UPPERCASE: \"%s\", \"%s\"", counted.c_str(),
+          upper.c_str());
+    A().UpdateFrames(id, [](FrameSettings& s) { s.titleIcon = L"-"; });
+    const bool none = !f->TitleIcon();
+    A().UpdateFrames(id, [](FrameSettings& s) { s.titleIcon = L"⭐"; });
+    const ImagePtr star = f->TitleIcon();
+    Check(none && star && star->w >= 14, L"title icon: none, then an emoji drawn in color (%dx%d)", star ? star->w : 0, star ? star->h : 0);
+    A().UpdateFrames(id, [](FrameSettings& s) { s.titleBar = 0; });
+    const int slim = FrameTest::TitleH(f);
+    A().UpdateFrames(id, [](FrameSettings& s) { s.titleBar = 2; s.titleItalic = true; s.titleSpacing = 2; });
+    const int tall = FrameTest::TitleH(f);
+    Check(slim < normalH && tall > normalH, L"title bar height: slim %d < normal %d < tall %d px", slim, normalH, tall);
+
+    // The frame's note: a strip under the title bar (the items move down), edited in place.
+    const int topBefore = FrameTest::ViewTop(f);
+    A().UpdateFrames(id, [](FrameSettings& s) { s.note = L"Bills to pay\nby Friday"; });
+    Pump(100);
+    const int noteH = FrameTest::NoteH(f), topAfter = FrameTest::ViewTop(f);
+    Check(f->NoteShown() && noteH > 0 && topAfter == topBefore + noteH, L"the note shows under the title bar (%d px; the items start %d px lower)",
+          noteH, topAfter - topBefore);
+    Check(FrameTest::Capture(f, g_work + L"\\title_note.png"), L"title_note.png");
+    FrameTest::FrameNoteEdit(f, L"Edited\r\nnote with C:\\path", true);
+    const bool edited = f->Settings().note == L"Edited\nnote with C:\\path";
+    FrameTest::FrameNoteEdit(f, L"not kept", false);
+    Check(edited && f->Settings().note == L"Edited\nnote with C:\\path", L"edited in place (Esc keeps the old text)");
+    A().SaveNow();
+    Config saved;
+    bool round = saved.LoadFrom(Config::FilePath());
+    const FrameSettings* fs = nullptr;
+    for (const auto& x : saved.frames)
+        if (x.id == id) fs = &x;
+    round = round && fs && fs->note == L"Edited\nnote with C:\\path" && fs->titleCount && fs->titleUpper && fs->titleIcon == L"⭐" &&
+            fs->titleBar == 2 && fs->titleItalic && fs->titleSpacing == 2;
+    Check(round, L"kept in the settings: Note= (one line, escaped), TitleCount, TitleUpper, TitleIcon, TitleBar, TitleItalic, TitleSpacing");
+    A().UpdateFrames(id, [](FrameSettings& s) { s.showNote = false; });
+    Pump(100);
+    Check(FrameTest::NoteH(f) == 0 && FrameTest::ViewTop(f) == topBefore, L"Show the note: off - the strip goes, the note stays");
+
+    // The gear: this frame's panel.
+    const bool clicked = FrameTest::ClickGear(f);
+    Pump(400);
+    const bool shown = SettingsWindow::PanelShown(id) && FindWindowW(L"DeskFrames.SettingsPopup", nullptr);
+    FrameTest::ClickGear(f);   // (again: it closes)
+    Pump(200);
+    Check(clicked && shown && !SettingsWindow::PanelShown(id), L"the title bar's gear opens the frame panel, a second click closes it");
+    A().RemoveFrame(f, false);
+    Pump(300);
+}
+
+static void TestGroupsAndPanel(const std::wstring& data) {
+    wprintf(L"\n== several folders: grouped by folder; the frame panel ==\n");
+    const std::wstring one = data + L"\\GroupOne", two = data + L"\\GroupTwo";
+    SHCreateDirectoryExW(nullptr, (one + L"\\Sub").c_str(), nullptr);
+    SHCreateDirectoryExW(nullptr, two.c_str(), nullptr);
+    for (const wchar_t* n : {L"a1.txt", L"a2.txt", L"a3.txt", L"a4.txt"}) WriteText(one + L"\\" + n, "1");
+    for (const wchar_t* n : {L"b1.txt", L"b2.txt"}) WriteText(two + L"\\" + n, "2");
+    Frame* f = A().CreateFrame(RECT{260, 600, 700, 990}, one);
+    if (!f || !PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 5; }, 4000)) {
+        Check(false, L"a frame for grouping");
+        return;
+    }
+    const int id = f->Id();
+    A().AddFolderTo(f, two);
+    PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 7; }, 6000);
+    A().UpdateFrames(id, [](FrameSettings& s) { s.groupByFolder = true; s.sort = SortKey::Name; s.foldersFirst = true; });
+    Pump(200);
+    bool ordered = FrameTest::Groups(f) == 2;
+    for (int i = 0; i < 7 && ordered; ++i) ordered = FrameTest::SourceAt(f, i) == (i < 5 ? 0 : 1);
+    const RECT g2 = ordered ? FrameTest::GroupRect(f, 1) : RECT{};
+    const bool below = ordered && g2.top >= FrameTest::ItemRect(f, 4).bottom && FrameTest::ItemRect(f, 5).top >= g2.bottom;
+    Check(ordered && below, L"grouped by folder: 2 groups, each folder's items under its heading (%s)", FrameTest::Shown(f).c_str());
+    const RECT r6 = FrameTest::ItemRect(f, 6);
+    const int hit = FrameTest::ItemAtContent(f, POINT{(r6.left + r6.right) / 2, (r6.top + r6.bottom) / 2});
+    FrameTest::SetFocusItem(f, 4);   // the last item of the first group ...
+    FrameTest::Key(f, VK_DOWN);       // ... down: into the second group
+    const int down = FrameTest::Focus(f);
+    Check(hit == 6 && down >= 5 && FrameTest::SourceAt(f, down) == 1, L"clicks and arrow keys find the items across the headings (%d, %d)", hit, down);
+    Check(FrameTest::Capture(f, g_work + L"\\grouped.png"), L"grouped.png");
+
+    // The frame panel (the gear): its title, its folders, its note.
+    const RECT wr = f->WindowRect();
+    SettingsWindow::ShowPanel(id, POINT{wr.right - 40, wr.top + 30});
+    Pump(500);
+    HWND win = FindWindowW(L"DeskFrames.SettingsPopup", nullptr);
+    HWND panel = win ? FindWindowExW(win, nullptr, L"DeskFrames.SettingsPage", nullptr) : nullptr;
+    auto ctl = [&](int cid) { return panel ? GetDlgItem(panel, cid) : nullptr; };
+    auto set = [&](int cid, int value) {   // a control changed by the user
+        HWND c = ctl(cid);
+        if (!c) return false;
+        ui::SetValue(c, value);
+        SendMessageW(panel, WM_COMMAND, MAKEWPARAM(cid, ui::CN_CHANGED), reinterpret_cast<LPARAM>(c));
+        return true;
+    };
+    const bool built = win && ctl(2300) && ctl(2400) && ctl(2401) && ctl(2441) && ctl(2307) && ctl(2308) && ctl(2310);
+    Check(built && SaveWindowPng(win, g_work + L"\\frame_panel.png"), L"the frame panel: title options, both folders, grouping, the note (frame_panel.png)");
+    RECT pr{};
+    if (win) GetWindowRect(win, &pr);
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST), &mi);
+    const bool fits = pr.bottom <= mi.rcWork.bottom && pr.top >= mi.rcWork.top;   // (taller than the room below: moved up)
+    Check(win && pr.right <= wr.right && pr.right >= wr.right - 120 && fits && (pr.top >= wr.top || pr.bottom >= mi.rcWork.bottom - 40),
+          L"... at the gear, its right edge at the frame's, on the screen (%d x %d)", RcW(pr), RcH(pr));
+    set(2300, 1);   // Item count
+    const bool count = PumpUntil([&] { return f->TitleLine().find(L"·  7") != std::wstring::npos; }, 2000);
+    set(2401, 0);   // the second folder: off
+    const bool off = PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 5 && f->Settings().offFolders.size() == 1; }, 5000);
+    set(2400, 0);   // the first one too: refused (the toggle goes back on)
+    Pump(200);
+    const bool refused = ctl(2400) && ui::GetValue(ctl(2400)) == 1 && f->Settings().offFolders.size() == 1;
+    set(2401, 1);
+    const bool on = PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 7 && f->Settings().offFolders.empty(); }, 5000);
+    if (HWND memo = ctl(2308)) {   // (typing sends EN_CHANGE; a several-line edit does not for text set by a program)
+        SetWindowTextW(memo, L"From the panel\r\nsecond line");
+        SendMessageW(panel, WM_COMMAND, MAKEWPARAM(2308, EN_CHANGE), reinterpret_cast<LPARAM>(memo));
+    }
+    Pump(200);
+    const bool noted = f->Settings().note == L"From the panel\nsecond line" && f->NoteShown();
+    Check(count && off && refused && on && noted, L"in the panel: item count, a folder off and on (the last one stays on), the note (%d %d %d %d %d: %s)",
+          count, off, refused, on, noted, f->TitleLine().c_str());
+    if (HWND all = ctl(2310)) SendMessageW(panel, WM_COMMAND, MAKEWPARAM(2310, BN_CLICKED), reinterpret_cast<LPARAM>(all));
+    Pump(500);
+    const bool full = !FindWindowW(L"DeskFrames.SettingsPopup", nullptr) && FindWindowW(L"DeskFrames.Settings", nullptr);
+    SettingsWindow::Close();
+    Pump(200);
+    Check(full, L"\"All settings…\": the settings window instead of the panel");
+    A().UpdateFrames(id, [](FrameSettings& s) { s.groupByFolder = false; });
+    Pump(100);
+    Check(FrameTest::Groups(f) == 0, L"Group by folder off: no headings");
+    A().RemoveFrame(f, false);
     Pump(300);
 }
 
@@ -2102,6 +2312,8 @@ int wmain(int argc, wchar_t** argv) {
     TestUndoRemove(data);
     TestCleanup();
     TestSeveralFolders(data);
+    TestTitleAndNote(data);
+    TestGroupsAndPanel(data);
     TestMoveMenu();
     TestOwnFolders();
     TestSettingsPages();

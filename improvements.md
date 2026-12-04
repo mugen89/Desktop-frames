@@ -5,6 +5,11 @@
 
 Effort is a rough guess: **S** = an evening, **M** = a round, **L** = several rounds.
 
+## Done in round 10
+
+- **The frame panel** (a gear in the title bar): title options (item count, emoji / no icon, style, letter spacing,
+  title bar height), the frame's folders (on / off, Remove, Add), **group by folder**, and a **note per frame**.
+
 ## Done in round 9
 
 - **Typing in a frame** jumps to an item (or filters the items), **filters** per frame, **folder sizes**.

@@ -306,23 +306,38 @@ int TextRenderer::LineHeight(HFONT font) {
     return tm.tmHeight;
 }
 
-int TextRenderer::TextWidth(HFONT font, const std::wstring& text) {
+int TextRenderer::TextWidth(HFONT font, const std::wstring& text, int charExtra) {
     if (text.empty() || !Ensure(1, 1)) return 0;
     HGDIOBJ o = SelectObject(m_dc, font);
+    SetTextCharacterExtra(m_dc, charExtra);
     SIZE sz{};
     GetTextExtentPoint32W(m_dc, text.c_str(), (int)text.size(), &sz);
+    SetTextCharacterExtra(m_dc, 0);
     SelectObject(m_dc, o);
     return sz.cx;
 }
 
-void TextRenderer::Render(HFONT font, const std::wstring& text, int layoutW, int maxH, UINT fmt, Mask& out) {
+void TextRenderer::Render(HFONT font, const std::wstring& text, int layoutW, int maxH, UINT fmt, Mask& out, int charExtra) {
     out.w = out.h = 0;
     out.a.clear();
     if (text.empty() || layoutW <= 0 || !Ensure(1, 1)) return;
     HGDIOBJ oldFont = SelectObject(m_dc, font);
+    SetTextCharacterExtra(m_dc, charExtra);   // (reset below: the DC is shared)
+    struct ResetExtra {
+        HDC dc;
+        ~ResetExtra() { SetTextCharacterExtra(dc, 0); }
+    } resetExtra{m_dc};
     RECT rc{0, 0, layoutW, maxH > 0 ? maxH : 0x3FFF};
     DrawTextW(m_dc, text.c_str(), (int)text.size(), &rc, fmt | DT_CALCRECT);
-    const int w = (fmt & (DT_CENTER | DT_RIGHT)) ? layoutW : std::min<int>(rc.right, layoutW);
+    int textW = rc.right;
+    if (charExtra && (fmt & DT_SINGLELINE)) {   // (DT_CALCRECT leaves the letter spacing out)
+        SIZE sz{};
+        GetTextExtentPoint32W(m_dc, text.c_str(), (int)text.size(), &sz);
+        textW = std::max(textW, (int)sz.cx);
+    }
+    TEXTMETRICW tm{};
+    if (GetTextMetricsW(m_dc, &tm) && tm.tmItalic) textW += tm.tmHeight / 5;   // (a slanted last letter reaches past its width)
+    const int w = (fmt & (DT_CENTER | DT_RIGHT)) ? layoutW : std::min<int>(textW, layoutW);
     int h = rc.bottom;
     if (maxH > 0) h = std::min(h, maxH);
     if (w <= 0 || h <= 0) { SelectObject(m_dc, oldFont); return; }

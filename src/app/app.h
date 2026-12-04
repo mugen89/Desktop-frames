@@ -34,7 +34,7 @@ struct FontInfo {
 };
 
 // Title bar glyphs (Segoe MDL2 Assets, with plain-text fallbacks)
-enum class Glyph { Back, Collapse, Expand, More, Close, SortUp, SortDown };
+enum class Glyph { Back, Collapse, Expand, More, Close, SortUp, SortDown, Panel };
 
 struct ColorPreset { const wchar_t* name; COLORREF color; };
 extern const ColorPreset kColorPresets[];
@@ -52,7 +52,7 @@ public:
     HWND Controller() const { return m_ctrl; }
     FontSet& Fonts(UINT dpi);
     // Font cache for frame text. face empty = desktop icon font; heightPx < 0 = character height.
-    const FontInfo& GetFont(const std::wstring& face, int heightPx, int weight);
+    const FontInfo& GetFont(const std::wstring& face, int heightPx, int weight, bool italic = false);
     LOGFONTW IconTitleFont(UINT dpi) const;
     bool HasGlyphFont() const { return m_glyphFont; }
     wchar_t GlyphChar(Glyph g) const;
@@ -150,6 +150,12 @@ public:
     static const wchar_t* SmartFrameText(int which);   // what it shows
     Frame* NewSmartFrame(int which, const RECT* where = nullptr);
     void AddFolderTo(Frame* f, const std::wstring& path);   // a folder frame shows this folder too
+    // ... and no longer shows one of its folders (0 = its first folder: the next one takes its place). Nothing in
+    // the folder changes.
+    void RemoveFolderFrom(Frame* f, int index);
+    // ... or turns one of them off / on again: it stays in the frame's list (Folders in the frame panel and menu). The
+    // last folder that is on cannot be turned off. Returns false when nothing changed for that reason.
+    bool SetFolderShown(Frame* f, int index, bool on);
     // Applies a settings change to one frame (id) or to every frame (id == 0) and saves.
     void UpdateFrames(int id, const std::function<void(FrameSettings&)>& change);
     void SetFramesVisible(bool visible);

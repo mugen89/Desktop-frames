@@ -90,7 +90,9 @@ void CopyStyle(const FrameSettings& from, FrameSettings& to) {
     const FrameKind kind = to.kind;
     const DesktopStore store = to.store;
     std::wstring folder = std::move(to.folder), title = std::move(to.title), rules = std::move(to.rules);
-    std::vector<std::wstring> moreFolders = std::move(to.moreFolders);
+    std::vector<std::wstring> moreFolders = std::move(to.moreFolders), offFolders = std::move(to.offFolders);
+    std::wstring titleIcon = std::move(to.titleIcon), note = std::move(to.note);
+    const bool showNote = to.showNote;
     const int ruleOrder = to.ruleOrder;
     std::wstring showOnly = std::move(to.showOnly), hidePatterns = std::move(to.hidePatterns);
     const int hideOlderDays = to.hideOlderDays, minSizeMB = to.minSizeMB;
@@ -107,6 +109,10 @@ void CopyStyle(const FrameSettings& from, FrameSettings& to) {
     to.store = store;
     to.folder = std::move(folder);
     to.moreFolders = std::move(moreFolders);
+    to.offFolders = std::move(offFolders);
+    to.titleIcon = std::move(titleIcon);   // (a frame's own icon and note are not part of its look)
+    to.note = std::move(note);
+    to.showNote = showNote;
     to.items = std::move(items);
     to.links = std::move(links);
     to.rules = std::move(rules);
@@ -139,6 +145,35 @@ void CopyLook(const FrameSettings& from, FrameSettings& to) {
     to.titleColor = from.titleColor;
     to.titleTextAuto = from.titleTextAuto;
     to.titleTextColor = from.titleTextColor;
+    to.titleCount = from.titleCount;
+    to.titleItalic = from.titleItalic;
+    to.titleUpper = from.titleUpper;
+    to.titleSpacing = from.titleSpacing;
+    to.titleBar = from.titleBar;
+}
+
+// A note in config.ini is one line: "\" and line breaks are escaped.
+std::wstring EscapeNote(const std::wstring& note) {
+    std::wstring out;
+    for (wchar_t ch : note) {
+        if (ch == L'\\') out += L"\\\\";
+        else if (ch == L'\n') out += L"\\n";
+        else if (ch != L'\r') out += ch;
+    }
+    return out;
+}
+
+std::wstring UnescapeNote(const std::wstring& text) {
+    std::wstring out;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == L'\\' && i + 1 < text.size()) {
+            const wchar_t n = text[++i];
+            out += n == L'n' ? L'\n' : n;
+        } else {
+            out += text[i];
+        }
+    }
+    return out;
 }
 
 void ResetStyle(FrameSettings& s) {
@@ -296,6 +331,16 @@ bool Config::LoadFrom(const std::wstring& path) {
         }
         else if (key == L"Folder") f.folder = tv;
         else if (key == L"AlsoFolder") { if (!tv.empty()) f.moreFolders.push_back(tv); }
+        else if (key == L"FolderOff") { if (!tv.empty()) f.offFolders.push_back(tv); }
+        else if (key == L"TitleIcon") f.titleIcon = tv;
+        else if (key == L"Note") f.note = UnescapeNote(tv);
+        else if (key == L"ShowNote") f.showNote = ParseBool(tv);
+        else if (key == L"TitleCount") f.titleCount = ParseBool(tv);
+        else if (key == L"TitleItalic") f.titleItalic = ParseBool(tv);
+        else if (key == L"TitleUpper") f.titleUpper = ParseBool(tv);
+        else if (key == L"TitleSpacing") f.titleSpacing = Clamp(ParseInt(tv, 0), 0, 2);
+        else if (key == L"TitleBar") f.titleBar = Clamp(ParseInt(tv, 1), 0, 2);
+        else if (key == L"GroupByFolder") f.groupByFolder = ParseBool(tv);
         else if (key == L"Rules") f.rules = tv;
         else if (key == L"RuleOrder") f.ruleOrder = Clamp(ParseInt(tv, 0), 0, 100000);
         else if (key == L"Title") f.title = tv;
@@ -358,6 +403,7 @@ bool Config::LoadFrom(const std::wstring& path) {
     for (auto& f : frames) {
         if (f.kind != FrameKind::DesktopItems) { f.items.clear(); f.links.clear(); f.rules.clear(); continue; }
         f.moreFolders.clear();   // (folder frames only)
+        f.offFolders.clear();
         if (f.store == DesktopStore::Folder) continue;
         f.links.clear();
         f.items.erase(std::remove_if(f.items.begin(), f.items.end(), [&](const std::wstring& k) {
@@ -438,6 +484,16 @@ bool Config::SaveTo(const std::wstring& path) const {
             out += std::wstring(L"Store=") + kStoreKeys[Clamp((int)f.store, 0, (int)DesktopStore::Count - 1)] + L"\r\n";
         out += L"Folder=" + f.folder + L"\r\n";
         for (const auto& m : f.moreFolders) out += L"AlsoFolder=" + m + L"\r\n";
+        for (const auto& m : f.offFolders) out += L"FolderOff=" + m + L"\r\n";
+        if (!f.titleIcon.empty()) out += L"TitleIcon=" + f.titleIcon + L"\r\n";
+        if (!f.note.empty()) out += L"Note=" + EscapeNote(f.note) + L"\r\n";
+        if (!f.showNote) out += L"ShowNote=0\r\n";
+        if (f.titleCount) out += L"TitleCount=1\r\n";
+        if (f.titleItalic) out += L"TitleItalic=1\r\n";
+        if (f.titleUpper) out += L"TitleUpper=1\r\n";
+        if (f.titleSpacing) out += L"TitleSpacing=" + I(f.titleSpacing) + L"\r\n";
+        if (f.titleBar != 1) out += L"TitleBar=" + I(f.titleBar) + L"\r\n";
+        if (f.groupByFolder) out += L"GroupByFolder=1\r\n";
         if (f.kind == FrameKind::DesktopItems) {
             for (const auto& it : f.items) out += L"Item=" + it + L"\r\n";
             if (f.store == DesktopStore::Folder)

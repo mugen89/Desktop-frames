@@ -34,12 +34,20 @@ enum CtlId : int {
     IdFilterShowOnly = 2000, IdFilterHide, IdFilterOlder, IdFilterMinSize, IdFilterFilesOnly, IdFolderSizes,
     IdRuleEarlier, IdRuleLater, IdLabels, IdUndoRemove, IdCleanup, IdCleanupDays, IdCleanupFrame, IdCleanupNow,
     IdAlsoAdd = 2100, IdSmartCombo, IdMoveToMenu, IdAlsoRemoveFirst = 2110,   // + index of the more folder (up to kMaxMoreRows)
+    IdTitleCount = 2300, IdTitleIconKind, IdTitleEmoji, IdTitleItalic, IdTitleUpper, IdTitleSpacing, IdTitleBar, IdGroupByFolder,
+    IdNoteEdit, IdNoteShow, IdPanelAll, IdStyleBold, IdStyleItalic, IdStyleUpper,
+    IdPanelFolderOnFirst = 2400,   // + index in the frame's folders: on / off (the frame panel)
+    IdPanelForgetFirst = 2440,     // + index: Remove
 };
 
 const int kTitleSizes[] = {0, 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28};
 // Filters: the choices of "Hide items not changed for" (days) and "Hide files smaller than" (MB); 0 = off.
 const int kOlderDays[] = {0, 1, 7, 30, 90, 365};
 constexpr size_t kMaxMoreRows = 20;   // more folders listed on the Folder page
+constexpr int kMaxPanelFolders = 21;  // folders listed in the frame panel (its folder + the more ones)
+constexpr int kPanelPage = 99;        // the frame panel's "page" (not in the sidebar)
+constexpr wchar_t kPopupClass[] = L"DeskFrames.SettingsPopup";
+constexpr UINT WM_APP_FULLSETTINGS = WM_APP + 62;   // the frame panel's "All settings…": the settings window instead
 const int kCleanupDays[] = {30, 60, 90, 180, 365};
 const int kMinSizes[] = {0, 1, 10, 100, 1024};
 
@@ -65,7 +73,7 @@ const wchar_t* const kSubtitles[] = {
     L"Version, updates and tips.",
 };
 
-enum class RowKind { Control, Slider, Edit, Wide, Text };
+enum class RowKind { Control, Slider, Edit, Wide, Text, Memo };   // Memo: an edit box of several lines, the row's width
 // Text rows whose text changes while the page is shown (found by this number).
 enum DynRow { DynNone = 0, DynRulePreview };
 constexpr UINT_PTR kRulePreviewTimer = 7;
@@ -240,7 +248,14 @@ public:
 
     int P(int v) const { return MulDiv(v, (int)dpi, 96); }
 
-    bool Create(int frameId, int pg);
+    bool compact = false;      // the frame panel: no sidebar, a popup under a frame's gear button
+    POINT anchor{};            // (its top right corner)
+    bool Create(int frameId, int pg, bool asPanel = false, POINT at = POINT{});
+    void BuildPanel();
+    void FitPanel();           // the panel's size and place for its content
+    void LoadTitleExtras(const FrameSettings& s);
+    void SetEdit(int id, const std::wstring& text);   // (only when it differs: the caret stays where it is)
+    bool panelEmoji = false;   // the frame panel was built with the Emoji box
     void Destroy();
     void LayoutWindow();
     void SwitchPage(int pg);
@@ -304,6 +319,12 @@ public:
         HWND h = ui::CreateCombo(panel, id, P(200), P(320), ui::T().card);
         if (!h) return nullptr;
         for (const auto& s : items) SendMessageW(h, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s.c_str()));
+        return Add(h, id);
+    }
+    HWND MemoCtl(int id) {
+        HWND h = CreateWindowExW(0, WC_EDITW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL,
+                                 0, 0, P(200), P(60), panel, reinterpret_cast<HMENU>((INT_PTR)id), GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(ui::Font(ui::FontKind::Body, dpi)), FALSE);
         return Add(h, id);
     }
     HWND EditCtl(int id) {
@@ -402,9 +423,18 @@ void PaintTitlePreview(Canvas& c, int index, const RECT& a, UINT dpi, const Fram
 // ------------------------------------------------------------------------------------------
 // Window lifetime
 // ------------------------------------------------------------------------------------------
-bool Impl::Create(int frameId, int pg) {
+bool Impl::Create(int frameId, int pg, bool asPanel, POINT at) {
     HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc{sizeof(wc)};
+    if (!GetClassInfoExW(inst, kPopupClass, &wc)) {   // (the frame panel: a popup with a shadow)
+        wc = WNDCLASSEXW{sizeof(wc)};
+        wc.style = CS_DROPSHADOW;
+        wc.lpfnWndProc = &Impl::MainProc;
+        wc.hInstance = inst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = kPopupClass;
+        RegisterClassExW(&wc);
+    }
     if (!GetClassInfoExW(inst, kWndClass, &wc)) {
         wc = WNDCLASSEXW{sizeof(wc)};
         wc.lpfnWndProc = &Impl::MainProc;
@@ -421,6 +451,25 @@ bool Impl::Create(int frameId, int pg) {
     }
     target = frameId;
     page = (pg >= 0 && pg < SettingsWindow::PageCount) ? pg : SettingsWindow::PageAppearance;
+    if (asPanel) {   // the frame panel: under the frame's gear, sized to its content (FitPanel)
+        compact = true;
+        anchor = at;
+        page = kPanelPage;
+        hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_CONTROLPARENT, kPopupClass, L"Frame settings", WS_POPUP | WS_BORDER | WS_CLIPCHILDREN,
+                               at.x - 300, at.y, 300, 300, nullptr, nullptr, inst, nullptr);
+        if (!hwnd) return false;
+        dpi = GetDpiForWindow(hwnd);
+        panel = CreateWindowExW(WS_EX_CONTROLPARENT, kPanelClass, L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_CLIPCHILDREN, 0, 0, 10, 10, hwnd,
+                                nullptr, inst, nullptr);
+        cardBrush = CreateSolidBrush(ui::T().card);
+        whiteBrush = CreateSolidBrush(RGB(255, 255, 255));
+        FitPanel();      // (the width first: the rows are laid out for it)
+        BuildPage();
+        FitPanel();
+        ShowWindow(hwnd, SW_SHOW);
+        ForceForeground(hwnd);
+        return true;
+    }
 
     POINT pt;
     GetCursorPos(&pt);
@@ -461,10 +510,34 @@ void Impl::Destroy() {
 
 int SidebarWidth(UINT dpi) { return MulDiv(268, (int)dpi, 96); }
 
+void Impl::FitPanel() {
+    if (!compact || !hwnd) return;
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &mi);
+    const RECT wa = mi.rcWork;
+    const int w = std::min(P(400), (int)RcW(wa) - P(16));
+    const int border = 2 * GetSystemMetricsForDpi(SM_CXBORDER, dpi);
+    RECT cur{};
+    GetWindowRect(hwnd, &cur);
+    if (RcW(cur) != w) {   // the width first: the content height depends on it
+        SetWindowPos(hwnd, nullptr, 0, 0, w, std::max(P(200), (int)RcH(cur)), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
+        LayoutWindow();
+        Layout();
+    }
+    const int h = std::max(P(120), std::min(contentH + border, (int)RcH(wa) - P(16)));
+    int x = anchor.x - w, y = anchor.y + P(4);   // its right edge at the gear
+    x = Clamp(x, (int)wa.left + P(8), std::max((int)wa.left + P(8), (int)wa.right - w - P(8)));
+    if (y + h > wa.bottom - P(8)) y = std::max((int)wa.top + P(8), (int)wa.bottom - P(8) - h);
+    SetWindowPos(hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    LayoutWindow();
+    Layout();
+    InvalidateRect(panel, nullptr, FALSE);
+}
+
 void Impl::LayoutWindow() {
     RECT rc;
     GetClientRect(hwnd, &rc);
-    const int sw = SidebarWidth(dpi);
+    const int sw = compact ? 0 : SidebarWidth(dpi);
     MoveWindow(panel, sw, 0, std::max(1, (int)RcW(rc) - sw), RcH(rc), TRUE);
 }
 
@@ -504,6 +577,7 @@ void Impl::BuildPage() {
     case SettingsWindow::PageFolder: BuildFolder(); break;
     case SettingsWindow::PageBehavior: BuildBehavior(); break;
     case SettingsWindow::PageLayouts: BuildLayouts(); break;
+    case kPanelPage: BuildPanel(); break;
     default: BuildAbout(); break;
     }
     LoadValues();
@@ -551,6 +625,10 @@ void Impl::BuildTitle() {
     font.rows.push_back(MakeRow(RowKind::Control, L"Bold", L"", {Add(ui::CreateToggle(panel, IdTitleBold, true), IdTitleBold)}));
     font.rows.push_back(MakeRow(RowKind::Control, L"Alignment", L"",
                                 {Add(ui::CreateSegmented(panel, IdTitleAlign, {L"Left", L"Center", L"Right"}, 1), IdTitleAlign)}));
+    font.rows.push_back(MakeRow(RowKind::Control, L"Italic", L"", {Add(ui::CreateToggle(panel, IdTitleItalic, false), IdTitleItalic)}));
+    font.rows.push_back(MakeRow(RowKind::Control, L"UPPERCASE", L"", {Add(ui::CreateToggle(panel, IdTitleUpper, false), IdTitleUpper)}));
+    font.rows.push_back(MakeRow(RowKind::Control, L"Letter spacing", L"",
+                                {Add(ui::CreateSegmented(panel, IdTitleSpacing, {L"Normal", L"Wide", L"Wider"}, 0), IdTitleSpacing)}));
 
     Section& col = Sec(L"Colors");
     col.rows.push_back(MakeRow(RowKind::Control, L"Automatic background", L"A darker shade of the frame color",
@@ -559,6 +637,111 @@ void Impl::BuildTitle() {
     col.rows.push_back(MakeRow(RowKind::Control, L"Automatic text color", L"White or black, whichever is easier to read",
                                {Add(ui::CreateColorButton(panel, IdTitleText, RGB(255, 255, 255)), IdTitleText),
                                 Add(ui::CreateToggle(panel, IdTitleTextAuto, true), IdTitleTextAuto)}));
+    Section& more = Sec(L"Title bar and icon");
+    more.rows.push_back(MakeRow(RowKind::Control, L"Height", L"",
+                                {Add(ui::CreateSegmented(panel, IdTitleBar, {L"Slim", L"Normal", L"Tall"}, 1), IdTitleBar)}));
+    more.rows.push_back(MakeRow(RowKind::Control, L"Show the item count", L"After the name: Downloads · 12",
+                                {Add(ui::CreateToggle(panel, IdTitleCount, false), IdTitleCount)}));
+    more.rows.push_back(MakeRow(RowKind::Control, L"Icon", L"The folder's icon, none, or an emoji",
+                                {Add(ui::CreateSegmented(panel, IdTitleIconKind, {L"Folder", L"None", L"Emoji"}, 0), IdTitleIconKind)}));
+    Row em = MakeRow(RowKind::Edit, L"Emoji", L"Type or paste one - Win + . opens the emoji panel", {});
+    em.edit = EditCtl(IdTitleEmoji);
+    em.editW = 120;
+    SendMessageW(em.edit, EM_LIMITTEXT, 16, 0);
+    more.rows.push_back(std::move(em));
+}
+
+void Impl::BuildPanel() {
+    // One frame's settings, under its gear: the title, its folders, its note.
+    const FrameSettings& s = Cur();
+    const Frame* f = App::Get().FindFrame(target);
+    Section& t = Sec(L"Title");
+    Row te = MakeRow(RowKind::Edit, L"Text", L"", {});
+    te.edit = EditCtl(IdTitleEdit);
+    te.editW = 220;
+    SendMessageW(te.edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(f && f->IsDesktopFrame() ? L"Desktop items" : L"The folder's name"));
+    t.rows.push_back(std::move(te));
+    t.rows.push_back(MakeRow(RowKind::Control, L"Item count", L"After the name: Downloads · 12",
+                             {Add(ui::CreateToggle(panel, IdTitleCount, false), IdTitleCount)}));
+    t.rows.push_back(MakeRow(RowKind::Control, L"Icon", L"",
+                             {Add(ui::CreateSegmented(panel, IdTitleIconKind, {L"Folder", L"None", L"Emoji"}, 0), IdTitleIconKind)}));
+    panelEmoji = !s.titleIcon.empty() && s.titleIcon != L"-";
+    if (panelEmoji) {   // (only for an emoji: picking "Emoji" builds the panel again with it)
+        Row em = MakeRow(RowKind::Edit, L"Emoji", L"Win + . opens the emoji panel", {});
+        em.edit = EditCtl(IdTitleEmoji);
+        em.editW = 100;
+        SendMessageW(em.edit, EM_LIMITTEXT, 16, 0);
+        t.rows.push_back(std::move(em));
+    }
+    std::vector<std::wstring> sizes{L"Default"};
+    for (int i = 1; i < (int)ARRAYSIZE(kTitleSizes); ++i) sizes.push_back(std::to_wstring(kTitleSizes[i]) + L" pt");
+    Row sz = MakeRow(RowKind::Control, L"Size", L"", {Combo(IdTitleSize, sizes)});
+    sz.ctlW = 120;
+    t.rows.push_back(std::move(sz));
+    // Bold, italic, UPPERCASE: buttons that show blue while they are on (a click builds the panel again).
+    t.rows.push_back(MakeRow(RowKind::Control, L"Style", L"",
+                             {Add(ui::CreateButton(panel, IdStyleBold, L"Bold", s.titleBold), IdStyleBold),
+                              Add(ui::CreateButton(panel, IdStyleItalic, L"Italic", s.titleItalic), IdStyleItalic),
+                              Add(ui::CreateButton(panel, IdStyleUpper, L"UPPER", s.titleUpper), IdStyleUpper)}));
+    t.rows.push_back(MakeRow(RowKind::Control, L"Letter spacing", L"",
+                             {Add(ui::CreateSegmented(panel, IdTitleSpacing, {L"Normal", L"Wide", L"Wider"}, 0), IdTitleSpacing)}));
+    t.rows.push_back(MakeRow(RowKind::Control, L"Title bar", L"",
+                             {Add(ui::CreateSegmented(panel, IdTitleBar, {L"Slim", L"Normal", L"Tall"}, 1), IdTitleBar)}));
+    t.rows.push_back(MakeRow(RowKind::Control, L"Alignment", L"",
+                             {Add(ui::CreateSegmented(panel, IdTitleAlign, {L"Left", L"Center", L"Right"}, 1), IdTitleAlign)}));
+    t.rows.push_back(MakeRow(RowKind::Control, L"Background", L"Automatic: darker",
+                             {Add(ui::CreateColorButton(panel, IdTitleColor, RGB(0, 0, 0)), IdTitleColor),
+                              Add(ui::CreateToggle(panel, IdTitleColorAuto, true), IdTitleColorAuto)}));
+    t.rows.push_back(MakeRow(RowKind::Control, L"Text color", L"Automatic: white or black",
+                             {Add(ui::CreateColorButton(panel, IdTitleText, RGB(255, 255, 255)), IdTitleText),
+                              Add(ui::CreateToggle(panel, IdTitleTextAuto, true), IdTitleTextAuto)}));
+    if (f && !f->IsDesktopFrame() && !s.folder.empty()) {   // the folders it shows: on / off, Remove, Add
+        Section& fo = Sec(L"Folders");
+        const std::vector<std::wstring> all = f->AllFolders();
+        for (int i = 0; i < (int)all.size() && i < kMaxPanelFolders; ++i) {
+            std::wstring name = fileops::FileNameOf(all[i]);
+            if (name.empty()) name = all[i];
+            std::vector<HWND> ctls;
+            if (all.size() > 1) ctls.push_back(Add(ui::CreateButton(panel, IdPanelForgetFirst + i, L"Remove"), IdPanelForgetFirst + i));
+            ctls.push_back(Add(ui::CreateToggle(panel, IdPanelFolderOnFirst + i, true), IdPanelFolderOnFirst + i));
+            fo.rows.push_back(MakeRow(RowKind::Control, name, all[i], std::move(ctls)));
+        }
+        fo.rows.push_back(MakeRow(RowKind::Control, L"Group by folder", L"Each folder's items under its name",
+                                  {Add(ui::CreateToggle(panel, IdGroupByFolder, false), IdGroupByFolder)}));
+        fo.rows.push_back(MakeRow(RowKind::Control, L"Show another folder here", L"",
+                                  {Add(ui::CreateButton(panel, IdAlsoAdd, L"Add a folder…"), IdAlsoAdd)}));
+    }
+    Section& no = Sec(L"Note");
+    Row memo = MakeRow(RowKind::Memo, L"", L"", {});
+    memo.edit = MemoCtl(IdNoteEdit);
+    no.rows.push_back(std::move(memo));
+    no.rows.push_back(MakeRow(RowKind::Control, L"Show it under the title bar", L"Click it there to edit it",
+                              {Add(ui::CreateToggle(panel, IdNoteShow, true), IdNoteShow)}));
+    Section& more = Sec(L"More");
+    more.rows.push_back(MakeRow(RowKind::Control, L"Everything else", L"Colors, icons, filters, rules …",
+                                {Add(ui::CreateButton(panel, IdPanelAll, L"All settings…"), IdPanelAll)}));
+}
+
+void Impl::SetEdit(int id, const std::wstring& text) {
+    HWND e = C(id);
+    if (!e) return;
+    const int len = GetWindowTextLengthW(e);
+    std::wstring cur((size_t)len + 1, L'\0');
+    GetWindowTextW(e, cur.data(), len + 1);
+    cur.resize((size_t)len);
+    if (cur != text) SetWindowTextW(e, text.c_str());
+}
+
+void Impl::LoadTitleExtras(const FrameSettings& s) {
+    SetVal(IdTitleCount, s.titleCount ? 1 : 0);
+    const int kind = s.titleIcon.empty() ? 0 : (s.titleIcon == L"-" ? 1 : 2);
+    SetVal(IdTitleIconKind, kind);
+    if (C(IdTitleEmoji) && GetFocus() != C(IdTitleEmoji)) SetEdit(IdTitleEmoji, kind == 2 ? s.titleIcon : std::wstring());
+    Enable(IdTitleEmoji, kind == 2 && target != 0);
+    SetVal(IdTitleItalic, s.titleItalic ? 1 : 0);
+    SetVal(IdTitleUpper, s.titleUpper ? 1 : 0);
+    SetVal(IdTitleSpacing, Clamp(s.titleSpacing, 0, 2));
+    SetVal(IdTitleBar, Clamp(s.titleBar, 0, 2));
 }
 
 void Impl::BuildIcons() {
@@ -661,12 +844,17 @@ void Impl::BuildFolder() {
         folderPageMore = MoreFolderRows();
         for (size_t i = 0; i < folderPageMore; ++i) {
             const int id = IdAlsoRemoveFirst + (int)i;
-            fr.rows.push_back(MakeRow(RowKind::Control, Cur().moreFolders[i], L"Also shown in this frame",
+            const std::wstring& path = Cur().moreFolders[i];   // (its name first: a long path is cut at the end)
+            const std::wstring name = fileops::FileNameOf(path);
+            fr.rows.push_back(MakeRow(RowKind::Control, L"Also shown here: " + (name.empty() ? path : name), path,
                                       {Add(ui::CreateButton(panel, id, L"Remove"), id)}));
         }
         fr.rows.push_back(MakeRow(RowKind::Control, L"Show another folder in this frame too",
                                   L"Side by side - a small badge shows which folder an item is in",
                                   {Add(ui::CreateButton(panel, IdAlsoAdd, L"Add a folder…"), IdAlsoAdd)}));
+        if (folderPageMore > 0)
+            fr.rows.push_back(MakeRow(RowKind::Control, L"Group by folder", L"Each folder's items under its name",
+                                      {Add(ui::CreateToggle(panel, IdGroupByFolder, false), IdGroupByFolder)}));
     }
     const Frame* tf = App::Get().FindFrame(target);
     const bool tab = tf && tf->IsTabbed();
@@ -717,6 +905,12 @@ void Impl::BuildFolder() {
     ms.ctlW = 160;
     fi.rows.push_back(std::move(ms));
     fi.rows.push_back(MakeRow(RowKind::Control, L"Hide folders", L"Show files only", {Add(ui::CreateToggle(panel, IdFilterFilesOnly, false), IdFilterFilesOnly)}));
+    Section& nt = Sec(L"Note");   // the frame's note, under its title bar
+    Row memo = MakeRow(RowKind::Memo, L"", L"", {});
+    memo.edit = MemoCtl(IdNoteEdit);
+    nt.rows.push_back(std::move(memo));
+    nt.rows.push_back(MakeRow(RowKind::Control, L"Show it under the title bar", L"Click it there to edit it",
+                              {Add(ui::CreateToggle(panel, IdNoteShow, true), IdNoteShow)}));
     Section& nf = Sec(L"New frame");
     std::vector<std::wstring> smart{L"Choose…"};
     for (int i = 0; i < App::SmartCount; ++i) smart.push_back(App::SmartFrameName(i));
@@ -1170,6 +1364,41 @@ void Impl::LoadValues() {
         ui::SetColor(C(IdTitleColor), s.titleColorAuto ? MixColor(s.color, RGB(0, 0, 0), 0.22f) : s.titleColor);
         SetVal(IdTitleTextAuto, s.titleTextAuto ? 1 : 0);
         ui::SetColor(C(IdTitleText), s.titleTextColor);
+        LoadTitleExtras(s);
+        break;
+    }
+    case kPanelPage: {
+        if (C(IdTitleEdit) && GetFocus() != C(IdTitleEdit)) SetEdit(IdTitleEdit, s.title);
+        int si = 0;
+        for (int i = 0; i < (int)ARRAYSIZE(kTitleSizes); ++i)
+            if (kTitleSizes[i] == s.titleSize) si = i;
+        SetCombo(IdTitleSize, si);
+        SetVal(IdTitleBold, s.titleBold ? 1 : 0);
+        SetVal(IdTitleAlign, (int)s.titleAlign);
+        SetVal(IdTitleColorAuto, s.titleColorAuto ? 1 : 0);
+        ui::SetColor(C(IdTitleColor), s.titleColorAuto ? MixColor(s.color, RGB(0, 0, 0), 0.22f) : s.titleColor);
+        SetVal(IdTitleTextAuto, s.titleTextAuto ? 1 : 0);
+        ui::SetColor(C(IdTitleText), s.titleTextColor);
+        LoadTitleExtras(s);
+        if (const Frame* f = App::Get().FindFrame(target)) {
+            const std::vector<std::wstring> all = f->AllFolders(), on = f->ShownFolders();
+            for (int i = 0; i < (int)all.size() && i < kMaxPanelFolders; ++i) {
+                const bool shown = std::any_of(on.begin(), on.end(), [&](const std::wstring& x) { return fileops::SamePath(x, all[i]); });
+                SetVal(IdPanelFolderOnFirst + i, shown ? 1 : 0);
+                Enable(IdPanelFolderOnFirst + i, all.size() > 1);   // (a single folder stays on)
+            }
+            SetVal(IdGroupByFolder, s.groupByFolder ? 1 : 0);
+            Enable(IdGroupByFolder, on.size() > 1);
+        }
+        if (C(IdNoteEdit) && GetFocus() != C(IdNoteEdit)) {
+            std::wstring text;   // (the edit wants CR LF)
+            for (wchar_t ch : s.note) {
+                if (ch == L'\n') text += L'\r';
+                text += ch;
+            }
+            SetEdit(IdNoteEdit, text);
+        }
+        SetVal(IdNoteShow, s.showNote ? 1 : 0);
         break;
     }
     case SettingsWindow::PageIcons: {
@@ -1209,6 +1438,18 @@ void Impl::LoadValues() {
         SetCombo(IdFilterOlder, target ? ChoiceIndex(kOlderDays, s.hideOlderDays) : 0);
         SetCombo(IdFilterMinSize, target ? ChoiceIndex(kMinSizes, s.minSizeMB) : 0);
         SetVal(IdFilterFilesOnly, target && s.filesOnly ? 1 : 0);
+        SetVal(IdGroupByFolder, s.groupByFolder ? 1 : 0);
+        if (C(IdNoteEdit) && GetFocus() != C(IdNoteEdit)) {
+            std::wstring text;
+            if (target)
+                for (wchar_t ch : s.note) {
+                    if (ch == L'\n') text += L'\r';
+                    text += ch;
+                }
+            SetEdit(IdNoteEdit, text);
+        }
+        SetVal(IdNoteShow, s.showNote ? 1 : 0);
+        for (int id : {IdNoteEdit, IdNoteShow, IdGroupByFolder}) Enable(id, target != 0);
         SetCombo(IdRuleGroup, 0);
         UpdateRulePreview();
         UpdateRuleOrderRow();
@@ -1359,6 +1600,13 @@ void Impl::PositionRow(Row& r) {
     case RowKind::Text:
         r.labelRight = r.rc.right - pad;
         break;
+    case RowKind::Memo:   // the whole row: a box with the edit inside
+        r.editBox = RECT{r.rc.left + pad, r.rc.top + P(12), r.rc.right - pad, r.rc.bottom - P(12)};
+        if (r.edit)
+            SetWindowPos(r.edit, nullptr, r.editBox.left + P(8), r.editBox.top + P(6), RcW(r.editBox) - P(12), RcH(r.editBox) - P(10),
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        r.labelRight = r.rc.left;
+        break;
     default:
         for (size_t i = r.ctls.size(); i-- > 0;) place(r.ctls[i], i == 0 ? r.ctlW : 0);
         r.labelRight = x;
@@ -1370,13 +1618,17 @@ void Impl::Layout() {
     RECT rc;
     GetClientRect(panel, &rc);
     const int W = RcW(rc);
-    const int left = P(36);
-    const int right = std::max(left + P(320), std::min(W - P(36), left + P(880)));
-    int y = P(26) - scroll;
-    titleRc = RECT{left, y, right, y + P(40)};
-    y += P(42);
-    subtitleRc = RECT{left, y, right, y + P(22)};
-    y += P(38);
+    const int left = compact ? P(10) : P(36);
+    const int right = compact ? std::max(left + P(100), W - P(10)) : std::max(left + P(320), std::min(W - P(36), left + P(880)));
+    int y = (compact ? P(2) : P(26)) - scroll;
+    if (compact) {   // (the frame panel: no page title)
+        titleRc = subtitleRc = RECT{};
+    } else {
+        titleRc = RECT{left, y, right, y + P(40)};
+        y += P(42);
+        subtitleRc = RECT{left, y, right, y + P(22)};
+        y += P(38);
+    }
     if (frameCombo) {
         const int ch = CtlSize(frameCombo, 300).cy;
         frameLabelRc = RECT{left, y, left + P(70), y + ch};
@@ -1396,12 +1648,13 @@ void Impl::Layout() {
         noteRc = RECT{};
     }
     for (Section& s : sections) {
-        s.header = RECT{left, y, right, y + P(24)};
-        y += P(30);
+        s.header = RECT{left, y, right, y + P(compact ? 22 : 24)};
+        y += P(compact ? 26 : 30);
         const int cardTop = y;
         for (Row& r : s.rows) {
-            int h = r.desc.empty() ? P(54) : P(64);
+            int h = r.desc.empty() ? P(compact ? 42 : 54) : P(compact ? 52 : 64);
             if (r.kind == RowKind::Wide && !r.ctls.empty()) h = ui::IdealSize(r.ctls[0]).cy + P(28);
+            if (r.kind == RowKind::Memo) h = 4 * TextHeight(ui::Font(ui::FontKind::Body, dpi), L"Ag", 1000) + P(44);
             if (r.kind == RowKind::Text)
                 h = P(20) + TextHeight(ui::Font(ui::FontKind::BodyStrong, dpi), r.label, right - left - P(32)) +
                     P(4) + TextHeight(ui::Font(ui::FontKind::Body, dpi), r.desc, right - left - P(32)) + P(18);
@@ -1411,7 +1664,7 @@ void Impl::Layout() {
             y += h;
         }
         s.card = RECT{left, cardTop, right, y};
-        y += P(30);
+        y += P(compact ? 14 : 30);
     }
     contentH = y + scroll + P(10);
     UpdateScrollbar();
@@ -1509,7 +1762,7 @@ void Impl::PaintPanel(HDC dc) {
             c.FillRect(r.left + 1, r.bottom - 1, r.right - 1, r.bottom, Premul(t.separator, 255));
         }
         for (const Row& r : s.rows) {
-            if (r.kind != RowKind::Edit) continue;
+            if (r.kind != RowKind::Edit && r.kind != RowKind::Memo) continue;
             const bool focus = r.edit && GetFocus() == r.edit;
             const bool en = r.edit && IsWindowEnabled(r.edit);
             const RECT& b = r.editBox;
@@ -1519,8 +1772,10 @@ void Impl::PaintPanel(HDC dc) {
         }
     }
     // text
-    GdiText(c, kNav[page].text, titleRc, ui::Font(ui::FontKind::Title, dpi), t.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    GdiText(c, kSubtitles[page], subtitleRc, ui::Font(ui::FontKind::Body, dpi), t.textDim, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (!compact) {
+        GdiText(c, kNav[page].text, titleRc, ui::Font(ui::FontKind::Title, dpi), t.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        GdiText(c, kSubtitles[page], subtitleRc, ui::Font(ui::FontKind::Body, dpi), t.textDim, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
     if (frameCombo)
         GdiText(c, L"Frame", frameLabelRc, ui::Font(ui::FontKind::Body, dpi), t.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     if (!note.empty())
@@ -1610,7 +1865,89 @@ void Impl::OnCommand(int id, int code, HWND from) {
     const bool changed = code == ui::CN_CHANGED || code == ui::CN_COMMIT;
     const bool clicked = code == BN_CLICKED;
     const int v = from ? (IsCombo(from) ? (int)SendMessageW(from, CB_GETCURSEL, 0, 0) : ui::GetValue(from)) : 0;
+    if (id >= IdPanelFolderOnFirst && id < IdPanelFolderOnFirst + kMaxPanelFolders) {   // the frame panel: a folder on / off
+        if (changed && target) {
+            Frame* f = app.FindFrame(target);
+            if (f && !app.SetFolderShown(f, id - IdPanelFolderOnFirst, v != 0)) SetVal(id, 1);   // (the last one stays on)
+            LoadValues();
+        }
+        return;
+    }
+    if (id >= IdPanelForgetFirst && id < IdPanelForgetFirst + kMaxPanelFolders) {   // ... Remove (from its list)
+        if (clicked && target) {
+            app.RemoveFolderFrom(app.FindFrame(target), id - IdPanelForgetFirst);
+            PostMessageW(hwnd, WM_APP_REBUILD, 0, 0);
+        }
+        return;
+    }
     switch (id) {
+    case IdTitleCount: if (changed) Update([v](FrameSettings& s) { s.titleCount = v != 0; }); break;
+    case IdStyleBold:
+    case IdStyleItalic:
+    case IdStyleUpper:
+        if (clicked && target) {
+            Update([id](FrameSettings& s) {
+                if (id == IdStyleBold) s.titleBold = !s.titleBold;
+                else if (id == IdStyleItalic) s.titleItalic = !s.titleItalic;
+                else s.titleUpper = !s.titleUpper;
+            });
+            PostMessageW(hwnd, WM_APP_REBUILD, 0, 0);   // (the button shows its new state)
+        }
+        break;
+    case IdTitleItalic: if (changed) Update([v](FrameSettings& s) { s.titleItalic = v != 0; }); break;
+    case IdTitleUpper: if (changed) Update([v](FrameSettings& s) { s.titleUpper = v != 0; }); break;
+    case IdTitleSpacing: if (changed) Update([v](FrameSettings& s) { s.titleSpacing = Clamp(v, 0, 2); }); break;
+    case IdTitleBar: if (changed) Update([v](FrameSettings& s) { s.titleBar = Clamp(v, 0, 2); }); break;
+    case IdGroupByFolder: if (changed) Update([v](FrameSettings& s) { s.groupByFolder = v != 0; }); break;
+    case IdNoteShow: if (changed) Update([v](FrameSettings& s) { s.showNote = v != 0; }); break;
+    case IdTitleIconKind:
+        if (changed && target) {
+            std::wstring icon = v == 0 ? std::wstring() : (v == 1 ? std::wstring(L"-") : std::wstring());
+            if (v == 2) {   // the emoji typed, or a star to start with
+                wchar_t buf[32] = {};
+                if (HWND e = C(IdTitleEmoji)) GetWindowTextW(e, buf, ARRAYSIZE(buf));
+                icon = buf;
+                if (icon.empty() || icon == L"-") {
+                    icon = L"⭐";
+                    loading = true;
+                    SetEdit(IdTitleEmoji, icon);
+                    loading = false;
+                }
+            }
+            Update([icon](FrameSettings& s) { s.titleIcon = icon; });
+            Enable(IdTitleEmoji, v == 2);
+            if (compact && panelEmoji != (v == 2)) PostMessageW(hwnd, WM_APP_REBUILD, 0, 0);   // (the Emoji box comes or goes)
+            else if (v == 2 && C(IdTitleEmoji)) SetFocus(C(IdTitleEmoji));
+        }
+        break;
+    case IdTitleEmoji:
+        if (code == EN_CHANGE && target && Val(IdTitleIconKind) == 2) {
+            wchar_t buf[32] = {};
+            GetWindowTextW(from, buf, ARRAYSIZE(buf));
+            std::wstring icon = buf;
+            while (!icon.empty() && iswspace(icon.back())) icon.pop_back();
+            while (!icon.empty() && iswspace(icon.front())) icon.erase(0, 1);
+            if (icon == L"-") icon.clear();
+            Update([icon](FrameSettings& s) { s.titleIcon = icon; });
+        }
+        if (code == EN_SETFOCUS || code == EN_KILLFOCUS) InvalidateRect(panel, nullptr, FALSE);
+        break;
+    case IdNoteEdit:
+        if (code == EN_CHANGE && target) {
+            const int len = GetWindowTextLengthW(from);
+            std::wstring raw((size_t)len + 1, L'\0');
+            GetWindowTextW(from, raw.data(), len + 1);
+            raw.resize((size_t)len);
+            std::wstring text;
+            for (wchar_t ch : raw)
+                if (ch != L'\r') text += ch;
+            Update([text](FrameSettings& s) { s.note = text; });
+        }
+        if (code == EN_SETFOCUS || code == EN_KILLFOCUS) InvalidateRect(panel, nullptr, FALSE);
+        break;
+    case IdPanelAll:
+        if (clicked) PostMessageW(hwnd, WM_APP_FULLSETTINGS, 0, 0);
+        break;
     case IdFrameCombo:
         if (code == CBN_SELCHANGE && v >= 0 && v < (int)comboIds.size()) {
             target = comboIds[v];
@@ -2070,11 +2407,19 @@ LRESULT CALLBACK Impl::MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE && self->compact) {
+            // The frame panel closes when something else is used - not for its own dialogs (colors, folders).
+            bool ours = false;
+            for (HWND o = reinterpret_cast<HWND>(lp); o && !ours; o = GetWindow(o, GW_OWNER)) ours = o == h;
+            if (!ours) PostMessageW(h, WM_CLOSE, 0, 0);
+            break;
+        }
         if (LOWORD(wp) != WA_INACTIVE && self->panel && !self->loading) {
             // Pick up changes made elsewhere (Ctrl+wheel zoom, frame menus) without rebuilding the page.
             HWND focus = GetFocus();
             if (!focus || (focus != self->C(IdTitleEdit) && focus != self->C(IdFolderEdit) && focus != self->C(IdRules) &&
-                           focus != self->C(IdFilterShowOnly) && focus != self->C(IdFilterHide)))
+                           focus != self->C(IdFilterShowOnly) && focus != self->C(IdFilterHide) && focus != self->C(IdTitleEmoji) &&
+                           focus != self->C(IdNoteEdit)))
                 self->LoadValues();
         }
         break;
@@ -2092,8 +2437,15 @@ LRESULT CALLBACK Impl::MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_REBUILD: {   // the page's texts depend on a choice just made: built again, where it was scrolled to
         const int keep = self->scroll;
         self->BuildPage();
+        self->FitPanel();   // (the frame panel: its size follows its rows)
         self->SetScroll(keep);
         InvalidateRect(self->hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_APP_FULLSETTINGS: {   // the frame panel's "All settings…": the settings window for that frame instead
+        const int t = self->target;
+        DestroyWindow(h);   // (self is gone after this)
+        SettingsWindow::Show(t, SettingsWindow::PageTitle);
         return 0;
     }
     case WM_COMMAND:
@@ -2200,7 +2552,25 @@ LRESULT CALLBACK Impl::PanelProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 } // namespace
 
+void SettingsWindow::ShowPanel(int frameId, POINT anchor) {
+    if (!App::Get().FindFrame(frameId)) return;
+    if (g_impl && g_impl->hwnd) {
+        const bool same = g_impl->compact && g_impl->target == frameId;
+        DestroyWindow(g_impl->hwnd);   // (the settings window, or another frame's panel)
+        if (same) return;              // the gear again: the panel closes
+    }
+    g_impl = new Impl;
+    if (!g_impl->Create(frameId, kPanelPage, true, anchor)) {
+        if (g_impl && g_impl->hwnd) DestroyWindow(g_impl->hwnd);
+        delete g_impl;
+        g_impl = nullptr;
+    }
+}
+
+bool SettingsWindow::PanelShown(int frameId) { return g_impl && g_impl->hwnd && g_impl->compact && (frameId == 0 || g_impl->target == frameId); }
+
 void SettingsWindow::Show(int frameId, int page) {
+    if (g_impl && g_impl->hwnd && g_impl->compact) DestroyWindow(g_impl->hwnd);   // (the frame panel gives way)
     if (g_impl && g_impl->hwnd) {
         Impl* self = g_impl;
         if (frameId && App::Get().FindFrame(frameId)) self->target = frameId;
@@ -2228,6 +2598,19 @@ void SettingsWindow::Close() {
 
 void SettingsWindow::OnFramesChanged() {
     if (!g_impl || !g_impl->hwnd) return;
+    if (g_impl->compact) {   // the frame panel: gone with its frame; rows for folders added or removed
+        if (!App::Get().FindFrame(g_impl->target)) {
+            DestroyWindow(g_impl->hwnd);
+            return;
+        }
+        const Frame* f = App::Get().FindFrame(g_impl->target);
+        const int rows = std::min((int)f->AllFolders().size(), kMaxPanelFolders);
+        const bool built = g_impl->C(IdPanelFolderOnFirst + rows - 1) && !g_impl->C(IdPanelFolderOnFirst + rows);
+        if (!f->IsDesktopFrame() && !built) {
+            PostMessageW(g_impl->hwnd, WM_APP_REBUILD, 0, 0);
+            return;
+        }
+    }
     if (g_impl->frameCombo) g_impl->FillFrameCombo();
     if (g_impl->page == PageFolder && g_impl->FolderPageStale()) {
         HWND focus = GetFocus();

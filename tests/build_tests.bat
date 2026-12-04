@@ -48,7 +48,7 @@ if not exist "%OBJ%\app" mkdir "%OBJ%\app"
 if not exist "%OBJ%\tests" mkdir "%OBJ%\tests"
 del /q "%OBJ%\*.obj" "%OBJ%\app\*.obj" "%OBJ%\tests\*.obj" 2>nul
 set "CFLAGS=/nologo /std:c++20 /utf-8 /W4 /permissive- /EHsc /MP /DUNICODE /D_UNICODE /DNOMINMAX /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /I src\common /I src\app /O2 /MT /DNDEBUG"
-set "LIBS=user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib comctl32.lib comdlg32.lib shlwapi.lib advapi32.lib uuid.lib propsys.lib shcore.lib dwmapi.lib windowscodecs.lib winhttp.lib bcrypt.lib version.lib ws2_32.lib"
+set "LIBS=user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib comctl32.lib comdlg32.lib shlwapi.lib advapi32.lib uuid.lib propsys.lib shcore.lib dwmapi.lib windowscodecs.lib winhttp.lib bcrypt.lib version.lib ws2_32.lib d2d1.lib dwrite.lib"
 set "SRCS="
 for %%f in (src\app\*.cpp) do if /i not "%%~nxf"=="main.cpp" call set "SRCS=%%SRCS%% "%%f""
 if not exist "%ROOT%\build\bin\DeskFramesExplorer.dll" ( echo [error] run build.bat first: the tests carry build\bin\DeskFramesExplorer.dll & exit /b 1 )

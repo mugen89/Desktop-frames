@@ -82,7 +82,10 @@ public:
     bool IsPeeking() const { return m_peek; }
     int PrevTabId() const { return m_prevTabId; }               // the tab shown before this one
     void SetPrevTabId(int id) { m_prevTabId = id; }
-    const ImagePtr& TitleIcon() const { return m_titleIcon; }
+    ImagePtr TitleIcon() const;                                 // what its title shows: the folder's icon, an emoji, none
+    std::wstring TitleLine() const;                             // its title as shown: with the item count, UPPERCASE ...
+    void BeginNoteEdit();                                       // edit the frame's note in place
+    bool NoteShown() const;
     std::wstring TipText() const;                               // what the title bar tooltip shows
     int TabIdAt(POINT screenPt) const;                          // tab header under a point (frame id), 0 = none
     void SetDropTab(int frameId);                               // drag & drop over a tab header (highlight)
@@ -94,6 +97,7 @@ public:
     // Several folders in one frame (a folder frame with more folders): shown through a Windows library file.
     bool HasSeveralFolders() const { return m_s.kind == FrameKind::Folder && !m_s.moreFolders.empty() && !m_s.folder.empty(); }
     std::vector<std::wstring> AllFolders() const;    // its folder and the more folders
+    std::vector<std::wstring> ShownFolders() const;  // ... without the ones turned off (Folders in the frame panel)
     std::wstring LibraryFile() const;                // <settings folder>\libraries\Frame<id>.library-ms
     bool KeepsFilesOnDesktop() const { return IsDesktopStore(m_s); }   // its items stay on the desktop (hidden there)
     bool HasOwnFolder() const { return IsFolderStore(m_s); }           // its items are in a folder of its own
@@ -147,7 +151,8 @@ public:
 
 private:
     enum class State { Loading, Normal, NeedsFolder, Missing };
-    enum class HitKind { None, Resize, Title, BtnBack, BtnCollapse, BtnMenu, BtnClose, Item, Empty, ScrollThumb, ScrollTrack, Header, Action, Tab };
+    enum class HitKind { None, Resize, Title, BtnBack, BtnCollapse, BtnMenu, BtnClose, Item, Empty, ScrollThumb, ScrollTrack, Header, Action, Tab,
+                         BtnPanel, Note };
     struct Hit {
         HitKind kind = HitKind::None;
         int index = -1;   // item / action / header column
@@ -436,6 +441,32 @@ private:
     Mask m_filterMask;                   // the typed filter's pill
     bool m_library = false;              // it shows a library of its folders (several folders)
     std::vector<Mask> m_sourceMasks;     // the letters of the source badges
+    // Several folders, grouped by folder: a header over each folder's items (content coordinates).
+    struct FolderGroup {
+        int source = -1;
+        int first = 0, count = 0;
+        RECT rc{};
+    };
+    std::vector<FolderGroup> m_groups;
+    std::unordered_map<std::wstring, Mask> m_groupMasks;
+    bool GroupsShown() const;
+    int SourceIndex(Item& it) const;     // it.source, looked up once
+    void LayoutGroups(int avail);
+    void RenderGroups(Canvas& c, const RECT& vr);
+    int NavigateGrouped(int cur, UINT vk) const;   // arrow keys over grouped items (rows no longer line up)
+    // The frame's note, under the title bar.
+    int m_noteH = 0;
+    Mask m_noteMask;
+    std::wstring m_noteMaskText;
+    int m_noteMaskW = -1;
+    void UpdateNoteHeight();
+    RECT NoteRect() const;
+    void RenderNote(Canvas& c);
+    bool m_renameFrameNote = false;      // the edit is the frame's note (several lines)
+    // An emoji as the title's icon (drawn in color with DirectWrite), made when needed.
+    mutable ImagePtr m_titleEmoji;
+    mutable std::wstring m_titleEmojiKey;
+    int TitleSpacingPx() const;
     std::wstring m_filterMaskText;
     int m_filterMaskW = -1;
     Mask m_headerMasks[4];

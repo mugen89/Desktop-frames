@@ -48,7 +48,7 @@ if /i "%CONFIG%"=="Release" (
   set "CFLAGS=%CFLAGS% /Od /Zi /MTd /D_DEBUG /Fd%OBJ%\"
   set "LFLAGS=%LFLAGS% /DEBUG /INCREMENTAL:NO"
 )
-set "LIBS=user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib comctl32.lib comdlg32.lib shlwapi.lib advapi32.lib uuid.lib propsys.lib shcore.lib dwmapi.lib winhttp.lib bcrypt.lib version.lib"
+set "LIBS=user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib comctl32.lib comdlg32.lib shlwapi.lib advapi32.lib uuid.lib propsys.lib shcore.lib dwmapi.lib winhttp.lib bcrypt.lib version.lib d2d1.lib dwrite.lib"
 
 rem ---- 0. Explorer add-in (runs inside explorer.exe; DeskFrames.exe carries it) --
 echo.
