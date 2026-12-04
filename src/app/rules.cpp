@@ -46,22 +46,49 @@ std::wstring Normalize(const std::wstring& text) {
 
 std::wstring AddPatterns(const std::wstring& text, const std::wstring& more) { return Normalize(text + L";" + more); }
 
+static bool MatchesOne(const std::wstring& pattern, const std::wstring& fileName, bool isFolder) {
+    if (_wcsicmp(pattern.c_str(), kFolders) == 0) return isFolder;
+    return PathMatchSpecW(fileName.c_str(), pattern.c_str()) != FALSE;
+}
+
+// Any of the plain patterns matches (`any`), any of the exceptions matches (`except`); whether there are plain ones.
+static bool Check(const std::wstring& text, const std::wstring& fileName, bool isFolder, bool& any, bool& except) {
+    any = except = false;
+    bool plain = false;
+    for (const auto& p : Split(text)) {
+        if (p[0] == L'!') {
+            if (p.size() > 1 && MatchesOne(p.substr(1), fileName, isFolder)) except = true;
+        } else {
+            plain = true;
+            if (MatchesOne(p, fileName, isFolder)) any = true;
+        }
+    }
+    return plain;
+}
+
 bool Matches(const std::wstring& text, const std::wstring& fileName, bool isFolder) {
     if (fileName.empty()) return false;
-    for (const auto& p : Split(text)) {
-        if (_wcsicmp(p.c_str(), kFolders) == 0) {
-            if (isFolder) return true;
-            continue;
-        }
-        if (PathMatchSpecW(fileName.c_str(), p.c_str())) return true;
-    }
-    return false;
+    bool any = false, except = false;
+    Check(text, fileName, isFolder, any, except);
+    return any && !except;
 }
+
+bool Shows(const std::wstring& filter, const std::wstring& fileName, bool isFolder) {
+    if (fileName.empty()) return false;
+    bool any = false, except = false;
+    const bool plain = Check(filter, fileName, isFolder, any, except);
+    return (!plain || any) && !except;
+}
+
+static std::wstring g_testDesktop;
+
+void SetTestDesktop(const std::wstring& dir) { g_testDesktop = dir; }
 
 std::vector<DesktopFile> DesktopFiles() {
     std::vector<DesktopFile> out;
     for (REFKNOWNFOLDERID id : {FOLDERID_Desktop, FOLDERID_PublicDesktop}) {
-        const std::wstring dir = KnownFolderPath(id);
+        if (!g_testDesktop.empty() && id != FOLDERID_Desktop) continue;
+        const std::wstring dir = g_testDesktop.empty() ? KnownFolderPath(id) : g_testDesktop;
         if (dir.empty()) continue;
         WIN32_FIND_DATAW fd{};
         HANDLE h = FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);

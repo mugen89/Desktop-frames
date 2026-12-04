@@ -346,6 +346,10 @@ bool RemoveEmptyFrameFolder(const std::wstring& folder) {
 }
 
 // ---- moving ----------------------------------------------------------------------------------------------
+static std::function<void(const std::wstring&, const std::wstring&)> g_movedHook;
+
+void SetMovedHook(std::function<void(const std::wstring& from, const std::wstring& to)> hook) { g_movedHook = std::move(hook); }
+
 HRESULT Move(const std::vector<std::wstring>& sources, const std::wstring& destFolder, HWND owner, DWORD flags,
              std::vector<MoveResult>& results) {
     results.clear();
@@ -389,6 +393,7 @@ HRESULT Move(const std::vector<std::wstring>& sources, const std::wstring& destF
             r.hr = hr;   // e.g. the user cancelled before it came to this item
         }
         if (r.dest.empty()) all = false;
+        else if (g_movedHook) g_movedHook(r.source, r.dest);
         Log(L"files: move \"%s\" -> \"%s\" (0x%08lx)", r.source.c_str(), r.dest.c_str(), (unsigned long)r.hr);
     }
     sink->Release();

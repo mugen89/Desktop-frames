@@ -26,14 +26,28 @@ enum CtlId : int {
     IdLabelLines, IdSort, IdSortDesc, IdFoldersFirst, IdShowHidden, IdThumbs, IdShowExt,
     IdTitleEdit = 1400, IdFolderEdit, IdBrowse, IdOpenExplorer, IdRemoveFrame, IdNewFrame, IdNewDesktopFrame, IdReturnAll,
     IdLock = 1500, IdSnap, IdHoverExpand, IdDrawToCreate, IdPushIcons, IdSaveIcons, IdRestoreIcons, IdAutostart,
-    IdOpenOnDblClick, IdDesktopStore, IdAddinStatus,
+    IdOpenOnDblClick, IdDesktopStore, IdAddinStatus, IdTypeInFrames,
     IdOpenConfig = 1600, IdProjectPage, IdCheckUpdates, IdInstallUpdate, IdCancelUpdate, IdReleasePage, IdAutoUpdate,
     IdQuickHide = 1700, IdQuickHideIcons, IdQuickHideKey, IdPeekKey, IdRecoverIcons,
     IdRules = 1800, IdRuleGroup, IdSortNow,
     IdLayoutName = 1900, IdLayoutSave, IdLayoutList, IdLayoutRestore, IdLayoutDelete, IdMonitorLayouts,
+    IdFilterShowOnly = 2000, IdFilterHide, IdFilterOlder, IdFilterMinSize, IdFilterFilesOnly, IdFolderSizes,
+    IdRuleEarlier, IdRuleLater, IdLabels, IdUndoRemove, IdCleanup, IdCleanupDays, IdCleanupFrame, IdCleanupNow,
+    IdAlsoAdd = 2100, IdSmartCombo, IdMoveToMenu, IdAlsoRemoveFirst = 2110,   // + index of the more folder (up to kMaxMoreRows)
 };
 
 const int kTitleSizes[] = {0, 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28};
+// Filters: the choices of "Hide items not changed for" (days) and "Hide files smaller than" (MB); 0 = off.
+const int kOlderDays[] = {0, 1, 7, 30, 90, 365};
+constexpr size_t kMaxMoreRows = 20;   // more folders listed on the Folder page
+const int kCleanupDays[] = {30, 60, 90, 180, 365};
+const int kMinSizes[] = {0, 1, 10, 100, 1024};
+
+template <size_t N> int ChoiceIndex(const int (&values)[N], int v) {
+    for (size_t i = 0; i < N; ++i)
+        if (values[i] == v) return (int)i;
+    return 0;
+}
 const int kLabelSizes[] = {0, 8, 9, 10, 11, 12, 14, 16, 18, 20};
 
 struct NavItem { const wchar_t* text; wchar_t glyph; };
@@ -52,6 +66,9 @@ const wchar_t* const kSubtitles[] = {
 };
 
 enum class RowKind { Control, Slider, Edit, Wide, Text };
+// Text rows whose text changes while the page is shown (found by this number).
+enum DynRow { DynNone = 0, DynRulePreview };
+constexpr UINT_PTR kRulePreviewTimer = 7;
 
 struct Row {
     RowKind kind = RowKind::Control;
@@ -63,6 +80,7 @@ struct Row {
     std::wstring value;       // Slider rows: value text shown left of the slider
     RECT rc{}, editBox{}, valueRc{};
     int labelRight = 0;
+    int dyn = DynNone;
 };
 
 struct Section {
@@ -200,6 +218,7 @@ public:
     bool folderPageOwnFolder = false;    // ... that keeps its files in a folder of its own
     bool folderPageForTab = false;       // ... for a tab of a tabbed frame
     std::vector<int> comboIds;
+    std::vector<int> cleanupIds;   // the frames in the "Move them into" list (0 = a new one)
     int navHot = -1;
     bool navTracking = false;
     int scroll = 0, contentH = 0;
@@ -236,6 +255,10 @@ public:
     void BuildUpdates();
     void RefreshUpdates();
     void CommitRules();
+    void CommitFilters();
+    void SetDynText(int dyn, const std::wstring& desc);   // a Text row's text (the page is laid out again)
+    void UpdateRulePreview();                              // what the typed rules would take from the desktop now
+    void UpdateRuleOrderRow();
     void SaveLayout();
     HWND HotkeyCombo(int id, const std::wstring& current, std::vector<std::wstring>& choices);
     void FillFrameCombo();
@@ -256,8 +279,11 @@ public:
     bool TargetHasOwnFolder() const;
     bool TargetIsTab() const;
     bool FolderPageStale() const {
-        return TargetIsDesktopFrame() != folderPageForDesktop || TargetHasOwnFolder() != folderPageOwnFolder || TargetIsTab() != folderPageForTab;
+        return TargetIsDesktopFrame() != folderPageForDesktop || TargetHasOwnFolder() != folderPageOwnFolder || TargetIsTab() != folderPageForTab ||
+               MoreFolderRows() != folderPageMore;
     }
+    size_t MoreFolderRows() const { return target ? std::min(Cur().moreFolders.size(), kMaxMoreRows) : 0; }
+    size_t folderPageMore = 0;   // rows built for the frame's more folders
     const FrameSettings& Cur() const;
     int NavAt(POINT pt) const;
     RECT NavRect(int i) const;
@@ -579,6 +605,8 @@ void Impl::BuildIcons() {
                                    {Add(ui::CreateToggle(panel, IdThumbs, true), IdThumbs)}));
     content.rows.push_back(MakeRow(RowKind::Control, L"Always show file extensions", L"Otherwise the Windows setting is used",
                                    {Add(ui::CreateToggle(panel, IdShowExt, false), IdShowExt)}));
+    content.rows.push_back(MakeRow(RowKind::Control, L"Folder sizes in the Details view", L"Worked out in the background",
+                                   {Add(ui::CreateToggle(panel, IdFolderSizes, false), IdFolderSizes)}));
 }
 
 bool Impl::TargetIsTab() const {
@@ -629,6 +657,16 @@ void Impl::BuildFolder() {
         f.edit = EditCtl(IdFolderEdit);
         f.editW = 420;
         fr.rows.push_back(std::move(f));
+        // More folders in the same frame: their items side by side, a small badge shows where each one is.
+        folderPageMore = MoreFolderRows();
+        for (size_t i = 0; i < folderPageMore; ++i) {
+            const int id = IdAlsoRemoveFirst + (int)i;
+            fr.rows.push_back(MakeRow(RowKind::Control, Cur().moreFolders[i], L"Also shown in this frame",
+                                      {Add(ui::CreateButton(panel, id, L"Remove"), id)}));
+        }
+        fr.rows.push_back(MakeRow(RowKind::Control, L"Show another folder in this frame too",
+                                  L"Side by side - a small badge shows which folder an item is in",
+                                  {Add(ui::CreateButton(panel, IdAlsoAdd, L"Add a folder…"), IdAlsoAdd)}));
     }
     const Frame* tf = App::Get().FindFrame(target);
     const bool tab = tf && tf->IsTabbed();
@@ -643,17 +681,49 @@ void Impl::BuildFolder() {
         r.editW = 400;
         SendMessageW(r.edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"e.g. *.pdf; *.docx; Invoice*"));
         ru.rows.push_back(std::move(r));
+        Row pv = MakeRow(RowKind::Text, L"On the desktop now", L" ", {});
+        pv.dyn = DynRulePreview;
+        ru.rows.push_back(std::move(pv));
         std::vector<std::wstring> groups{L"Add a group…"};
         for (const auto& g : rules::Groups()) groups.push_back(g.name);
         Row add = MakeRow(RowKind::Control, L"Add a group of file types", L"Documents, images, installers, shortcuts, folders …",
                           {Combo(IdRuleGroup, groups)});
         add.ctlW = 200;
         ru.rows.push_back(std::move(add));
+        ru.rows.push_back(MakeRow(RowKind::Control, L"Rule order", L" ",
+                                  {Add(ui::CreateButton(panel, IdRuleEarlier, L"Earlier"), IdRuleEarlier),
+                                   Add(ui::CreateButton(panel, IdRuleLater, L"Later"), IdRuleLater)}));
         ru.rows.push_back(MakeRow(RowKind::Control, L"Icons already on the desktop",
                                   L"Moves the ones that match a frame's rules into that frame",
                                   {Add(ui::CreateButton(panel, IdSortNow, L"Sort now"), IdSortNow)}));
     }
+    // Filters: what the frame shows at its top level.
+    Section& fi = Sec(L"Filters");
+    Row so = MakeRow(RowKind::Edit, L"Show only", L"Matching files; folders stay", {});
+    so.edit = EditCtl(IdFilterShowOnly);
+    so.editW = 400;
+    SendMessageW(so.edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"e.g. *.pdf; *.docx  (empty: everything)"));
+    fi.rows.push_back(std::move(so));
+    Row hi = MakeRow(RowKind::Edit, L"Hide", L"Matching files and folders", {});
+    hi.edit = EditCtl(IdFilterHide);
+    hi.editW = 400;
+    SendMessageW(hi.edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"e.g. *.tmp; ~$*"));
+    fi.rows.push_back(std::move(hi));
+    Row od = MakeRow(RowKind::Control, L"Hide items not changed for", L"Not created or changed in that time",
+                     {Combo(IdFilterOlder, {L"Off", L"1 day", L"1 week", L"1 month", L"3 months", L"1 year"})});
+    od.ctlW = 160;
+    fi.rows.push_back(std::move(od));
+    Row ms = MakeRow(RowKind::Control, L"Hide files smaller than", L"", {Combo(IdFilterMinSize, {L"Off", L"1 MB", L"10 MB", L"100 MB", L"1 GB"})});
+    ms.ctlW = 160;
+    fi.rows.push_back(std::move(ms));
+    fi.rows.push_back(MakeRow(RowKind::Control, L"Hide folders", L"Show files only", {Add(ui::CreateToggle(panel, IdFilterFilesOnly, false), IdFilterFilesOnly)}));
     Section& nf = Sec(L"New frame");
+    std::vector<std::wstring> smart{L"Choose…"};
+    for (int i = 0; i < App::SmartCount; ++i) smart.push_back(App::SmartFrameName(i));
+    Row sm = MakeRow(RowKind::Control, L"A smart frame", L"A ready-made view: newest files, large files, screenshots",
+                     {Combo(IdSmartCombo, smart)});
+    sm.ctlW = 200;
+    nf.rows.push_back(std::move(sm));
     nf.rows.push_back(MakeRow(RowKind::Control, L"Show a folder",
                               L"You can also right-click and drag on an empty part of the desktop",
                               {Add(ui::CreateButton(panel, IdNewFrame, L"New frame…", true), IdNewFrame)}));
@@ -672,6 +742,13 @@ void Impl::BuildBehavior() {
     fr.rows.push_back(MakeRow(RowKind::Control, L"Double-click an empty spot inside a frame to open its folder in Explorer",
                               L"Also in the frame menu: Open in Explorer",
                               {Add(ui::CreateToggle(panel, IdOpenOnDblClick, true), IdOpenOnDblClick)}));
+    Row ty = MakeRow(RowKind::Control, L"Typing in a frame", L"Jump to a name, or show only the matching items",
+                     {Add(ui::CreateSegmented(panel, IdTypeInFrames, {L"Jumps to the item", L"Filters the items"}, 0), IdTypeInFrames)});
+    fr.rows.push_back(std::move(ty));
+    fr.rows.push_back(MakeRow(RowKind::Control, L"Labels and notes on icons", L"Right-click an icon in a frame: Label, Add a note",
+                              {Add(ui::CreateToggle(panel, IdLabels, true), IdLabels)}));
+    fr.rows.push_back(MakeRow(RowKind::Control, L"Offer Undo after removing a frame", L"A notification, and the tray menu for 10 minutes",
+                              {Add(ui::CreateToggle(panel, IdUndoRemove, true), IdUndoRemove)}));
     Section& dk = Sec(L"Desktop");
     dk.rows.push_back(MakeRow(RowKind::Control, L"Draw new frames by right-dragging on the desktop",
                               L"A normal right-click still opens the desktop menu",
@@ -679,6 +756,9 @@ void Impl::BuildBehavior() {
     dk.rows.push_back(MakeRow(RowKind::Control, L"Keep desktop icons out from under frames",
                               L"Covered icons move to the nearest free spot (turns off “Auto arrange icons”)",
                               {Add(ui::CreateToggle(panel, IdPushIcons, true), IdPushIcons)}));
+    dk.rows.push_back(MakeRow(RowKind::Control, L"“Move to frame” in the desktop's right-click menu",
+                              L"Right-click desktop icons → Move to frame (a small menu add-on, for you only)",
+                              {Add(ui::CreateToggle(panel, IdMoveToMenu, true), IdMoveToMenu)}));
     dk.rows.push_back(MakeRow(RowKind::Control, L"Desktop icon layout", L"Save the icon positions, or put them back later",
                               {Add(ui::CreateButton(panel, IdSaveIcons, L"Save"), IdSaveIcons),
                                Add(ui::CreateButton(panel, IdRestoreIcons, L"Restore"), IdRestoreIcons)}));
@@ -698,6 +778,19 @@ void Impl::BuildBehavior() {
                                         L"setting while the shortcut is there."
                                   : L"The files stay on the desktop, and DeskFrames hides their icons there. " + App::Get().IconHidingStatus(),
                               {}));
+    Section& cu = Sec(L"Clean-up suggestions");
+    cu.rows.push_back(MakeRow(RowKind::Control, L"Suggest moving old files off the desktop",
+                              L"At most once a week, when 5 or more files have been lying there unused",
+                              {Add(ui::CreateToggle(panel, IdCleanup, true), IdCleanup)}));
+    Row cd = MakeRow(RowKind::Control, L"Files not opened or changed for", L"Shortcuts and folders are left alone",
+                     {Combo(IdCleanupDays, {L"30 days", L"60 days", L"90 days", L"180 days", L"1 year"})});
+    cd.ctlW = 160;
+    cu.rows.push_back(std::move(cd));
+    Row cf = MakeRow(RowKind::Control, L"Move them into", L"", {Combo(IdCleanupFrame, {})});
+    cf.ctlW = 240;
+    cu.rows.push_back(std::move(cf));
+    cu.rows.push_back(MakeRow(RowKind::Control, L"Clean up now", L"Shows which files, then moves them",
+                              {Add(ui::CreateButton(panel, IdCleanupNow, L"Clean up…"), IdCleanupNow)}));
     Section& qh = Sec(L"Quick-hide and Peek");
     qh.rows.push_back(MakeRow(RowKind::Control, L"Double-click an empty spot of the desktop to hide or show all frames",
                               L"Quick-hide, like in Fences - also from the tray icon",
@@ -755,6 +848,25 @@ void Impl::BuildLayouts() {
                                L"layouts without opening the settings.", {}));
 }
 
+void Impl::CommitFilters() {
+    if (target == 0) return;
+    auto text = [this](int id) {
+        HWND e = C(id);
+        if (!e) return std::wstring();
+        wchar_t buf[2048] = {};
+        GetWindowTextW(e, buf, ARRAYSIZE(buf));
+        const std::wstring t = rules::Normalize(buf);
+        if (t != buf) SetWindowTextW(e, t.c_str());
+        return t;
+    };
+    const std::wstring only = text(IdFilterShowOnly), hide = text(IdFilterHide);
+    if (only == Cur().showOnly && hide == Cur().hidePatterns) return;
+    Update([only, hide](FrameSettings& s) {
+        s.showOnly = only;
+        s.hidePatterns = hide;
+    });
+}
+
 void Impl::CommitRules() {
     HWND e = C(IdRules);
     if (!e || target == 0) return;
@@ -764,6 +876,74 @@ void Impl::CommitRules() {
     if (text != buf) SetWindowTextW(e, text.c_str());
     if (text == Cur().rules) return;
     Update([text](FrameSettings& s) { s.rules = text; });
+    UpdateRuleOrderRow();   // (a frame with rules now - or none any more)
+}
+
+void Impl::SetDynText(int dyn, const std::wstring& desc) {
+    for (auto& s : sections)
+        for (auto& r : s.rows)
+            if (r.dyn == dyn && r.desc != desc) {
+                r.desc = desc;
+                Layout();   // (it may need another line)
+                InvalidateRect(panel, nullptr, FALSE);
+                return;
+            }
+}
+
+static std::wstring Ordinal(int n) {
+    const int t = n % 100, u = n % 10;
+    const wchar_t* suffix = (t >= 11 && t <= 13) ? L"th" : u == 1 ? L"st" : u == 2 ? L"nd" : u == 3 ? L"rd" : L"th";
+    return std::to_wstring(n) + suffix;
+}
+
+void Impl::UpdateRulePreview() {
+    if (!C(IdRules)) return;
+    std::wstring text;
+    if (target) {
+        wchar_t buf[2048] = {};
+        GetWindowTextW(C(IdRules), buf, ARRAYSIZE(buf));
+        text = buf;
+    }
+    std::wstring desc;
+    if (target == 0) {
+        desc = L"Choose one frame above to see what its rules take.";
+    } else if (rules::Split(text).empty()) {
+        desc = L"Type file name patterns above: * stands for any text, ? for one character. A pattern that starts with ! "
+               L"leaves those out, e.g. *.pdf; !draft*";
+    } else {
+        const App::RulePreview p = App::Get().PreviewRules(target, text);
+        auto list = [](const std::vector<std::wstring>& names) {
+            std::wstring s;
+            const size_t show = std::min<size_t>(names.size(), 4);
+            for (size_t i = 0; i < show; ++i) s += (i ? L", " : L"") + names[i];
+            if (names.size() > show) s += L" and " + std::to_wstring(names.size() - show) + L" more";
+            return s;
+        };
+        if (p.mine.empty())
+            desc = L"Nothing on the desktop matches now. New items that match will come here by themselves.";
+        else
+            desc = (p.mine.size() == 1 ? std::wstring(L"1 icon matches: ") : std::to_wstring(p.mine.size()) + L" icons match: ") +
+                   list(p.mine) + L". Sort now brings them here.";
+        if (!p.earlier.empty())
+            desc += L" " + std::to_wstring(p.earlier.size()) + (p.earlier.size() == 1 ? L" more matches but goes" : L" more match but go") +
+                    L" to “" + p.earlier.front().second + L"”, whose rules are checked first.";
+    }
+    SetDynText(DynRulePreview, desc);
+}
+
+void Impl::UpdateRuleOrderRow() {
+    if (!C(IdRuleEarlier)) return;
+    const std::vector<Frame*> order = App::Get().RuleFrames();
+    const auto at = std::find_if(order.begin(), order.end(), [this](Frame* f) { return f->Id() == target; });
+    const int n = (int)order.size(), i = at == order.end() ? -1 : (int)(at - order.begin());
+    std::wstring desc;
+    if (target == 0) desc = L"Choose one frame above";
+    else if (i < 0) desc = n == 0 ? L"When several frames' rules match, the first one takes the icon" : L"Checked after the frames that have rules";
+    else if (n == 1) desc = L"The only frame with rules";
+    else desc = Ordinal(i + 1) + L" of " + std::to_wstring(n) + L" frames with rules - the first that matches takes the icon";
+    SetRowDesc(IdRuleEarlier, desc);
+    Enable(IdRuleEarlier, i > 0);
+    Enable(IdRuleLater, i >= 0 && i < n - 1);
 }
 
 void Impl::SaveLayout() {
@@ -1017,13 +1197,21 @@ void Impl::LoadValues() {
         SetVal(IdShowHidden, s.showHidden ? 1 : 0);
         SetVal(IdThumbs, s.thumbnails ? 1 : 0);
         SetVal(IdShowExt, s.showExtensions ? 1 : 0);
+        SetVal(IdFolderSizes, s.folderSizes ? 1 : 0);
         break;
     }
     case SettingsWindow::PageFolder:
         if (HWND e = C(IdTitleEdit)) SetWindowTextW(e, target ? s.title.c_str() : L"");
         if (HWND e = C(IdFolderEdit)) SetWindowTextW(e, target ? s.folder.c_str() : L"");
         if (HWND e = C(IdRules)) SetWindowTextW(e, target ? s.rules.c_str() : L"");
+        if (HWND e = C(IdFilterShowOnly)) SetWindowTextW(e, target ? s.showOnly.c_str() : L"");
+        if (HWND e = C(IdFilterHide)) SetWindowTextW(e, target ? s.hidePatterns.c_str() : L"");
+        SetCombo(IdFilterOlder, target ? ChoiceIndex(kOlderDays, s.hideOlderDays) : 0);
+        SetCombo(IdFilterMinSize, target ? ChoiceIndex(kMinSizes, s.minSizeMB) : 0);
+        SetVal(IdFilterFilesOnly, target && s.filesOnly ? 1 : 0);
         SetCombo(IdRuleGroup, 0);
+        UpdateRulePreview();
+        UpdateRuleOrderRow();
         if (C(IdReturnAll)) {
             if (IsFolderStore(s)) {   // the folder and what is in it
                 const Frame* f = App::Get().FindFrame(target);
@@ -1043,6 +1231,27 @@ void Impl::LoadValues() {
         SetVal(IdSnap, g.snap ? 1 : 0);
         SetVal(IdHoverExpand, g.hoverExpand ? 1 : 0);
         SetVal(IdOpenOnDblClick, g.openOnDoubleClick ? 1 : 0);
+        SetVal(IdTypeInFrames, g.typeToFilter ? 1 : 0);
+        SetVal(IdLabels, g.labels ? 1 : 0);
+        SetVal(IdUndoRemove, g.undoRemove ? 1 : 0);
+        SetVal(IdCleanup, g.cleanup ? 1 : 0);
+        SetVal(IdMoveToMenu, g.moveToMenu ? 1 : 0);
+        SetCombo(IdCleanupDays, ChoiceIndex(kCleanupDays, g.cleanupDays));
+        if (HWND cb = C(IdCleanupFrame)) {   // desktop item frames (the list changes with the frames)
+            SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+            cleanupIds.assign(1, 0);
+            SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"A new frame, “Old files”"));
+            const Frame* cur = App::Get().CleanupTarget(false);
+            int sel = 0;
+            for (const auto& f : App::Get().Frames()) {
+                if (!f->IsDesktopFrame() || f->NeedsFolder()) continue;
+                if (f.get() == cur) sel = (int)cleanupIds.size();
+                cleanupIds.push_back(f->Id());
+                SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(f->DisplayTitle().c_str()));
+            }
+            SetCombo(IdCleanupFrame, sel);
+        }
+        for (int id : {IdCleanupDays, IdCleanupFrame}) Enable(id, g.cleanup);
         SetVal(IdDrawToCreate, g.drawToCreate ? 1 : 0);
         SetVal(IdPushIcons, g.pushIcons ? 1 : 0);
         SetVal(IdDesktopStore, g.desktopStore == DesktopStore::Desktop ? 1 : 0);
@@ -1082,7 +1291,9 @@ void Impl::LoadValues() {
         if (resetLink) EnableWindow(resetLink, haveFrames);
         if (page == SettingsWindow::PageFolder) {
             const bool single = target != 0 && haveFrames;
-            for (int id : {IdTitleEdit, IdFolderEdit, IdBrowse, IdOpenExplorer, IdRemoveFrame, IdRules, IdRuleGroup}) Enable(id, single);
+            for (int id : {IdTitleEdit, IdFolderEdit, IdBrowse, IdOpenExplorer, IdRemoveFrame, IdRules, IdRuleGroup, IdFilterShowOnly, IdFilterHide,
+                           IdFilterOlder, IdFilterMinSize, IdFilterFilesOnly})
+                Enable(id, single);
             const Frame* tf = single ? App::Get().FindFrame(target) : nullptr;
             Enable(IdReturnAll, single && (IsFolderStore(s) ? (tf && !tf->ItemNames().empty()) : !s.items.empty()));
             Enable(IdNewFrame, true);
@@ -1386,6 +1597,16 @@ bool PickColor(HWND owner, COLORREF& c) {
 void Impl::OnCommand(int id, int code, HWND from) {
     if (loading) return;
     App& app = App::Get();
+    if (id >= IdAlsoRemoveFirst && id < IdAlsoRemoveFirst + (int)kMaxMoreRows) {   // a more folder: Remove
+        const size_t i = (size_t)(id - IdAlsoRemoveFirst);
+        if (code == BN_CLICKED && target) {
+            Update([i](FrameSettings& s) {
+                if (i < s.moreFolders.size()) s.moreFolders.erase(s.moreFolders.begin() + (ptrdiff_t)i);
+            });
+            PostMessageW(hwnd, WM_APP_REBUILD, 0, 0);
+        }
+        return;
+    }
     const bool changed = code == ui::CN_CHANGED || code == ui::CN_COMMIT;
     const bool clicked = code == BN_CLICKED;
     const int v = from ? (IsCombo(from) ? (int)SendMessageW(from, CB_GETCURSEL, 0, 0) : ui::GetValue(from)) : 0;
@@ -1541,6 +1762,26 @@ void Impl::OnCommand(int id, int code, HWND from) {
     case IdShowHidden: if (changed) Update([v](FrameSettings& s) { s.showHidden = v != 0; }); break;
     case IdThumbs: if (changed) Update([v](FrameSettings& s) { s.thumbnails = v != 0; }); break;
     case IdShowExt: if (changed) Update([v](FrameSettings& s) { s.showExtensions = v != 0; }); break;
+    case IdFolderSizes: if (changed) Update([v](FrameSettings& s) { s.folderSizes = v != 0; }); break;
+    // ---- filters
+    case IdFilterShowOnly:
+    case IdFilterHide:
+        if (code == EN_KILLFOCUS) CommitFilters();
+        if (code == EN_SETFOCUS || code == EN_KILLFOCUS) InvalidateRect(panel, nullptr, FALSE);
+        break;
+    case IdFilterOlder:
+        if (code == CBN_SELCHANGE && v >= 0 && v < (int)ARRAYSIZE(kOlderDays) && target) {
+            const int days = kOlderDays[v];
+            Update([days](FrameSettings& s) { s.hideOlderDays = days; });
+        }
+        break;
+    case IdFilterMinSize:
+        if (code == CBN_SELCHANGE && v >= 0 && v < (int)ARRAYSIZE(kMinSizes) && target) {
+            const int mb = kMinSizes[v];
+            Update([mb](FrameSettings& s) { s.minSizeMB = mb; });
+        }
+        break;
+    case IdFilterFilesOnly: if (changed && target) Update([v](FrameSettings& s) { s.filesOnly = v != 0; }); break;
     // ---- folder
     case IdTitleEdit:
         if (code == EN_CHANGE && target) {
@@ -1558,6 +1799,26 @@ void Impl::OnCommand(int id, int code, HWND from) {
     case IdFolderEdit:
         if (code == EN_KILLFOCUS) CommitFolder();
         if (code == EN_SETFOCUS || code == EN_KILLFOCUS) InvalidateRect(panel, nullptr, FALSE);
+        break;
+    case IdAlsoAdd:
+        if (clicked && target) {
+            std::wstring path;
+            if (PickFolder(hwnd, KnownFolderPath(FOLDERID_Downloads), L"Choose a folder to show in this frame too", path)) {
+                app.AddFolderTo(app.FindFrame(target), path);
+                PostMessageW(hwnd, WM_APP_REBUILD, 0, 0);   // (a row for it)
+            }
+        }
+        break;
+    case IdSmartCombo:
+        if (code == CBN_SELCHANGE && v > 0 && v <= App::SmartCount) {
+            SetCombo(IdSmartCombo, 0);
+            if (Frame* f = app.NewSmartFrame(v - 1)) {
+                target = f->Id();
+                FillFrameCombo();
+                BuildPage();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
         break;
     case IdBrowse:
         if (clicked && target) {
@@ -1599,6 +1860,35 @@ void Impl::OnCommand(int id, int code, HWND from) {
     case IdSnap: if (changed) { app.Global().snap = v != 0; app.SaveSoon(); } break;
     case IdHoverExpand: if (changed) { app.Global().hoverExpand = v != 0; app.SaveSoon(); } break;
     case IdOpenOnDblClick: if (changed) { app.Global().openOnDoubleClick = v != 0; app.SaveSoon(); } break;
+    case IdTypeInFrames: if (changed) { app.Global().typeToFilter = v != 0; app.SaveSoon(); } break;
+    case IdLabels: if (changed) app.SetLabelsShown(v != 0); break;
+    case IdUndoRemove: if (changed) { app.Global().undoRemove = v != 0; app.SaveSoon(); } break;
+    case IdMoveToMenu: if (changed) app.SetMoveToMenu(v != 0); break;
+    case IdCleanup:
+        if (changed) {
+            app.Global().cleanup = v != 0;
+            app.SaveSoon();
+            for (int c : {IdCleanupDays, IdCleanupFrame}) Enable(c, v != 0);
+        }
+        break;
+    case IdCleanupDays:
+        if (code == CBN_SELCHANGE && v >= 0 && v < (int)ARRAYSIZE(kCleanupDays)) {
+            app.Global().cleanupDays = kCleanupDays[v];
+            app.SaveSoon();
+        }
+        break;
+    case IdCleanupFrame:
+        if (code == CBN_SELCHANGE && v >= 0 && v < (int)cleanupIds.size()) {
+            app.Global().cleanupFrame = cleanupIds[v];
+            app.SaveSoon();
+        }
+        break;
+    case IdCleanupNow:
+        if (clicked) {
+            app.AskCleanup(hwnd);
+            LoadValues();
+        }
+        break;
     case IdDrawToCreate: if (changed) app.SetDrawToCreate(v != 0); break;
     case IdDesktopStore:
         if (changed) {
@@ -1627,6 +1917,16 @@ void Impl::OnCommand(int id, int code, HWND from) {
     case IdRules:
         if (code == EN_KILLFOCUS) CommitRules();
         if (code == EN_SETFOCUS || code == EN_KILLFOCUS) InvalidateRect(panel, nullptr, FALSE);
+        if (code == EN_CHANGE) SetTimer(hwnd, kRulePreviewTimer, 250, nullptr);   // (counted once typing pauses)
+        break;
+    case IdRuleEarlier:
+    case IdRuleLater:
+        if (clicked && target) {
+            CommitRules();
+            app.MoveRuleOrder(target, id == IdRuleEarlier ? -1 : 1);
+            UpdateRuleOrderRow();
+            UpdateRulePreview();
+        }
         break;
     case IdRuleGroup:
         if (code == CBN_SELCHANGE && v > 0 && v <= (int)rules::Groups().size() && target) {
@@ -1634,6 +1934,7 @@ void Impl::OnCommand(int id, int code, HWND from) {
             Update([text](FrameSettings& s) { s.rules = text; });
             if (HWND e = C(IdRules)) SetWindowTextW(e, text.c_str());
             SetCombo(IdRuleGroup, 0);
+            UpdateRuleOrderRow();
         }
         break;
     case IdSortNow:
@@ -1772,8 +2073,16 @@ LRESULT CALLBACK Impl::MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(wp) != WA_INACTIVE && self->panel && !self->loading) {
             // Pick up changes made elsewhere (Ctrl+wheel zoom, frame menus) without rebuilding the page.
             HWND focus = GetFocus();
-            if (!focus || (focus != self->C(IdTitleEdit) && focus != self->C(IdFolderEdit) && focus != self->C(IdRules)))
+            if (!focus || (focus != self->C(IdTitleEdit) && focus != self->C(IdFolderEdit) && focus != self->C(IdRules) &&
+                           focus != self->C(IdFilterShowOnly) && focus != self->C(IdFilterHide)))
                 self->LoadValues();
+        }
+        break;
+    case WM_TIMER:
+        if (wp == kRulePreviewTimer) {
+            KillTimer(h, kRulePreviewTimer);
+            self->UpdateRulePreview();
+            return 0;
         }
         break;
     case WM_APP_UPDATESTATE:
@@ -1793,6 +2102,7 @@ LRESULT CALLBACK Impl::MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             HWND focus = GetFocus();
             if (focus == self->C(IdFolderEdit)) self->CommitFolder();
             else if (focus == self->C(IdRules)) self->CommitRules();
+            else if (focus == self->C(IdFilterShowOnly) || focus == self->C(IdFilterHide)) self->CommitFilters();
             else if (focus == self->C(IdLayoutName)) self->SaveLayout();
             return 0;
         }

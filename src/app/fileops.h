@@ -55,6 +55,8 @@ enum MoveFlags : DWORD {
 // Returns S_OK when everything moved.
 HRESULT Move(const std::vector<std::wstring>& sources, const std::wstring& destFolder, HWND owner, DWORD flags,
              std::vector<MoveResult>& results);
+// Called for every item that moved (source, new path) - e.g. labels and notes follow their files.
+void SetMovedHook(std::function<void(const std::wstring& from, const std::wstring& to)> hook);
 // A move that may work later: the file is open in another program (a download still being written ...).
 bool IsInUse(HRESULT hr);
 

@@ -85,9 +85,14 @@ bool LoadDesk(Desk& d, bool needGrid) {
     ComPtr<IShellFolder> desktop;
     if (FAILED(SHGetDesktopFolder(&desktop))) return false;
     ComPtr<IEnumIDList> en;
-    if (FAILED(d.view->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&en))) || !en) return false;
+    if (FAILED(d.view->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&en))) || !en) {
+        // An empty desktop (everything is in frames) has no list of items: that is no error.
+        int count = -1;
+        if (FAILED(d.view->ItemCount(SVGIO_ALLVIEW, &count)) || count != 0) return false;
+        en.Reset();
+    }
     LPITEMIDLIST pidl = nullptr;
-    while (en->Next(1, &pidl, nullptr) == S_OK && pidl) {
+    while (en && en->Next(1, &pidl, nullptr) == S_OK && pidl) {
         Icon ic;
         ic.pidl.reset(pidl);
         pidl = nullptr;
@@ -107,7 +112,7 @@ bool LoadDesk(Desk& d, bool needGrid) {
     }
     POINT spacing{};
     if (FAILED(d.view->GetSpacing(&spacing)) || spacing.x < 16 || spacing.y < 16) {
-        if (needGrid) return false;
+        if (needGrid && !d.icons.empty()) return false;
         spacing = POINT{76, 100};
     }
     d.sx = spacing.x;
@@ -383,8 +388,11 @@ int CountPresent(const std::vector<std::wstring>& keys) {
     ComPtr<IFolderView> view;
     ComPtr<IShellFolder> desktop;
     ComPtr<IEnumIDList> en;
-    if (FAILED(GetDesktopView(view)) || FAILED(SHGetDesktopFolder(&desktop)) || FAILED(view->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&en))) || !en)
-        return -1;
+    if (FAILED(GetDesktopView(view)) || FAILED(SHGetDesktopFolder(&desktop))) return -1;
+    if (FAILED(view->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&en))) || !en) {
+        int count = -1;   // (an empty desktop has no list of items)
+        return SUCCEEDED(view->ItemCount(SVGIO_ALLVIEW, &count)) && count == 0 ? 0 : -1;
+    }
     KeySet want(keys.begin(), keys.end());
     int n = 0;
     LPITEMIDLIST pidl = nullptr;

@@ -1,9 +1,18 @@
 # DeskFrames – ideas for expanding the program
 
-> The current, complete list of upgrades is [possible-features.md](possible-features.md). This file is kept for
+> The current, complete list of upgrades is [possible-upgrades.md](possible-upgrades.md). This file is kept for
 > its *Done in round …* history.
 
 Effort is a rough guess: **S** = an evening, **M** = a round, **L** = several rounds.
+
+## Done in round 9
+
+- **Typing in a frame** jumps to an item (or filters the items), **filters** per frame, **folder sizes**.
+- **Several folders in one frame** and **smart frames** (*Added this week*, *Recent downloads*, *Large files*,
+  *Screenshots*).
+- **Sorting rules**: exceptions (`!draft*`), the order of frames' rules, a live preview.
+- **Labels and notes** on icons, **Undo** after removing a frame, **clean-up suggestions**, **Move to frame** in
+  the desktop's right-click menu.
 
 ## Done in round 8
 
@@ -58,9 +67,8 @@ These would make the biggest difference for someone switching from Stardock Fenc
 
 ## Folder frames
 
-- **Several folders in one frame** (M) – for example Downloads + Desktop\Inbox merged, with a small
-  per-item badge showing where each item lives.
-- **Filters** (S) – show only `*.pdf`, hide `*.tmp`, or hide items older than N days.
+- ~~**Several folders in one frame**~~ – done in round 9.
+- ~~**Filters**~~ – done in round 9.
 - **Breadcrumb title and Forward** (S) – click a parent folder in the title to jump there; Alt+→ goes forward.
 - **Quick preview** (M) – Space shows a large preview (shell preview handlers), like QuickLook.
 - **Pinned items** (S) – keep chosen items at the top regardless of the sort order.

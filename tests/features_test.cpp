@@ -28,6 +28,9 @@
 #include "fileops.h"
 #include "explorer_addin.h"
 #include "addin_protocol.h"
+#include "foldersize.h"
+#include "move_menu.h"
+#include "movemenu.h"
 #include <wincodec.h>
 #include <exdisp.h>
 #include <shlguid.h>
@@ -90,6 +93,8 @@ static bool FileExists(const std::wstring& p) { return GetFileAttributesW(p.c_st
 
 static bool SameRect(const RECT& a, const RECT& b) { return EqualRect(&a, &b) != FALSE; }
 
+static bool SaveImagePng(const Image& img, const std::wstring& file);
+
 // ---- private access -------------------------------------------------------------------------------
 class FrameTest {
 public:
@@ -101,6 +106,45 @@ public:
         return s;
     }
     static size_t ItemCount(Frame* f) { return f->m_items.size(); }
+    static std::wstring FocusKey(Frame* f) {   // the focused (and selected) item's name in its folder
+        return f->m_focus >= 0 && f->m_focus < (int)f->m_items.size() && f->m_items[f->m_focus]->selected ? f->m_items[f->m_focus]->key
+                                                                                                            : std::wstring();
+    }
+    static void Type(Frame* f, const std::wstring& text) {
+        for (wchar_t ch : text) SendMessageW(f->Hwnd(), WM_CHAR, ch, 1);
+    }
+    static void Key(Frame* f, WPARAM vk) { SendMessageW(f->Hwnd(), WM_KEYDOWN, vk, 1); }
+    static uint64_t ItemSize(Frame* f, int i) { return f->m_items[i]->hasSize ? f->m_items[i]->size : UINT64_MAX; }
+    static std::wstring ItemPath(Frame* f, int i) { return f->ItemPath(*f->m_items[i]); }
+    static int Source(Frame* f, int i) { return f->SourceOf(*f->m_items[i]); }
+    static bool Capture(Frame* f, const std::wstring& file) {
+        f->Render();
+        return SaveImagePng(f->m_canvas.Snapshot(), file);
+    }
+    static int TagColor(Frame* f, int i) { return f->m_items[i]->tagColor; }
+    static bool TagNote(Frame* f, int i) { return f->m_items[i]->tagNote; }
+    static void Select(Frame* f, int i) { f->SelectOnly(i); }
+    static void MenuCommand(Frame* f, UINT cmd) { f->HandleMenuCommand(cmd, nullptr, POINT{0, 0}, true); }
+    // The Label / Note part of the item menu for the selection: its texts, joined with " | ".
+    static std::wstring LabelMenu(Frame* f) {
+        HMENU m = CreatePopupMenu();
+        std::vector<HBITMAP> bitmaps;
+        f->AppendLabelMenu(m, bitmaps);
+        std::wstring s;
+        for (int i = 0; i < GetMenuItemCount(m); ++i) {
+            wchar_t buf[128] = {};
+            GetMenuStringW(m, i, buf, ARRAYSIZE(buf), MF_BYPOSITION);
+            s += (s.empty() ? L"" : L" | ") + std::wstring(buf[0] ? buf : L"-");
+        }
+        DestroyMenu(m);
+        for (HBITMAP b : bitmaps) DeleteObject(b);
+        return s;
+    }
+    static void NoteEdit(Frame* f, int i, const std::wstring& text, bool commit) {
+        f->BeginRename(i, true);
+        if (f->m_renameEdit) SetWindowTextW(f->m_renameEdit, text.c_str());
+        f->EndRename(commit);
+    }
     static void Arrange(Frame* f, const std::vector<std::wstring>& names, int at) { f->ArrangeItems(names, at); }
     static bool Missing(Frame* f) { return f->m_state == Frame::State::Missing; }
     static void Retry(Frame* f) { f->DoAction(Frame::ActRetry); }
@@ -152,6 +196,11 @@ class AppTest {
 public:
     static App& A() { return App::Get(); }
     static bool Crashed() { return A().m_crashed; }
+    static void PruneLabels() { A().PruneLabels(); }
+    static void RecordRemoval(const std::vector<Frame*>& frames) { A().RecordRemoval(frames); }
+    static void ClearBalloon() { A().m_lastBalloon.clear(); }
+    static void SetMoveTestDesktop(const std::wstring& dir) { A().m_moveTestDesktop = dir; }
+    static std::vector<ItemLabel>& Labels() { return A().m_cfg.labels; }
     static std::wstring LastBalloon() { return A().m_lastBalloon; }
     static HWND Overlay() { return A().m_peekOverlay; }
     static HWND HiddenList() { return A().m_hiddenList; }
@@ -224,6 +273,34 @@ static bool SaveWindowPng(HWND hwnd, const std::wstring& file) {
     DeleteDC(dc);
     ReleaseDC(nullptr, screen);
     return ok;
+}
+
+// A frame's picture (its canvas, over a gradient so that translucency shows) as a PNG.
+static bool SaveImagePng(const Image& img, const std::wstring& file) {
+    if (img.Empty()) return false;
+    std::vector<uint32_t> px(img.px.size());
+    for (int y = 0; y < img.h; ++y)
+        for (int x = 0; x < img.w; ++x) {
+            const uint32_t s = img.px[(size_t)y * img.w + x];
+            const int a = s >> 24;
+            const int br = 40 + 60 * y / std::max(1, img.h), bg = 90 + 50 * x / std::max(1, img.w), bb = 140;
+            const int r = ((s >> 16) & 255) + br * (255 - a) / 255;
+            const int g = ((s >> 8) & 255) + bg * (255 - a) / 255;
+            const int b = (s & 255) + bb * (255 - a) / 255;
+            px[(size_t)y * img.w + x] = 0xFF000000u | (std::min(r, 255) << 16) | (std::min(g, 255) << 8) | std::min(b, 255);
+        }
+    ComPtr<IWICImagingFactory> f;
+    ComPtr<IWICBitmapEncoder> enc;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IWICStream> stream;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) || FAILED(f->CreateStream(&stream)) ||
+        FAILED(stream->InitializeFromFilename(file.c_str(), GENERIC_WRITE)) || FAILED(f->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) ||
+        FAILED(enc->Initialize(stream.Get(), WICBitmapEncoderNoCache)) || FAILED(enc->CreateNewFrame(&frame, nullptr)) ||
+        FAILED(frame->Initialize(nullptr)) || FAILED(frame->SetSize(img.w, img.h)))
+        return false;
+    WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+    return SUCCEEDED(frame->SetPixelFormat(&fmt)) && SUCCEEDED(frame->WritePixels(img.h, img.w * 4, (UINT)(px.size() * 4), (BYTE*)px.data())) &&
+           SUCCEEDED(frame->Commit()) && SUCCEEDED(enc->Commit());
 }
 
 // ---- unit-level ---------------------------------------------------------------------------------------
@@ -371,10 +448,11 @@ static void WriteConfig(const std::wstring& cfg, const std::wstring& data) {
         if (*rules) s += std::wstring(L"Rules=") + rules + L"\r\n";
         return s;
     };
-    // (ExplorerAddin=0: nothing goes into Explorer - the "addin" phase turns it on)
+    // (ExplorerAddin=0: nothing goes into Explorer - the "addin" phase turns it on. CleanupSuggestions=0: no
+    // suggestion ever offers to move real desktop files into a test frame.)
     std::wstring t = L"[General]\r\nDrawToCreate=0\r\nPushIcons=0\r\nWelcomed=1\r\nNextId=20\r\nCheckForUpdates=0\r\nLastVersion=" DF_VERSION_STR
                      L"\r\nQuickHide=1\r\nQuickHideIcons=1\r\nQuickHideTipShown=1\r\nPeekHotkey=Ctrl+Alt+Shift+F11\r\nMonitorLayouts=1\r\n"
-                     L"ExplorerAddin=0\r\n";
+                     L"ExplorerAddin=0\r\nCleanupSuggestions=0\r\n";
     // (QuickHideIcons=1 is how 1.4.0 saved its default: 1.4.1 no longer reads it - quick-hide hides frames only)
     t += frame(1, L"folder", data + L"\\Alpha", L"Alpha", 200, 300, L"");
     t += frame(2, L"folder", data + L"\\Beta", L"Beta", 700, 300, L"");
@@ -509,6 +587,18 @@ static void TestRuleTargets() {
     const bool folder = A().RuleTarget(desk + L"\\Projects", true) == inbox;
     const bool first = A().RuleTarget(desk + L"\\Invoice scan.png", false) == inbox;
     const bool none = A().RuleTarget(desk + L"\\notes.txt", false) == nullptr;
+    A().UpdateFrames(3, [](FrameSettings& s) { s.rules = L"*.pdf; !draft*"; });
+    const bool except = A().RuleTarget(desk + L"/draft 2.pdf", false) == nullptr && A().RuleTarget(desk + L"/final.pdf", false) == inbox;
+    // Rule order: Pictures' rules checked first.
+    A().UpdateFrames(3, [](FrameSettings& s) { s.rules = L"*.pdf; Invoice*"; });
+    const bool before = A().RuleFrames().size() == 2 && A().RuleFrames()[0] == inbox;
+    A().MoveRuleOrder(4, -1);
+    const bool moved = A().RuleFrames()[0] == pics && pics->Settings().ruleOrder == 1 && inbox->Settings().ruleOrder == 2;
+    const bool reordered = A().RuleTarget(desk + L"/Invoice scan.png", false) == pics;
+    A().MoveRuleOrder(4, -1);   // (already first: nothing changes)
+    const bool stays = A().RuleFrames()[0] == pics;
+    A().MoveRuleOrder(4, 1);
+    const bool back = A().RuleFrames()[0] == inbox;
     A().UpdateFrames(3, [](FrameSettings& s) { s.rules = L"DFTEST-inbox*"; });
     A().UpdateFrames(4, [](FrameSettings& s) { s.rules = L"DFTEST-pics*"; });
     Check(pdf, L"report.PDF -> Inbox (*.pdf)");
@@ -517,6 +607,27 @@ static void TestRuleTargets() {
     Check(folder, L"a folder -> Inbox ([folders])");
     Check(first, L"matches both: the first frame wins");
     Check(none, L"notes.txt matches no rule: stays on the desktop");
+    Check(except, L"exceptions: \"*.pdf; !draft*\" takes final.pdf, not \"draft 2.pdf\"");
+    Check(before && moved && reordered && stays && back, L"rule order: Pictures moved earlier takes \"Invoice scan.png\"; moved back");
+
+    // What typed rules would take from the desktop now (a stand-in desktop folder).
+    const std::wstring fake = g_work + L"\\fake-desktop";
+    SHCreateDirectoryExW(nullptr, fake.c_str(), nullptr);
+    for (const wchar_t* n : {L"DFTEST-a.pdf", L"DFTEST-draft.pdf", L"DFTEST-b.docx", L"DFTEST-c.txt"}) WriteText(fake + L"\\" + n, "x");
+    rules::SetTestDesktop(fake);
+    A().UpdateFrames(4, [](FrameSettings& s) { s.rules = L"DFTEST*.pdf; !*draft*"; s.ruleOrder = 1; });
+    A().UpdateFrames(3, [](FrameSettings& s) { s.ruleOrder = 2; });
+    const App::RulePreview p = A().PreviewRules(3, L"DFTEST*.pdf; DFTEST*.docx");
+    const App::RulePreview none2 = A().PreviewRules(3, L"*.nothing-here");
+    rules::SetTestDesktop(L"");
+    A().UpdateFrames(4, [](FrameSettings& s) { s.rules = L"DFTEST-pics*"; s.ruleOrder = 0; });
+    A().UpdateFrames(3, [](FrameSettings& s) { s.ruleOrder = 0; });
+    std::vector<std::wstring> mine = p.mine;
+    std::sort(mine.begin(), mine.end());
+    const bool preview = mine.size() == 2 && mine[0] == L"DFTEST-b.docx" && mine[1] == L"DFTEST-draft.pdf" && p.earlier.size() == 1 &&
+                         p.earlier[0].first == L"DFTEST-a.pdf" && p.earlier[0].second == pics->DisplayTitle() && none2.mine.empty();
+    Check(preview, L"rule preview: 2 desktop items for these rules; DFTEST-a.pdf goes to the frame checked first (%zu, %zu)", p.mine.size(),
+          p.earlier.size());
 }
 
 static void TestLayouts() {
@@ -582,20 +693,26 @@ static void TestMonitorPlaces() {
 
 static void TestSettingsPages() {
     wprintf(L"\n== settings pages (pictures in the work folder) ==\n");
-    auto shot = [](int frameId, int page, const wchar_t* name, bool bottom) {
+    // scroll: false = top, true = bottom (or, through pages, that many pages down from the top)
+    auto shot = [](int frameId, int page, const wchar_t* name, bool bottom, int pages = 0) {
         SettingsWindow::Show(frameId, page);
         Pump(500);
         HWND win = FindWindowW(L"DeskFrames.Settings", nullptr);
-        if (win && bottom)
+        if (win)
             if (HWND panel = FindWindowExW(win, nullptr, L"DeskFrames.SettingsPage", nullptr)) {
-                SendMessageW(panel, WM_VSCROLL, SB_BOTTOM, 0);
+                SendMessageW(panel, WM_VSCROLL, bottom ? SB_BOTTOM : SB_TOP, 0);
+                for (int i = 0; i < pages; ++i) SendMessageW(panel, WM_VSCROLL, SB_PAGEDOWN, 0);
                 Pump(200);
             }
         Check(win && SaveWindowPng(win, g_work + L"\\" + name + L".png"), L"%s.png", name);
     };
     shot(0, SettingsWindow::PageBehavior, L"settings_behavior", true);
+    shot(0, SettingsWindow::PageBehavior, L"settings_behavior_top", false);
+    shot(0, SettingsWindow::PageBehavior, L"settings_behavior_2", false, 2);
     shot(0, SettingsWindow::PageLayouts, L"settings_layouts", false);
     shot(3, SettingsWindow::PageFolder, L"settings_rules", true);
+    shot(3, SettingsWindow::PageFolder, L"settings_rules_top", false);
+    shot(3, SettingsWindow::PageIcons, L"settings_icons", true);
     SettingsWindow::Close();
     Pump(100);
 }
@@ -690,6 +807,483 @@ static void TestOpenOnDoubleClick(const std::wstring& data) {
 }
 
 static bool Exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+
+static void SetFileAge(const std::wstring& path, int days) {   // created and changed `days` ago
+    HANDLE h = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    ULARGE_INTEGER t{};
+    t.LowPart = now.dwLowDateTime;
+    t.HighPart = now.dwHighDateTime;
+    t.QuadPart -= (ULONGLONG)days * 864000000000ULL;
+    const FILETIME ft{t.LowPart, t.HighPart};
+    SetFileTime(h, &ft, &ft, &ft);
+    CloseHandle(h);
+}
+
+// A frame's filters (patterns with exceptions, age, size, folders) and folder sizes in the Details view.
+static void TestFilters(const std::wstring& data) {
+    wprintf(L"\n== filters and folder sizes ==\n");
+    Check(rules::Matches(L"*.pdf; !draft*", L"report.pdf", false) && !rules::Matches(L"*.pdf; !draft*", L"draft 2.pdf", false) &&
+              !rules::Matches(L"!*.tmp", L"a.txt", false) && rules::Shows(L"!*.tmp", L"a.txt", false) && !rules::Shows(L"!*.tmp", L"a.tmp", false),
+          L"patterns with exceptions: \"*.pdf; !draft*\"; exceptions alone take nothing as a rule, hide them as a filter");
+    const std::wstring dir = data + L"\\Filtered";
+    SHCreateDirectoryExW(nullptr, (dir + L"\\Sub\\Deeper").c_str(), nullptr);
+    for (const wchar_t* n : {L"report.pdf", L"draft.pdf", L"notes.txt", L"old.txt"}) WriteText(dir + L"\\" + n, "x");
+    WriteText(dir + L"\\big.bin", std::string(2 << 20, 'b'));
+    WriteText(dir + L"\\Sub\\a.bin", std::string(3000, 'a'));
+    WriteText(dir + L"\\Sub\\Deeper\\b.bin", std::string(5000, 'b'));
+    SetFileAge(dir + L"\\old.txt", 400);
+    Frame* f = A().CreateFrame(RECT{260, 700, 760, 990}, dir);
+    const int id = f ? f->Id() : 0;
+    auto shown = [&](size_t n) { return PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == n; }, 4000); };
+    Check(f && shown(6), L"6 items without filters");
+    if (!f) return;
+    A().UpdateFrames(id, [](FrameSettings& s) { s.showOnly = L"*.pdf; !draft*"; });
+    const bool onlyPdf = shown(2) && FrameTest::IndexOfKey(f, L"report.pdf") >= 0 && FrameTest::IndexOfKey(f, L"Sub") >= 0;
+    Check(onlyPdf, L"show only \"*.pdf; !draft*\": report.pdf - and the folder stays (%s)", FrameTest::Shown(f).c_str());
+    A().UpdateFrames(id, [](FrameSettings& s) { s.showOnly.clear(); s.hidePatterns = L"[folders]; *.pdf"; });
+    const bool hid = shown(3) && FrameTest::IndexOfKey(f, L"Sub") < 0;
+    Check(hid, L"hide \"[folders]; *.pdf\" (%s)", FrameTest::Shown(f).c_str());
+    A().UpdateFrames(id, [](FrameSettings& s) { s.hidePatterns.clear(); s.minSizeMB = 1; s.filesOnly = true; });
+    const bool big = shown(1) && FrameTest::IndexOfKey(f, L"big.bin") == 0;
+    Check(big, L"files of 1 MB or more, no folders (%s)", FrameTest::Shown(f).c_str());
+    A().UpdateFrames(id, [](FrameSettings& s) { s.minSizeMB = 0; s.filesOnly = false; s.hideOlderDays = 30; });
+    const bool recent = shown(5) && FrameTest::IndexOfKey(f, L"old.txt") < 0;
+    Check(recent, L"not changed for 30 days: old.txt hidden (%s)", FrameTest::Shown(f).c_str());
+    const std::wstring tip = f->TipText();
+    Check(tip.find(L"Filters: items changed in the last 30 days") != std::wstring::npos, L"the tooltip says what the frame shows (\"%s\")", tip.c_str());
+    A().UpdateFrames(id, [](FrameSettings& s) { s.hideOlderDays = 0; s.view = ViewMode::Details; s.folderSizes = true; });
+    const bool sized = PumpUntil([&] {
+        const int i = FrameTest::IndexOfKey(f, L"Sub");
+        return i >= 0 && FrameTest::ItemSize(f, i) == 8000;
+    }, 6000);
+    bool partial = true;
+    const uint64_t direct = foldersize::Measure(dir + L"\\Sub", partial);
+    Check(sized && direct == 8000 && !partial, L"Details view: the folder's size is worked out in the background (8000 bytes, subfolders included)");
+    A().RemoveFrame(f, false);
+    Pump(300);
+}
+
+// Several folders in one frame (a Windows library of them), and the smart frames built on it.
+static void TestSeveralFolders(const std::wstring& data) {
+    wprintf(L"\n== several folders in one frame, smart frames ==\n");
+    const std::wstring one = data + L"\\LibOne", two = data + L"\\LibTwo";
+    SHCreateDirectoryExW(nullptr, (one + L"\\Sub").c_str(), nullptr);
+    SHCreateDirectoryExW(nullptr, two.c_str(), nullptr);
+    WriteText(one + L"\\one-a.txt", "1");
+    WriteText(one + L"\\one-b.txt", "1");
+    WriteText(two + L"\\two-a.txt", "2");
+    Frame* f = A().CreateFrame(RECT{260, 700, 760, 990}, one);
+    if (!f || !PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 3; }, 4000)) {
+        Check(false, L"a frame showing one folder");
+        return;
+    }
+    const int id = f->Id();
+    A().AddFolderTo(f, two);
+    A().AddFolderTo(f, two);   // (once is enough)
+    const bool both = PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 4; }, 6000);
+    const std::wstring lib = f->LibraryFile();
+    Check(both && f->Settings().moreFolders.size() == 1 && Exists(lib), L"another folder added: the frame shows both (%s)", FrameTest::Shown(f).c_str());
+    Check(f->DisplayTitle() == L"LibOne + LibTwo", L"its title: \"%s\"", f->DisplayTitle().c_str());
+    const int ia = FrameTest::IndexOfKey(f, L"one-a.txt"), ib = FrameTest::IndexOfKey(f, L"two-a.txt");
+    const bool paths = ia >= 0 && ib >= 0 && fileops::SamePath(FrameTest::ItemPath(f, ib), two + L"\\two-a.txt") &&
+                       FrameTest::Source(f, ia) == 0 && FrameTest::Source(f, ib) == 1;
+    Check(paths, L"each item knows its real path and folder: %s", ib >= 0 ? FrameTest::ItemPath(f, ib).c_str() : L"-");
+    Check(FrameTest::Capture(f, g_work + L"\\several_folders.png"), L"several_folders.png");
+    WriteText(two + L"\\two-new.txt", "2");   // (no notification sent by hand: the frame watches both folders)
+    const bool live = PumpUntil([&] { return FrameTest::ItemCount(f) == 5; }, 8000);
+    Check(live, L"a new file in the second folder shows up by itself (%s)", FrameTest::Shown(f).c_str());
+    A().UpdateFrames(id, [](FrameSettings& s) { s.showOnly = L"two*"; });
+    const bool filtered = PumpUntil([&] { return FrameTest::ItemCount(f) == 3; }, 4000);   // (Sub stays: folders do)
+    Check(filtered, L"filters work across the folders (%s)", FrameTest::Shown(f).c_str());
+    A().UpdateFrames(id, [](FrameSettings& s) { s.showOnly.clear(); s.moreFolders.clear(); });
+    const bool single = PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 3; }, 4000);
+    Check(single && f->DisplayTitle() == L"LibOne", L"the other folder removed: one folder again (%s)", FrameTest::Shown(f).c_str());
+    A().UpdateFrames(id, [&](FrameSettings& s) { s.moreFolders = {two}; });
+    PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 5; }, 6000);
+    A().RemoveFrame(f, false);
+    Pump(300);
+    Check(!Exists(lib), L"a removed frame's library file goes");
+
+    // Smart frames: ready-made folder frames (they read the real folders - nothing in them changes).
+    const RECT where{260, 700, 760, 990};
+    Frame* w = A().NewSmartFrame(App::SmartAddedThisWeek, &where);
+    const bool week = w && w->Settings().title == L"Added this week" && fileops::SamePath(w->Settings().folder, KnownFolderPath(FOLDERID_Downloads)) &&
+                      w->Settings().moreFolders.size() == 1 && w->Settings().hideOlderDays == 7 && w->Settings().filesOnly &&
+                      w->Settings().sort == SortKey::Date && w->Settings().sortDesc;
+    Check(week, L"smart frame \"Added this week\": Downloads + Desktop, the last 7 days, files, newest first");
+    if (w) A().RemoveFrame(w, false);
+    Frame* l = A().NewSmartFrame(App::SmartLargeFiles, &where);
+    const bool large = l && l->Settings().minSizeMB == 100 && l->Settings().sort == SortKey::Size && l->Settings().view == ViewMode::Details &&
+                       l->Settings().moreFolders.size() >= 1;
+    Check(large, L"smart frame \"Large files\": 100 MB or more, largest first, in %zu folders", l ? l->Settings().moreFolders.size() + 1 : 0);
+    if (l) A().RemoveFrame(l, false);
+    Pump(300);
+}
+
+// "Move to frame" in Explorer's menu: the handler in DeskFramesExplorer.dll, used here directly (nothing is registered
+// for Explorer), with a stand-in desktop folder; the registration itself goes into a test key.
+static ComPtr<IDataObject> FilesData(const std::vector<std::wstring>& paths) {
+    std::vector<PidlPtr> pidls;
+    std::vector<LPCITEMIDLIST> raw;
+    for (const auto& p : paths) {
+        pidls.push_back(shell::ParseName(p));
+        if (!pidls.back()) return nullptr;
+        raw.push_back(pidls.back().get());
+    }
+    ComPtr<IShellItemArray> items;
+    ComPtr<IDataObject> data;
+    if (FAILED(SHCreateShellItemArrayFromIDLists((UINT)raw.size(), raw.data(), &items)) ||
+        FAILED(items->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&data))))
+        return nullptr;
+    return data;
+}
+
+static void TestMoveMenu() {
+    wprintf(L"\n== Move to frame (the Explorer menu handler, used directly) ==\n");
+    const std::wstring dll = explorer_addin::ExtractDll();
+    const std::wstring testRoot = L"Software\\DeskFrames-test\\Classes";
+    const bool reg = !dll.empty() && move_menu::Register(dll, testRoot) && fileops::SamePath(move_menu::RegisteredDll(testRoot), dll);
+    move_menu::Unregister(L"C:\\Somewhere else", testRoot);
+    const bool kept = !move_menu::RegisteredDll(testRoot).empty();
+    move_menu::Unregister(fileops::ParentOf(dll), testRoot);
+    const bool removed = move_menu::RegisteredDll(testRoot).empty();
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\DeskFrames-test");
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\DeskFrames-test");
+    Check(reg && kept && removed, L"registration (in a test key): written; another copy's left alone; removed");
+
+    const std::wstring fake = g_work + L"\\menu-desktop", elsewhere = g_work + L"\\menu-elsewhere";
+    SHCreateDirectoryExW(nullptr, fake.c_str(), nullptr);
+    SHCreateDirectoryExW(nullptr, elsewhere.c_str(), nullptr);
+    WriteText(fake + L"\\DFTEST-m1.txt", "m");
+    WriteText(fake + L"\\DFTEST-m2.txt", "m");
+    WriteText(elsewhere + L"\\DFTEST-x.txt", "x");
+    const DesktopStore store = A().Global().desktopStore;
+    A().Global().desktopStore = DesktopStore::Folder;
+    Frame* f = A().CreateFrame(RECT{300, 650, 760, 930}, L"", FrameKind::DesktopItems);
+    A().Global().desktopStore = store;
+    if (!f || !f->HasOwnFolder()) { Check(false, L"a desktop item frame to move into"); return; }
+    const int id = f->Id();
+    A().UpdateFrames(id, [](FrameSettings& s) { s.title = L"Menu target"; });
+    if ((f = A().FindFrame(id)) != nullptr) f->RenameOwnFolder();
+    A().SaveNow();   // (the handler reads the frames from the settings file)
+    SetEnvironmentVariableW(movemenu::kEnvControllerClass, ControllerClassName().c_str());
+    SetEnvironmentVariableW(movemenu::kEnvConfig, Config::FilePath().c_str());
+    SetEnvironmentVariableW(movemenu::kEnvDesktop, fake.c_str());
+    AppTest::SetMoveTestDesktop(fake);
+
+    bool noMenu = false, menuOk = false, invoked = false;
+    std::wstring menuText, items;
+    HMODULE mod = LoadLibraryW(dll.c_str());
+    using GetClassFn = HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, void**);
+    const auto getClass = mod ? reinterpret_cast<GetClassFn>(GetProcAddress(mod, "DllGetClassObject")) : nullptr;
+    {
+        ComPtr<IClassFactory> factory;
+        ComPtr<IShellExtInit> init;
+        ComPtr<IContextMenu> cm;
+        if (getClass && SUCCEEDED(getClass(movemenu::kClsid, IID_PPV_ARGS(&factory))) &&
+            SUCCEEDED(factory->CreateInstance(nullptr, IID_PPV_ARGS(&init))) && SUCCEEDED(init.As(&cm))) {
+            if (auto other = FilesData({elsewhere + L"\\DFTEST-x.txt"})) {
+                init->Initialize(nullptr, other.Get(), nullptr);
+                HMENU m = CreatePopupMenu();
+                const HRESULT hr = cm->QueryContextMenu(m, 0, 1, 0x7FFF, CMF_NORMAL);
+                noMenu = SUCCEEDED(hr) && HRESULT_CODE(hr) == 0 && GetMenuItemCount(m) == 0;
+                DestroyMenu(m);
+            }
+            if (auto desk = FilesData({fake + L"\\DFTEST-m1.txt", fake + L"\\DFTEST-m2.txt"})) {
+                init->Initialize(nullptr, desk.Get(), nullptr);
+                HMENU m = CreatePopupMenu();
+                const HRESULT hr = cm->QueryContextMenu(m, 0, 1, 0x7FFF, CMF_NORMAL);
+                wchar_t buf[128] = L"";
+                GetMenuStringW(m, 0, buf, ARRAYSIZE(buf), MF_BYPOSITION);
+                menuText = buf;
+                int target = -1;
+                if (HMENU sub = GetSubMenu(m, 0))
+                    for (int i = 0; i < GetMenuItemCount(sub); ++i) {
+                        GetMenuStringW(sub, i, buf, ARRAYSIZE(buf), MF_BYPOSITION);
+                        items += (items.empty() ? L"" : L", ") + std::wstring(buf);
+                        if (wcscmp(buf, L"Menu target") == 0) target = i;
+                    }
+                menuOk = SUCCEEDED(hr) && HRESULT_CODE(hr) >= 2 && menuText == L"Move to fra&me" && target >= 0;
+                if (target >= 0) {
+                    CMINVOKECOMMANDINFO ici{sizeof(ici)};
+                    ici.lpVerb = MAKEINTRESOURCEA(target);
+                    ici.nShow = SW_SHOWNORMAL;
+                    invoked = SUCCEEDED(cm->InvokeCommand(&ici));
+                }
+                DestroyMenu(m);
+            }
+        }
+    }
+    const std::wstring folder = f ? f->Settings().folder : std::wstring();
+    const bool moved = invoked && PumpUntil([&] {
+        return Exists(folder + L"\\DFTEST-m1.txt") && Exists(folder + L"\\DFTEST-m2.txt") && !Exists(fake + L"\\DFTEST-m1.txt");
+    }, 8000);
+    for (const wchar_t* v : {movemenu::kEnvControllerClass, movemenu::kEnvConfig, movemenu::kEnvDesktop}) SetEnvironmentVariableW(v, nullptr);
+    AppTest::SetMoveTestDesktop(L"");
+    if (mod) FreeLibrary(mod);
+    Check(noMenu, L"items that are not on the desktop: no menu");
+    Check(menuOk, L"items on the desktop: \"%s\" with the frames: %s", menuText.c_str(), items.c_str());
+    Check(moved, L"picking “Menu target” moves both files into that frame's folder (%s)", folder.c_str());
+    if ((f = A().FindFrame(id)) != nullptr) A().RemoveFrame(f, false);   // (its folder stays: the test folder)
+    Pump(300);
+}
+
+// Clean-up suggestions, with a stand-in desktop folder: old loose files go into an "Old files" frame.
+static void TestCleanup() {
+    wprintf(L"\n== clean-up suggestions (a stand-in desktop) ==\n");
+    const std::wstring fake = g_work + L"\\cleanup-desktop";
+    SHCreateDirectoryExW(nullptr, (fake + L"\\Old folder").c_str(), nullptr);
+    const std::vector<std::wstring> oldNames{L"DFTEST-a.pdf", L"DFTEST-b.docx", L"DFTEST-c.txt", L"DFTEST-d.xlsx", L"DFTEST-e.zip"};
+    for (const auto& n : oldNames) {
+        WriteText(fake + L"\\" + n, "x");
+        SetFileAge(fake + L"\\" + n, 100);
+    }
+    for (const wchar_t* n : {L"DFTEST-app.lnk", L"~$DFTEST.docx"}) {
+        WriteText(fake + L"\\" + n, "x");
+        SetFileAge(fake + L"\\" + n, 100);
+    }
+    WriteText(fake + L"\\DFTEST-new.txt", "x");
+    SetFileAge(fake + L"\\Old folder", 100);
+    rules::SetTestDesktop(fake);
+    const std::vector<std::wstring> old = A().OldDesktopFiles(60);
+    Check(old.size() == 5 && fileops::FileNameOf(old[0]) == L"DFTEST-a.pdf",
+          L"5 old files - not the new one, the shortcut, the Office lock file or the folder (%zu)", old.size());
+    Check(A().OldDesktopFiles(365).empty(), L"none of them older than a year");
+
+    AppTest::ClearBalloon();
+    A().SuggestCleanup();   // (turned off in the test config)
+    const bool quietOff = AppTest::LastBalloon().empty();
+    A().Global().cleanup = true;
+    A().Global().cleanupNotified = 0;
+    A().SuggestCleanup();
+    const bool suggested = AppTest::LastBalloon() == L"Clean up the desktop?" && A().Global().cleanupNotified > 0;
+    AppTest::ClearBalloon();
+    A().SuggestCleanup();
+    const bool weekly = AppTest::LastBalloon().empty();
+    A().Global().cleanup = false;
+    Check(quietOff && suggested && weekly, L"suggested only when turned on, and at most once a week");
+
+    const DesktopStore store = A().Global().desktopStore;
+    A().Global().desktopStore = DesktopStore::Folder;
+    const bool none = A().CleanupTarget(false) == nullptr;
+    const int n = A().CleanUpNow(old);
+    Frame* f = A().CleanupTarget(false);
+    const bool made = none && f && f->Settings().title == L"Old files" && f->HasOwnFolder();
+    const std::wstring folder = f ? f->Settings().folder : std::wstring();
+    const bool moved = PumpUntil([&] {
+        return std::all_of(oldNames.begin(), oldNames.end(), [&](const std::wstring& x) { return Exists(folder + L"\\" + x) && !Exists(fake + L"\\" + x); });
+    }, 8000);
+    Check(n == 5 && made && moved && Exists(fake + L"\\DFTEST-new.txt"), L"an \"Old files\" frame is made; the 5 files move into its folder (%s)",
+          folder.c_str());
+    Check(A().Global().cleanupFrame == (f ? f->Id() : -1) && A().CleanupTarget(true) == f, L"the next clean-up uses that frame again");
+    A().Global().desktopStore = store;
+    rules::SetTestDesktop(L"");
+    if (f) A().RemoveFrame(f, false);   // (its folder stays: the test folder)
+    Pump(300);
+}
+
+// Undo removing a frame: a frame, a tab of a frame (back at its place in the tab strip), a frame with its tabs.
+static std::wstring TabIds(Frame* f) {
+    std::wstring s;
+    if (!f || !f->IsTabbed()) return L"(no tabs)";
+    for (Frame* m : A().GroupMembers(f->Group())) s += (s.empty() ? L"" : L",") + std::to_wstring(m->Id());
+    return s;
+}
+
+static void TestUndoRemove(const std::wstring& data) {
+    wprintf(L"\n== undo removing a frame ==\n");
+    const std::wstring da = data + L"\\UndoA", db = data + L"\\UndoB", dc = data + L"\\UndoC";
+    for (const auto& d : {da, db, dc}) SHCreateDirectoryExW(nullptr, d.c_str(), nullptr);
+    Frame* a = A().CreateFrame(RECT{300, 650, 700, 900}, da);
+    if (!a) { Check(false, L"a frame to remove"); return; }
+    const int ida = a->Id();
+    A().UpdateFrames(ida, [](FrameSettings& s) { s.title = L"Undo A"; s.color = RGB(10, 120, 60); });
+    const FrameSettings before = a->Settings();
+    AppTest::RecordRemoval({a});
+    A().RemoveFrame(a, false);
+    const bool gone = PumpUntil([&] { return !A().FindFrame(ida); }, 2000);
+    const std::wstring balloon = AppTest::LastBalloon(), what = A().UndoRemoveText();
+    const bool undone = A().UndoRemove();
+    a = A().FindFrame(ida);
+    const bool same = a && a->Settings().title == L"Undo A" && fileops::SamePath(a->Settings().folder, da) &&
+                      SameRect(a->Settings().rect, before.rect) && a->Settings().color == before.color;
+    Check(gone && undone && same && !A().CanUndoRemove(), L"a removed frame comes back as it was: same id, folder, place and look");
+    Check(balloon == L"Removed the frame “Undo A”" && what == L"frame “Undo A”", L"the notification: \"%s\" (tray menu: Undo: remove %s)",
+          balloon.c_str(), what.c_str());
+    if (!a) return;
+
+    // A tab in the middle of a frame's tabs.
+    Frame* b = A().CreateFrame(RECT{300, 650, 700, 900}, db);
+    Frame* c = A().CreateFrame(RECT{760, 650, 1160, 900}, dc);
+    if (!b || !c) { Check(false, L"frames for tabs"); return; }
+    const int idb = b->Id(), idc = c->Id();
+    A().MergeInto(c, b);
+    A().MergeInto(a, b);
+    Pump(200);
+    const std::wstring tabs = TabIds(b);
+    AppTest::RecordRemoval({c});
+    A().RemoveFrame(c, false);
+    PumpUntil([&] { return !A().FindFrame(idc); }, 2000);
+    const std::wstring without = TabIds(A().FindFrame(idb));
+    const std::wstring tabWhat = A().UndoRemoveText();
+    A().UndoRemove();
+    c = A().FindFrame(idc);
+    const std::wstring after = TabIds(A().FindFrame(idb));
+    const bool tabBack = c && after == tabs && A().ActiveTab(c->Group()) == c && without != tabs;
+    Check(tabBack && tabWhat == L"tab “UndoC”", L"a removed tab comes back to its place in the tab strip, shown (%s → %s → %s)",
+          tabs.c_str(), without.c_str(), after.c_str());
+
+    // The whole frame with its tabs; the tab shown before is shown again.
+    b = A().FindFrame(idb);
+    A().SwitchTab(b);
+    Pump(100);
+    AppTest::RecordRemoval(A().GroupMembers(b->Group()));
+    A().RemoveGroup(b, false);
+    PumpUntil([&] { return !A().FindFrame(idb) && !A().FindFrame(idc) && !A().FindFrame(ida); }, 2000);
+    const bool allGone = !A().FindFrame(idb) && !A().FindFrame(idc) && !A().FindFrame(ida);
+    const std::wstring groupWhat = A().UndoRemoveText();
+    A().UndoRemove();
+    b = A().FindFrame(idb);
+    const std::wstring rebuilt = TabIds(b);
+    const bool groupBack = allGone && b && rebuilt == tabs && A().ActiveTab(b->Group()) == b;
+    Check(groupBack && groupWhat == L"frame with 3 tabs", L"a frame with 3 tabs comes back with its tabs in order, the same one shown (%s)",
+          rebuilt.c_str());
+
+    A().Global().undoRemove = false;   // turned off: nothing to undo
+    b = A().FindFrame(idb);
+    if (b) AppTest::RecordRemoval(A().GroupMembers(b->Group()));
+    if (b) A().RemoveGroup(b, false);
+    Pump(300);
+    Check(!A().CanUndoRemove() && !A().UndoRemove(), L"with Undo turned off, a removal leaves nothing to undo");
+    A().Global().undoRemove = true;
+}
+
+// Labels and notes on icons: kept by full path in the settings, drawn on the icon, follow renames.
+static void TestLabels(const std::wstring& data) {
+    wprintf(L"\n== labels and notes ==\n");
+    const std::wstring dir = data + L"\\Labeled";
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    WriteText(dir + L"\\alpha.txt", "a");
+    WriteText(dir + L"\\beta.txt", "b");
+    Frame* f = A().CreateFrame(RECT{260, 700, 760, 990}, dir);
+    if (!f || !PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 2; }, 4000)) {
+        Check(false, L"a frame with two files");
+        return;
+    }
+    const int ia = FrameTest::IndexOfKey(f, L"alpha.txt");
+    const std::wstring a = dir + L"\\alpha.txt";
+    Check(fileops::SamePath(FrameTest::ItemPath(f, ia), a), L"an item's path: %s", FrameTest::ItemPath(f, ia).c_str());
+    FrameTest::Select(f, ia);
+    const std::wstring menu = FrameTest::LabelMenu(f);
+    Check(menu == L"- | La&bel | Add a &note…", L"the item menu: Label and Add a note (%s)", menu.c_str());
+    FrameTest::MenuCommand(f, 0x7400 + 5);   // Label → Blue
+    FrameTest::NoteEdit(f, ia, L"  call Ann\r\nback ", true);
+    const ItemLabel* l = A().LabelOf(a);
+    const bool set = l && l->color == 5 && l->note == L"call Ann  back";
+    Check(set, L"label Blue and a note (one line) on alpha.txt");
+    f->Redraw();
+    Pump(200);
+    const bool drawn = FrameTest::TagColor(f, ia) == 5 && FrameTest::TagNote(f, ia) && FrameTest::TagColor(f, 1 - ia) == 0;
+    Check(drawn, L"the frame draws the label and the note mark (only on alpha.txt)");
+    FrameTest::MenuCommand(f, 0x7400 + 1);   // (and beta.txt red, for the picture)
+    FrameTest::Select(f, 1 - ia);
+    FrameTest::MenuCommand(f, 0x7400 + 1);
+    FrameTest::Select(f, ia);
+    FrameTest::MenuCommand(f, 0x7400 + 5);
+    Check(FrameTest::Capture(f, g_work + L"\\labels.png"), L"labels.png");
+    A().UpdateFrames(f->Id(), [](FrameSettings& s) { s.view = ViewMode::Details; });
+    Pump(300);
+    Check(FrameTest::Capture(f, g_work + L"\\labels_details.png"), L"labels_details.png");
+    A().UpdateFrames(f->Id(), [](FrameSettings& s) { s.view = ViewMode::Medium; });
+    A().SetLabelColor({dir + L"\\beta.txt"}, 0);
+    Check(FrameTest::LabelMenu(f) == L"- | La&bel | Edit &note…", L"the item menu then offers: Edit note");
+    FrameTest::NoteEdit(f, ia, L"ignored", false);
+    Check(A().LabelOf(a) && A().LabelOf(a)->note == L"call Ann  back", L"Esc in the note edit keeps the note");
+
+    // A file DeskFrames moves keeps its label (the move hook), and so does one renamed elsewhere and moved back.
+    A().MoveLabel(a, dir + L"\\renamed.txt");
+    const bool moved = !A().LabelOf(a) && A().LabelOf(dir + L"\\renamed.txt");
+    A().MoveLabel(dir + L"\\renamed.txt", a);
+    Check(moved && A().LabelOf(a), L"a moved item keeps its label");
+
+    A().SaveNow();
+    Config saved;
+    const bool loaded = saved.LoadFrom(Config::FilePath());
+    const bool inFile = loaded && saved.labels.size() == 1 && fileops::SamePath(saved.labels[0].path, a) && saved.labels[0].color == 5 &&
+                        saved.labels[0].note == L"call Ann  back";
+    Check(inFile, L"kept in the settings: [Labels] Item=5|...alpha.txt|call Ann  back");
+
+    A().SetLabelsShown(false);
+    f->Redraw();
+    Pump(150);
+    const bool hidden = !A().LabelOf(a) && FrameTest::TagColor(f, ia) == 0;
+    A().SetLabelsShown(true);
+    Check(hidden, L"labels and notes turned off: not drawn (they stay in the settings)");
+
+    // Gone files lose their labels at the next start; items of a missing drive or folder keep them.
+    AppTest::Labels().push_back(ItemLabel{dir + L"\\gone.txt", 1, L""});
+    AppTest::Labels().push_back(ItemLabel{dir + L"\\no such folder\\x.txt", 2, L""});
+    AppTest::PruneLabels();
+    const bool pruned = !A().LabelOf(dir + L"\\gone.txt") && A().LabelOf(dir + L"\\no such folder\\x.txt") && A().LabelOf(a);
+    Check(pruned, L"at start: the label of a deleted file goes; one in a folder that is not there stays");
+    A().SetLabelColor({dir + L"\\no such folder\\x.txt"}, 0);
+    FrameTest::MenuCommand(f, 0x7400);   // Label → No label (the note stays)
+    const bool noColor = A().LabelOf(a) && A().LabelOf(a)->color == 0 && !A().LabelOf(a)->note.empty();
+    FrameTest::NoteEdit(f, ia, L"", true);
+    Check(noColor && !A().LabelOf(a) && AppTest::Labels().empty(), L"No label, then an empty note: nothing is kept");
+    A().RemoveFrame(f, false);
+    Pump(300);
+}
+
+// Typing in a frame: jumps to the item (as in Explorer) or, as an option, filters the items.
+static void TestTyping(const std::wstring& data) {
+    wprintf(L"\n== typing in a frame: jump to an item, or filter ==\n");
+    const std::wstring dir = data + L"\\Typing";
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    for (const wchar_t* n : {L"apple.txt", L"banana.txt", L"blueberry.txt", L"cherry.txt", L"Ябълка.txt"}) WriteText(dir + L"\\" + n, "x");
+    Frame* f = A().CreateFrame(RECT{260, 700, 660, 940}, dir);
+    const bool loaded = f && PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 5; }, 5000);
+    Check(loaded, L"a frame with 5 items");
+    if (!loaded) return;
+    FrameTest::Type(f, L"b");
+    const std::wstring b1 = FrameTest::FocusKey(f);
+    FrameTest::Type(f, L"b");
+    const std::wstring b2 = FrameTest::FocusKey(f);
+    Check(b1 == L"banana.txt" && b2 == L"blueberry.txt", L"a letter goes to the next item that starts with it, again: the one after (%s, %s)",
+          b1.c_str(), b2.c_str());
+    Pump(1100);   // (a pause starts a new name)
+    FrameTest::Type(f, L"ch");
+    const std::wstring ch = FrameTest::FocusKey(f);
+    Pump(1100);
+    FrameTest::Type(f, L"я");
+    const std::wstring ya = FrameTest::FocusKey(f);
+    Check(ch == L"cherry.txt" && ya == L"Ябълка.txt", L"quick typing makes a name (%s); any alphabet, any case (%s)", ch.c_str(), ya.c_str());
+    A().Global().typeToFilter = true;
+    FrameTest::Type(f, L"berry");
+    const size_t shown = FrameTest::ItemCount(f);
+    const std::wstring sel = FrameTest::FocusKey(f);
+    FrameTest::Key(f, VK_BACK);
+    const size_t afterBack = FrameTest::ItemCount(f);
+    FrameTest::Type(f, L"x");
+    const size_t none = FrameTest::ItemCount(f);
+    FrameTest::Key(f, VK_ESCAPE);
+    const size_t all = FrameTest::ItemCount(f);
+    Check(shown == 1 && sel == L"blueberry.txt" && afterBack == 1 && none == 0 && all == 5,
+          L"filter: \"berry\" leaves 1 item, selected (%s); Backspace edits, Esc shows all again (%zu, %zu, %zu, %zu)", sel.c_str(), shown,
+          afterBack, none, all);
+    FrameTest::Type(f, L"an");
+    const size_t an = FrameTest::ItemCount(f);
+    SendMessageW(f->Hwnd(), WM_ACTIVATE, WA_INACTIVE, 0);   // another window came to the front
+    const size_t back = FrameTest::ItemCount(f);
+    Check(an == 1 && back == 5, L"a filter ends when the frame is left (%zu, then %zu)", an, back);
+    A().Global().typeToFilter = false;
+    A().RemoveFrame(f, false);
+    Pump(300);
+}
 
 // Desktop item frames that keep their files in a folder of their own - with stand-ins for desktop files (files in
 // a test folder): nothing on the real desktop changes.
@@ -1232,10 +1826,25 @@ static void TestOwnFoldersOnDesktop() {
 
     // Removed, putting everything back: the files are on the desktop, laid out where the frame was; the folder goes.
     PumpUntil([&] { return FrameTest::ItemCount(f) == 4; }, 3000);
+    AppTest::RecordRemoval({f});   // (as when the user removes it: Undo is offered)
     AppTest::RemoveNow(id, true);
     const bool allBack = PumpUntil([&] { return Exists(two) && Exists(r1) && Exists(r2) && Exists(s1); }, 8000);
     Check(allBack && !ById(id) && !fileops::FolderExists(folder), L"removed with \"put back\": its 4 files are on the desktop, its folder is gone");
     Pump(2000);
+
+    // Undo: the frame comes back, and its files go back into its folder.
+    const bool undone = A().UndoRemove();
+    Frame* u = ById(id);
+    const bool filesBack = undone && u && PumpUntil([&] {
+        return Exists(folder + L"\\DFTEST-own 2.txt") && Exists(folder + L"\\DFTEST-ownrule 1.txt") && Exists(folder + L"\\DFTEST-ownrule 2.txt") &&
+               Exists(folder + L"\\DFTEST-ownsort 1.txt") && !Exists(two) && !Exists(s1);
+    }, 8000) && PumpUntil([&] { return FrameTest::Loaded(u) && FrameTest::ItemCount(u) == 4; }, 5000);
+    Check(filesBack, L"Undo: the frame is back with its 4 files in its folder (%s)", u ? FrameTest::Shown(u).c_str() : L"no frame");
+    if (u) {   // (and out again: the files end on the desktop, where the clean-up deletes them)
+        AppTest::RemoveNow(id, true);
+        PumpUntil([&] { return Exists(two) && Exists(r1) && Exists(r2) && Exists(s1); }, 8000);
+        Pump(2000);
+    }
     A().Global().desktopStore = DesktopStore::Desktop;
 }
 
@@ -1487,6 +2096,13 @@ int wmain(int argc, wchar_t** argv) {
     TestMonitorPlaces();
     TestSpecialFolders(data);
     TestOpenOnDoubleClick(data);
+    TestTyping(data);
+    TestFilters(data);
+    TestLabels(data);
+    TestUndoRemove(data);
+    TestCleanup();
+    TestSeveralFolders(data);
+    TestMoveMenu();
     TestOwnFolders();
     TestSettingsPages();
     if (phase == L"windows") TestOpenWindows(data);

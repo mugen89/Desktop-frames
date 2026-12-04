@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "product.h"
+#include "movemenu.h"
 #include "resource.h"
 
 using Microsoft::WRL::ComPtr;
@@ -961,6 +962,19 @@ bool IsDeskFramesLinkFile(const std::wstring& path) {
     return SUCCEEDED(link->GetDescription(desc, ARRAYSIZE(desc))) && _wcsnicmp(desc, L"DeskFrames link", 15) == 0;
 }
 
+// "Move to frame" in Explorer's menu (movemenu.h): DeskFrames registered its menu handler for this user. Removed -
+// unless another copy of DeskFrames (a portable one, with its own settings folder) registered its own.
+void RemoveMoveToMenu() {
+    const std::wstring handler = std::wstring(L"Software\\Classes\\AllFilesystemObjects\\shellex\\ContextMenuHandlers\\") + movemenu::kHandlerName;
+    const std::wstring clsid = std::wstring(L"Software\\Classes\\CLSID\\") + movemenu::kClsidText;
+    if (RegGetString(HKEY_CURRENT_USER, handler.c_str(), nullptr) != movemenu::kClsidText) return;
+    const std::wstring dll = RegGetString(HKEY_CURRENT_USER, (clsid + L"\\InprocServer32").c_str(), nullptr);
+    if (!dll.empty() && !EqualsI(StripTrailingSlashes(DirOf(dll)), Join(SettingsDir(), L"addin"))) return;
+    RegDeleteKeyFully(handler.c_str());
+    RegDeleteKeyFully(clsid.c_str());
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved", movemenu::kClsidText);
+}
+
 // System icons (This PC, the Recycle Bin ...) that DeskFrames hid with Windows' own setting while a DeskFrames link
 // stood for them: shown again, exactly as they were before (hidden-system-icons.txt has the old values).
 void RestoreHiddenSystemIcons() {
@@ -1086,6 +1100,7 @@ bool DoUninstall(const Progress& progress, std::wstring& err) {
     RemoveShortcutIfOurs(DesktopShortcutPath(), dir);
 
     progress.Step(70, L"Removing registry entries...");
+    RemoveMoveToMenu();
     if (g.ownsRegistration) {
         RegDeleteKeyFully(DF_REG_UNINSTALL_KEY);
         RegDeleteKeyFully(DF_REG_APP_KEY);

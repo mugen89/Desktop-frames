@@ -59,6 +59,7 @@ enum : UINT {
     WM_DF_DESKTOPNOTIFY,          // controller: files appeared on the desktop (icons may need pushing)
     WM_DF_UPDATE,                 // controller: update check / download result (see updater.h)
     WM_DF_FILEJOBS,               // controller: run the queued file moves of own-folder frames (App::QueueFileJob)
+    WM_DF_MOVETOFRAME,            // controller: "Move to frame" picked in Explorer's menu (App::m_moveRequests)
 };
 
 // PIDL ownership helper

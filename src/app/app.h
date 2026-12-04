@@ -82,6 +82,41 @@ public:
     // Sorting rules of desktop item frames
     Frame* RuleTarget(const std::wstring& name, bool isFolder) const;   // first frame whose rules match
     int SortDesktopNow();                            // files loose desktop icons by the rules; returns how many
+    std::vector<Frame*> RuleFrames() const;          // frames with rules, in the order their rules are checked
+    void MoveRuleOrder(int frameId, int delta);      // -1 = checked earlier, +1 = later
+    struct RulePreview {
+        std::vector<std::wstring> mine;              // loose desktop items these rules would take (file names)
+        std::vector<std::pair<std::wstring, std::wstring>> earlier;   // they match, but go to (frame title) first
+    };
+    // What the rules `rules` would take for this frame now (the typed text instead of its saved rules).
+    RulePreview PreviewRules(int frameId, const std::wstring& rules) const;
+
+    // Undo removing a frame: for a while after a frame (or a tab, or a frame with its tabs) was removed, it can
+    // come back - with its icons, and the files that went back to the desktop from its own folder.
+    bool CanUndoRemove() const;
+    std::wstring UndoRemoveText() const;             // "frame “Work”" ("" = nothing to undo)
+    bool UndoRemove();                               // false = nothing to undo
+
+    // Clean-up suggestions (Settings → Desktop & behavior): files on the desktop that nobody opened or changed for
+    // a while (not shortcuts, not folders) go into a frame - "Old files" unless another one is chosen.
+    std::vector<std::wstring> OldDesktopFiles(int days) const;
+    void SuggestCleanup();                           // (about daily) a notification when there are enough of them
+    void AskCleanup(HWND owner);                     // notification clicked, tray, settings: asks, then moves them
+    int CleanUpNow(const std::vector<std::wstring>& paths);   // into the clean-up frame; returns how many
+    Frame* CleanupTarget(bool create);               // that frame (made when `create` and there is none)
+
+    // "Move to frame" in the desktop's right-click menu (Settings → Desktop & behavior; movemenu.h)
+    void SetMoveToMenu(bool on);
+    void UpdateMoveToMenu();                         // registered (or not) as the setting says
+    bool MoveToFrame(int frameId, const std::vector<std::wstring>& paths);   // the menu was used
+
+    // Labels and notes on icons (kept in the settings by full path)
+    const ItemLabel* LabelOf(const std::wstring& path) const;   // nullptr = none (or the option is off)
+    uint32_t LabelsGen() const { return m_labelsGen; }           // changes whenever labels change
+    void SetLabelColor(const std::vector<std::wstring>& paths, int color);   // 0 = no color (a note stays)
+    void SetLabelNote(const std::wstring& path, const std::wstring& note);   // "" = no note
+    void MoveLabel(const std::wstring& from, const std::wstring& to);        // renamed or moved by DeskFrames
+    void SetLabelsShown(bool on);
 
     // Saved layouts (Settings → Layouts, tray) and frame places per monitor setup
     bool SaveLayoutAs(const std::wstring& name, std::wstring& error);
@@ -109,6 +144,12 @@ public:
     void CloseFromTitleBar(Frame* f);                // the × button (a tabbed frame asks: this tab or all)
     void NewFrameInteractive(HWND owner);
     void NewDesktopFrame();                          // an empty desktop item frame (named right away)
+    // Smart frames: folder frames made ready with several folders, filters and a sort order.
+    enum SmartFrame : int { SmartAddedThisWeek = 0, SmartRecentDownloads, SmartLargeFiles, SmartScreenshots, SmartCount };
+    static const wchar_t* SmartFrameName(int which);
+    static const wchar_t* SmartFrameText(int which);   // what it shows
+    Frame* NewSmartFrame(int which, const RECT* where = nullptr);
+    void AddFolderTo(Frame* f, const std::wstring& path);   // a folder frame shows this folder too
     // Applies a settings change to one frame (id) or to every frame (id == 0) and saves.
     void UpdateFrames(int id, const std::function<void(FrameSettings&)>& change);
     void SetFramesVisible(bool visible);
@@ -191,7 +232,7 @@ private:
     static void CALLBACK DeskListEventProc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
     LRESULT OnCtrlMessage(UINT msg, WPARAM wp, LPARAM lp);
     void AddTrayIcon();
-    enum class Balloon { None, Welcome, Updated, UpdateAvailable, Info };
+    enum class Balloon { None, Welcome, Updated, UpdateAvailable, Info, UndoRemove, Cleanup };
     void ShowBalloon(Balloon kind, const std::wstring& title, const std::wstring& text);
     void ShowTrayMenu(POINT pt);
     void OnUpdateChanged(update::Change change);     // updater state (settings page, tray, exit for the setup)
@@ -232,7 +273,22 @@ private:
     void ConvertFrame(int id, DesktopStore to);      // see SetDesktopStore
     // Moves items of a frame's folder back to the desktop; their icons are placed at `target` (inside it, or next to
     // it). Returns how many stayed in the folder (in use, skipped).
-    int ReturnFromFolder(Frame* from, const std::vector<std::wstring>& names, const RECT& target, bool inside);
+    int ReturnFromFolder(Frame* from, const std::vector<std::wstring>& names, const RECT& target, bool inside,
+                         std::vector<std::pair<std::wstring, std::wstring>>* moved = nullptr);   // (from, to)
+    struct RemovedFrame {
+        FrameSettings s;          // as it was, with its tab group
+        int hostId = 0;           // a tab: another tab of its group then (it goes back into that frame)
+        std::vector<std::pair<std::wstring, std::wstring>> moved;   // own folder put back: (in the folder, on the desktop)
+    };
+    struct UndoRecord {
+        std::vector<RemovedFrame> frames;
+        ULONGLONG at = 0;
+        std::wstring what;        // "frame “Work”"
+    };
+    std::unique_ptr<UndoRecord> m_undo;
+    std::vector<std::pair<int, std::vector<std::wstring>>> m_moveRequests;   // "Move to frame" picks to carry out
+    std::wstring m_moveTestDesktop;                  // (tests: a folder that counts as the desktop)
+    void RecordRemoval(const std::vector<Frame*>& frames);   // before they go (Undo)
     void PlaceWhenShown(std::vector<std::wstring> keys, const RECT& target, bool inside);   // new desktop icons
     // Sorting rules into frames with a folder of their own: a new desktop file moves 2 s after it appeared - and,
     // while another program still has it open (a download being written), again every 2 s for up to a minute.
@@ -254,6 +310,10 @@ private:
     HWND m_ctrl = nullptr;
     UINT m_msgTaskbarCreated = 0;
     Config m_cfg;
+    std::unordered_map<std::wstring, size_t> m_labelIndex;   // FoldKey(path) -> index in m_cfg.labels
+    uint32_t m_labelsGen = 1;
+    void OnLabelsChanged();                                   // index rebuilt, frames redrawn, saved soon
+    void PruneLabels();                                       // labels of items that are gone
     std::vector<std::unique_ptr<Frame>> m_frames;
     std::unordered_map<UINT, std::unique_ptr<FontSet>> m_fonts;
     std::unordered_map<std::wstring, FontInfo> m_fontCache;

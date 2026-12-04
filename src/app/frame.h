@@ -19,6 +19,10 @@ struct Item {
     uint64_t size = 0;
     bool hasSize = false;
     FILETIME mtime{};
+    // folders (Details view, option): their size, worked out in the background
+    bool sizePending = false;
+    bool sizePartial = false;    // measuring stopped early: "at least"
+    ULONGLONG sizeAt = 0;        // when it was measured
 
     // visuals (created lazily, only for items that become visible)
     enum IconState : uint8_t { IconNone, IconPending, IconReady, IconFailed };
@@ -31,6 +35,12 @@ struct Item {
 
     RECT rc{};                   // layout rect in content coordinates
     bool selected = false;
+    // several folders in the frame: which one it is in (0 = the first); -2 = not looked up yet, -1 = unknown
+    int source = -2;
+    // its label and note (App::LabelOf), looked up again when labels change
+    uint32_t tagGen = 0;
+    int tagColor = 0;
+    bool tagNote = false;
 };
 
 class Frame {
@@ -81,6 +91,10 @@ public:
 
     // Desktop item frames
     bool IsDesktopFrame() const { return m_s.kind == FrameKind::DesktopItems; }
+    // Several folders in one frame (a folder frame with more folders): shown through a Windows library file.
+    bool HasSeveralFolders() const { return m_s.kind == FrameKind::Folder && !m_s.moreFolders.empty() && !m_s.folder.empty(); }
+    std::vector<std::wstring> AllFolders() const;    // its folder and the more folders
+    std::wstring LibraryFile() const;                // <settings folder>\libraries\Frame<id>.library-ms
     bool KeepsFilesOnDesktop() const { return IsDesktopStore(m_s); }   // its items stay on the desktop (hidden there)
     bool HasOwnFolder() const { return IsFolderStore(m_s); }           // its items are in a folder of its own
     bool IsItemsView() const;                        // a desktop item frame showing its items (not browsing a folder)
@@ -204,6 +218,7 @@ private:
     void RenderItem(Canvas& c, Item& it, int index, int x, int y);
     void RenderHeader(Canvas& c);
     void RenderMessage(Canvas& c, const std::wstring& text, int y);
+    void RenderFilterPill(Canvas& c);
     void EnsureLabel(Item& it, int width);
     void EnsureSubText(Item& it, int w0, int w1, int w2);
     void ClearTextCaches();
@@ -241,6 +256,14 @@ private:
     void OnRButtonUp(POINT pt);
     void OnMouseWheel(int delta, WPARAM keys, POINT screenPt);
     void OnKeyDown(WPARAM vk);
+    // Typing in a frame: jump to the item whose name starts with the typed text (as in Explorer: quick typing
+    // makes a longer name, the same letter again goes to the next item with it), or - option - show only the
+    // items whose name contains it (Backspace / Esc edit and clear it).
+    void OnChar(wchar_t ch);
+    void JumpToTyped();
+    void SetTypeFilter(const std::wstring& text);
+    void ApplyTypeFilter();                  // m_items / m_typeHidden follow m_filterText
+    bool TypeFilterActive() const { return !m_filterText.empty(); }
     void OnTimer(UINT_PTR id);
     void UpdateHot(const Hit& h);
     void CancelMode();
@@ -265,6 +288,10 @@ private:
     bool SelectionHasLinks() const;
     std::wstring OrderKey(const Item& it) const;           // folded: what the order list (items) knows it by
     void SyncFolderItems(const std::vector<ItemInfo>& infos);   // own folder: the order list follows the folder
+    bool PassesFilters(const ItemInfo& info) const;        // the frame's filters (its top level)
+    std::wstring FilterSummary() const;                    // "show only *.pdf · not older than 7 days" ("" = none)
+    void RequestFolderSizes();                             // Details view + option: sizes of the folders shown
+    void OnFolderSize(uint32_t folderGen, const std::wstring& key, uint64_t bytes, bool partial);
     void OnOwnItemRenamed(const std::wstring& oldName, const std::wstring& newName);
     void OpenAdoptWindow();                                // keep desktop items created in the next seconds
     void PruneMissingItems(const std::unordered_set<std::wstring>& present);
@@ -281,7 +308,14 @@ private:
     void InvokeOnSelection(const char* verb);
     void InvokeOnBackground(const char* verb);
     void InvokeVerb(IContextMenu* cm, const char* verb, DWORD mask);
-    void BeginRename(int index);
+    void BeginRename(int index, bool note = false);   // note: edits the item's note instead of its name
+    std::wstring ItemPath(const Item& it) const;      // full path (labels and notes are kept by it); "" = none
+    void UpdateTag(Item& it);
+    void RenderTag(Canvas& c, const Item& it, int ix, int iy, int icon);
+    void AppendLabelMenu(HMENU menu, std::vector<HBITMAP>& bitmaps);
+    int SourceOf(const Item& it) const;              // several folders: the one the item is in (-1 = unknown)
+    void RenderSource(Canvas& c, Item& it, int ix, int iy, int icon);
+    std::wstring SeveralTitle() const;               // "Downloads + Desktop", "Downloads + 2 more"
     void EndRename(bool commit);
     void BeginItemDrag(bool rightButton);
     void OpenInExplorer();
@@ -334,6 +368,7 @@ private:
     FILETIME m_folderStamp{};                     // own folder: when it last changed (checked every few seconds)
     ULONGLONG m_adoptStart = 0, m_adoptUntil = 0;
     std::wstring m_curName, m_curPath;
+    std::wstring m_curFsPath;    // the shown folder's file system path ("" for virtual folders)
     ImagePtr m_titleIcon;
     uint32_t m_navGen = 0;       // bumps on every (re)load
     uint32_t m_folderGen = 0;    // bumps when the displayed folder changes
@@ -342,7 +377,11 @@ private:
     bool m_loading = false;
     bool m_showLoading = false;
 
-    std::vector<std::unique_ptr<Item>> m_items;
+    std::vector<std::unique_ptr<Item>> m_items;            // shown, in display order
+    std::vector<std::unique_ptr<Item>> m_typeHidden;       // hidden by the typed filter (back when it is cleared)
+    std::wstring m_typed;                                  // jump: what was typed, and when
+    ULONGLONG m_typedAt = 0;
+    std::wstring m_filterText;                             // filter: what was typed
     std::unordered_map<uint32_t, Item*> m_byUid;
     uint32_t m_nextUid = 1;
     int m_anchor = -1, m_focus = -1;
@@ -377,6 +416,8 @@ private:
 
     HWND m_renameEdit = nullptr;
     bool m_renameTitle = false;  // the edit renames the frame (title), not an item
+    bool m_renameNote = false;   // the edit is an item's note (m_notePath)
+    std::wstring m_notePath;
     uint32_t m_renameUid = 0;
     uint32_t m_renameSession = 0;
     std::wstring m_renameOriginal;
@@ -392,6 +433,11 @@ private:
     Mask m_msgMask;
     std::wstring m_msgText;
     int m_msgW = -1;
+    Mask m_filterMask;                   // the typed filter's pill
+    bool m_library = false;              // it shows a library of its folders (several folders)
+    std::vector<Mask> m_sourceMasks;     // the letters of the source badges
+    std::wstring m_filterMaskText;
+    int m_filterMaskW = -1;
     Mask m_headerMasks[4];
     int m_headerW[4] = {-1, -1, -1, -1};
 };

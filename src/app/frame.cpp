@@ -3,13 +3,16 @@
 #include "jobs.h"
 #include "dragdrop.h"
 #include "fileops.h"
+#include "foldersize.h"
+#include "rules.h"
 #include "resource.h"
 
 namespace {
 
 constexpr wchar_t kFrameClass[] = L"DeskFrames.Frame";
 
-enum TimerId : UINT_PTR { TmrRefresh = 1, TmrScroll, TmrPeekOpen, TmrPeekClose, TmrTip, TmrLoading, TmrAutoScroll, TmrPrune, TmrFolderWatch };
+enum TimerId : UINT_PTR { TmrRefresh = 1, TmrScroll, TmrPeekOpen, TmrPeekClose, TmrTip, TmrLoading, TmrAutoScroll, TmrPrune, TmrFolderWatch,
+                          TmrResort };
 
 // A frame's own folder is also checked this often: Windows' change notifications for files that other programs save
 // there do not always arrive.
@@ -30,6 +33,10 @@ constexpr ULONGLONG kMissingGraceMs = 45000;
 // A DeskFrames link that is gone: its original comes back on the desktop after this (unless the link went into
 // another frame's folder, which takes it over).
 constexpr ULONGLONG kLinkGraceMs = 3000;
+// Typing in a frame: letters typed within this time make one name (as in Explorer).
+constexpr ULONGLONG kTypeResetMs = 1000;
+// A folder's size (Details view) is kept this long across refreshes before it is measured again.
+constexpr ULONGLONG kFolderSizeKeepMs = 60000;
 constexpr wchar_t kDesktopItemsTitle[] = L"Desktop items";
 
 constexpr UINT kShellFirst = 1, kShellLast = 0x6FFF;
@@ -43,6 +50,10 @@ enum MenuId : UINT {
     IdColorFirst = 0x7100, IdColorCustom = 0x7180,
     IdOpacityFirst = 0x7200,
     IdTextFirst = 0x7300,
+    IdLabelFirst = 0x7400,   // + 0 (none) .. kLabelColorCount
+    IdNote = 0x7410,
+    IdAlsoFolder = 0x7420,
+    IdSmartFirst = 0x7430,   // + App::SmartFrame
 };
 
 bool PrefersDarkText(COLORREF c, int alpha) {
@@ -276,11 +287,17 @@ void Frame::ApplyLookFrom(const FrameSettings& src) {
 std::wstring Frame::TipText() const {
     if (IsItemsView()) {
         const size_t n = m_items.size();
-        if (HasOwnFolder()) return (n == 1 ? std::wstring(L"1 item") : std::to_wstring(n) + L" items") + L"\n" + m_s.folder;
-        return n == 1 ? std::wstring(L"1 icon from the desktop") : std::to_wstring(n) + L" icons from the desktop";
+        const std::wstring filters = HasFilters(m_s) ? L"\nFilters: " + FilterSummary() : std::wstring();
+        if (HasOwnFolder()) return (n == 1 ? std::wstring(L"1 item") : std::to_wstring(n) + L" items") + L"\n" + m_s.folder + filters;
+        return (n == 1 ? std::wstring(L"1 icon from the desktop") : std::to_wstring(n) + L" icons from the desktop") + filters;
     }
     if (m_state == State::NeedsFolder) return TitleText();
-    return m_curPath.empty() ? TitleText() : m_curPath;
+    std::wstring where = m_curPath.empty() ? TitleText() : m_curPath;
+    if (m_library && m_history.empty()) {   // the folders it shows
+        where.clear();
+        for (const auto& f : AllFolders()) where += (where.empty() ? L"" : L"\n") + f;
+    }
+    return m_history.empty() && HasFilters(m_s) ? where + L"\nFilters: " + FilterSummary() : where;
 }
 
 int Frame::TabSlotIndex(const std::vector<TabSlot>& slots, int frameId) const {
@@ -439,7 +456,7 @@ void Frame::ApplySettings(const FrameSettings& s) {
     m_s.id = old.id;
     m_s.rect = old.rect;
     m_s.collapsed = old.collapsed;
-    if (m_s.folder != old.folder || m_s.kind != old.kind || m_s.store != old.store) {
+    if (m_s.folder != old.folder || m_s.kind != old.kind || m_s.store != old.store || m_s.moreFolders != old.moreFolders) {
         UpdateMetrics();
         ClearTextCaches();
         InitFolder();
@@ -457,7 +474,11 @@ void Frame::ApplySettings(const FrameSettings& s) {
     }
     if (m_s.view != old.view || m_s.iconSize != old.iconSize || m_s.thumbnails != old.thumbnails) ResetIcons();
     if (m_s.sort != old.sort || m_s.sortDesc != old.sortDesc || m_s.foldersFirst != old.foldersFirst) SortItems();
-    if (m_s.showHidden != old.showHidden || m_s.showExtensions != old.showExtensions) Refresh();
+    if (m_s.showHidden != old.showHidden || m_s.showExtensions != old.showExtensions || m_s.showOnly != old.showOnly ||
+        m_s.hidePatterns != old.hidePatterns || m_s.hideOlderDays != old.hideOlderDays || m_s.minSizeMB != old.minSizeMB ||
+        m_s.filesOnly != old.filesOnly)
+        Refresh();
+    if (m_s.folderSizes != old.folderSizes) RequestFolderSizes();
     if (m_s.blur != old.blur) SetBlurBehind(m_hwnd, m_s.blur);
     if (metrics) m_tabMasks.clear();
     OnTitleChanged();
@@ -518,6 +539,7 @@ void Frame::Zoom(int steps) {
 void Frame::OnFontsChanged() {
     UpdateMetrics();
     ClearTextCaches();
+    m_sourceMasks.clear();
     ResetIcons();
     m_titleIcon.reset();
     if (m_cur) PostTitleIconJob(m_s.id, m_folderGen, m_cur.get(), Px(16, m_dpi));
@@ -534,6 +556,9 @@ void Frame::InitFolder() {
     UnregisterNotify();
     m_history.clear();
     m_items.clear();
+    m_typeHidden.clear();
+    m_filterText.clear();
+    m_typed.clear();
     m_byUid.clear();
     m_folder.Reset();
     m_deskDir.Reset();
@@ -568,7 +593,19 @@ void Frame::InitFolder() {
         m_state = State::NeedsFolder;
         return;
     }
-    PidlPtr p = shell::ParseName(m_s.folder);
+    std::wstring shown = m_s.folder;
+    m_library = false;
+    m_sourceMasks.clear();
+    if (HasSeveralFolders()) {   // several folders: a Windows library of them shows their items side by side
+        const std::wstring lib = LibraryFile();
+        if (shell::WriteLibrary(lib, AllFolders())) {
+            shown = lib;
+            m_library = true;
+        } else {
+            Log(L"frame %d: no library of its folders could be made - it shows %s only", m_s.id, m_s.folder.c_str());
+        }
+    }
+    PidlPtr p = shell::ParseName(shown);
     if (!p) {
         m_state = State::Missing;
         return;
@@ -579,6 +616,63 @@ void Frame::InitFolder() {
     BeginLoad(true);
 }
 
+std::vector<std::wstring> Frame::AllFolders() const {
+    std::vector<std::wstring> v;
+    if (!m_s.folder.empty()) v.push_back(m_s.folder);
+    if (m_s.kind == FrameKind::Folder)
+        for (const auto& m : m_s.moreFolders)
+            if (!m.empty()) v.push_back(m);
+    return v;
+}
+
+std::wstring Frame::LibraryFile() const { return Config::Directory() + L"\\libraries\\Frame" + std::to_wstring(m_s.id) + L".library-ms"; }
+
+std::wstring Frame::SeveralTitle() const {
+    const std::vector<std::wstring> all = AllFolders();
+    auto nameOf = [](const std::wstring& path) {
+        PidlPtr p = shell::ParseName(path);
+        std::wstring n = p ? shell::NameOf(p.get(), SIGDN_NORMALDISPLAY) : std::wstring();
+        return n.empty() ? fileops::FileNameOf(path) : n;
+    };
+    if (all.empty()) return std::wstring();
+    if (all.size() == 1) return nameOf(all[0]);
+    return nameOf(all[0]) + (all.size() == 2 ? L" + " + nameOf(all[1]) : L" + " + std::to_wstring(all.size() - 1) + L" more");
+}
+
+int Frame::SourceOf(const Item& it) const {
+    if (it.full.empty()) return -1;
+    const std::wstring parent = fileops::ParentOf(it.full);
+    const std::vector<std::wstring> all = AllFolders();
+    for (size_t i = 0; i < all.size(); ++i)
+        if (fileops::SamePath(parent, all[i])) return (int)i;
+    return -1;
+}
+
+void Frame::RenderSource(Canvas& c, Item& it, int ix, int iy, int icon) {
+    // Several folders: a small badge with the folder's first letter, in a color of its own, shows where an item is.
+    static const COLORREF kSourceColors[] = {RGB(0, 120, 212), RGB(202, 80, 16), RGB(16, 124, 16), RGB(136, 23, 152),
+                                             RGB(0, 140, 170), RGB(194, 57, 140), RGB(100, 100, 100), RGB(164, 38, 44)};
+    if (it.source == -2) it.source = SourceOf(it);
+    if (it.source < 0) return;
+    const auto P = [this](int v) { return Px(v, m_dpi); };
+    const int d = Clamp(icon * 2 / 5, (int)P(11), (int)P(15));
+    const int x1 = ix + icon + P(2), y1 = iy + icon + P(1), x0 = x1 - d, y0 = y1 - d;
+    c.FillRoundRect(x0 - P(1), y0 - P(1), x1 + P(1), y1 + P(1), (float)P(3), Premul(RGB(255, 255, 255), 235));
+    c.FillRoundRect(x0, y0, x1, y1, (float)P(2), Premul(kSourceColors[it.source % ARRAYSIZE(kSourceColors)], 255));
+    if ((int)m_sourceMasks.size() <= it.source) m_sourceMasks.resize((size_t)it.source + 1);
+    Mask& m = m_sourceMasks[it.source];
+    if (m.Empty()) {
+        const std::vector<std::wstring> all = AllFolders();
+        if (it.source >= (int)all.size()) return;
+        std::wstring name = fileops::FileNameOf(all[it.source]);
+        if (name.empty()) name = all[it.source];
+        const wchar_t letter[2] = {name.empty() ? L'?' : (wchar_t)towupper(name[0]), 0};
+        const FontInfo& fi = App::Get().GetFont(m_s.labelFont, -std::max(6, d * 3 / 4), FW_BOLD);
+        App::Get().Text().Render(fi.font, letter, d, 0, DT_SINGLELINE | DT_CENTER | DT_NOPREFIX, m);
+    }
+    c.DrawMask(m, x0 - 1, y0 + (d - (m.h - 2)) / 2 - 1, Premul(RGB(255, 255, 255), 255));
+}
+
 void Frame::BeginLoad(bool newFolder) {
     if (!m_cur || !m_hwnd) return;
     ++m_navGen;
@@ -586,6 +680,7 @@ void Frame::BeginLoad(bool newFolder) {
         ++m_folderGen;
         m_curName = shell::NameOf(m_cur.get(), SIGDN_NORMALDISPLAY);
         m_curPath = shell::NameOf(m_cur.get(), SIGDN_DESKTOPABSOLUTEEDITING);
+        m_curFsPath = m_library && m_history.empty() ? std::wstring() : shell::NameOf(m_cur.get(), SIGDN_FILESYSPATH);
         PostTitleIconJob(m_s.id, m_folderGen, m_cur.get(), Px(16, m_dpi));
         OnTitleChanged();
     }
@@ -593,7 +688,7 @@ void Frame::BeginLoad(bool newFolder) {
     m_showLoading = false;
     SetTimer(m_hwnd, TmrLoading, 300, nullptr);
     RegisterNotify();
-    PostEnumJob(m_s.id, m_navGen, m_cur.get(), m_s.showHidden, KeepsFilesOnDesktop() && IsItemsView());
+    PostEnumJob(m_s.id, m_navGen, m_cur.get(), m_s.showHidden, (KeepsFilesOnDesktop() && IsItemsView()) || (m_library && m_history.empty()));
     Invalidate();
 }
 
@@ -614,6 +709,9 @@ void Frame::NavigateTo(PidlPtr target, bool pushHistory) {
     if (pushHistory && m_cur) m_history.push_back(std::move(m_cur));
     m_cur = std::move(target);
     m_items.clear();
+    m_typeHidden.clear();
+    m_filterText.clear();
+    m_typed.clear();
     m_byUid.clear();
     m_folder.Reset();
     m_titleIcon.reset();
@@ -673,18 +771,19 @@ bool Frame::OpenFolderItem(int index) {
 void Frame::RegisterNotify() {
     UnregisterNotify();
     if (!m_cur || !m_hwnd) return;
-    SHChangeNotifyEntry e[3]{};
-    int n = 0;
-    e[n++] = SHChangeNotifyEntry{m_cur.get(), FALSE};
-    PidlPtr user, pub;
+    std::vector<SHChangeNotifyEntry> e;
+    e.push_back(SHChangeNotifyEntry{m_cur.get(), FALSE});
+    std::vector<PidlPtr> watched;
     if (KeepsFilesOnDesktop() && IsItemsView()) {   // the desktop merges two folders: watch them directly too
-        user = shell::ParseName(KnownFolderPath(FOLDERID_Desktop));
-        pub = shell::ParseName(KnownFolderPath(FOLDERID_PublicDesktop));
-        if (user) e[n++] = SHChangeNotifyEntry{user.get(), FALSE};
-        if (pub) e[n++] = SHChangeNotifyEntry{pub.get(), FALSE};
+        watched.push_back(shell::ParseName(KnownFolderPath(FOLDERID_Desktop)));
+        watched.push_back(shell::ParseName(KnownFolderPath(FOLDERID_PublicDesktop)));
+    } else if (m_library && m_history.empty()) {    // a library of several folders: each of them
+        for (const auto& f : AllFolders()) watched.push_back(shell::ParseName(f));
     }
+    for (const auto& w : watched)
+        if (w) e.push_back(SHChangeNotifyEntry{w.get(), FALSE});
     m_notifyId = SHChangeNotifyRegister(m_hwnd, SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery,
-                                        SHCNE_ALLEVENTS, WM_DF_SHELLNOTIFY, n, e);
+                                        SHCNE_ALLEVENTS, WM_DF_SHELLNOTIFY, (int)e.size(), e.data());
     if (HasOwnFolder() && IsItemsView()) {
         m_folderStamp = FolderStamp(m_s.folder);
         SetTimer(m_hwnd, TmrFolderWatch, kFolderWatchMs, nullptr);
@@ -708,6 +807,7 @@ void Frame::OnEnumResult(uint32_t navGen, HRESULT hr, std::vector<ItemInfo>& inf
         if (!m_history.empty()) { GoBack(); return; }
         if (m_root && m_cur && !ILIsEqual(m_root.get(), m_cur.get())) { NavigateTo(ClonePidl(m_root.get()), false); return; }
         m_items.clear();
+        m_typeHidden.clear();
         m_byUid.clear();
         m_folder.Reset();
         m_state = State::Missing;
@@ -733,16 +833,21 @@ void Frame::OnEnumResult(uint32_t navGen, HRESULT hr, std::vector<ItemInfo>& inf
                     infos.end());
         PruneMissingItems(present);
     }
+    // The frame's filters (Settings → Folder → Filters) apply at its top level; browsing a subfolder shows it all.
+    if (m_history.empty() && HasFilters(m_s))
+        infos.erase(std::remove_if(infos.begin(), infos.end(), [&](const ItemInfo& info) { return !PassesFilters(info); }), infos.end());
 
     // Merge with the previous listing so icons, labels and selection survive refreshes.
     std::wstring focusKey;
     if (m_focus >= 0 && m_focus < (int)m_items.size()) focusKey = m_items[m_focus]->key;
     std::unordered_map<std::wstring, std::unique_ptr<Item>> old;
-    old.reserve(m_items.size());
-    for (auto& it : m_items) {
-        const std::wstring k = it->key;
-        old.emplace(k, std::move(it));
-    }
+    old.reserve(m_items.size() + m_typeHidden.size());
+    for (auto* list : {&m_items, &m_typeHidden})
+        for (auto& it : *list) {
+            const std::wstring k = it->key;
+            old.emplace(k, std::move(it));
+        }
+    m_typeHidden.clear();
     std::vector<std::unique_ptr<Item>> next;
     next.reserve(infos.size());
     for (auto& info : infos) {
@@ -775,18 +880,92 @@ void Frame::OnEnumResult(uint32_t navGen, HRESULT hr, std::vector<ItemInfo>& inf
         it->size = info.size;
         it->hasSize = info.hasSize;
         it->mtime = info.mtime;
+        if (o != old.end() && o->second && o->second->sizePending) it->sizePending = true;
+        if (o != old.end() && o->second && o->second->sizeAt && !info.hasSize && GetTickCount64() - o->second->sizeAt < kFolderSizeKeepMs) {
+            it->size = o->second->size;   // a folder's size measured a moment ago is kept (measured again later)
+            it->hasSize = true;
+            it->sizePartial = o->second->sizePartial;
+            it->sizeAt = o->second->sizeAt;
+        }
         next.push_back(std::move(it));
     }
     m_items = std::move(next);
     m_token->fetch_add(1);   // in-flight icon jobs for the old list are now stale
     m_state = State::Normal;
-    SortItems();
+    ApplyTypeFilter();       // (sorts; a typed filter keeps hiding what does not match)
     m_focus = m_anchor = -1;
     if (!focusKey.empty()) {
         for (int i = 0; i < (int)m_items.size(); ++i)
             if (m_items[i]->key == focusKey) { m_focus = m_anchor = i; break; }
     }
     Layout();
+    Invalidate();
+    RequestFolderSizes();
+}
+
+bool Frame::PassesFilters(const ItemInfo& info) const {
+    const bool folder = shell::IsBrowsableFolder(info.attrs);
+    const std::wstring& name = info.key.empty() ? info.name : info.key;   // (with its extension: patterns need it)
+    if (folder && m_s.filesOnly) return false;
+    if (!folder && !m_s.showOnly.empty() && !rules::Shows(m_s.showOnly, name, false)) return false;
+    if (!m_s.hidePatterns.empty() && rules::Matches(m_s.hidePatterns, name, folder)) return false;
+    if (!folder && m_s.minSizeMB > 0 && info.hasSize && info.size < ((uint64_t)m_s.minSizeMB << 20)) return false;
+    if (m_s.hideOlderDays > 0) {
+        // Not created or changed for that long (a download keeps the server's change time sometimes).
+        const ULONGLONG m = ((ULONGLONG)info.mtime.dwHighDateTime << 32) | info.mtime.dwLowDateTime;
+        const ULONGLONG c = ((ULONGLONG)info.ctime.dwHighDateTime << 32) | info.ctime.dwLowDateTime;
+        const ULONGLONG newest = std::max(m, c);
+        FILETIME nowFt;
+        GetSystemTimeAsFileTime(&nowFt);
+        const ULONGLONG now = ((ULONGLONG)nowFt.dwHighDateTime << 32) | nowFt.dwLowDateTime;
+        if (newest && newest + (ULONGLONG)m_s.hideOlderDays * 864000000000ULL < now) return false;
+    }
+    return true;
+}
+
+std::wstring Frame::FilterSummary() const {
+    std::wstring s;
+    auto add = [&](const std::wstring& part) { s += (s.empty() ? L"" : L" · ") + part; };
+    if (!m_s.showOnly.empty()) add(L"only " + m_s.showOnly);
+    if (!m_s.hidePatterns.empty()) add(L"hides " + m_s.hidePatterns);
+    if (m_s.hideOlderDays > 0) add(L"items changed in the last " + std::to_wstring(m_s.hideOlderDays) + (m_s.hideOlderDays == 1 ? L" day" : L" days"));
+    if (m_s.minSizeMB > 0) add(L"files of " + std::to_wstring(m_s.minSizeMB) + L" MB or more");
+    if (m_s.filesOnly) add(L"no folders");
+    return s;
+}
+
+void Frame::RequestFolderSizes() {
+    if (!m_s.folderSizes || m_s.view != ViewMode::Details || m_state != State::Normal || !m_cur) return;
+    for (auto& it : m_items) {
+        if (it->hasSize || it->sizePending || !shell::OpensInFrame(it->attrs)) continue;   // (folders on disk)
+        PidlPtr abs(ILCombine(m_cur.get(), it->child.get()));
+        const std::wstring path = abs ? shell::NameOf(abs.get(), SIGDN_FILESYSPATH) : std::wstring();
+        if (path.empty()) continue;
+        it->sizePending = true;
+        const int id = m_s.id;
+        const uint32_t gen = m_folderGen;
+        const std::wstring key = it->key;   // (by name: the answer still finds its folder after a refresh)
+        foldersize::Request(path, [id, gen, key](uint64_t bytes, bool partial) {
+            if (Frame* f = App::Get().FindFrame(id)) f->OnFolderSize(gen, key, bytes, partial);
+        });
+    }
+}
+
+void Frame::OnFolderSize(uint32_t folderGen, const std::wstring& key, uint64_t bytes, bool partial) {
+    if (!m_hwnd || folderGen != m_folderGen) return;   // (another folder is shown now)
+    Item* found = nullptr;
+    for (auto* list : {&m_items, &m_typeHidden})
+        for (auto& p : *list)
+            if (p->key == key) found = p.get();
+    if (!found) return;
+    Item& it = *found;
+    it.size = bytes;
+    it.hasSize = true;
+    it.sizePartial = partial;
+    it.sizePending = false;
+    it.sizeAt = GetTickCount64();
+    it.subKey = -1;
+    if (m_s.sort == SortKey::Size) SetTimer(m_hwnd, TmrResort, 400, nullptr);   // (sizes arriving one by one: sorted once)
     Invalidate();
 }
 
@@ -829,14 +1008,16 @@ void Frame::SortItems() {
 
 void Frame::RebuildUidMap() {
     m_byUid.clear();
-    m_byUid.reserve(m_items.size());
+    m_byUid.reserve(m_items.size() + m_typeHidden.size());
     for (auto& it : m_items) m_byUid[it->uid] = it.get();
+    for (auto& it : m_typeHidden) m_byUid[it->uid] = it.get();   // (their icons still arrive)
 }
 
 std::wstring Frame::TitleText() const {
     if (m_state == State::NeedsFolder) return IsTabbed() ? L"New tab" : L"New frame";
     if (m_history.empty() && !m_s.title.empty()) return m_s.title;
     if (IsDesktopFrame() && m_history.empty()) return kDesktopItemsTitle;
+    if (m_library && m_history.empty()) return SeveralTitle();
     if (!m_curName.empty()) return m_curName;
     const size_t slash = m_s.folder.find_last_of(L"\\/");
     return slash != std::wstring::npos && slash + 1 < m_s.folder.size() ? m_s.folder.substr(slash + 1) : m_s.folder;
@@ -1210,7 +1391,8 @@ IShellFolder* Frame::BackgroundFolder() const {
 void Frame::ResetIcons() {
     // Keep the old images on screen until the new ones arrive (no blank flash while zooming).
     m_token->fetch_add(1);
-    for (auto& it : m_items) it->iconState = Item::IconNone;
+    for (auto* list : {&m_items, &m_typeHidden})
+        for (auto& it : *list) it->iconState = Item::IconNone;
     Invalidate();
 }
 
@@ -1235,7 +1417,85 @@ void Frame::OnInfoTipResult(uint32_t folderGen, uint32_t uid, const std::wstring
     if (m_hot.kind != HitKind::Item || m_hot.index < 0 || m_hot.index >= (int)m_items.size()) return;
     const Item& it = *m_items[m_hot.index];
     if (it.uid != uid) return;
-    ShowTip(tip.empty() ? it.name : it.name + L"\n" + tip);
+    std::wstring text = it.name;
+    if (m_library && m_history.empty()) {
+        const int s = it.source >= -1 ? it.source : SourceOf(it);
+        const std::vector<std::wstring> all = AllFolders();
+        if (s >= 0 && s < (int)all.size()) text += L"\nIn " + all[s];
+    }
+    if (it.tagNote)
+        if (const ItemLabel* l = App::Get().LabelOf(ItemPath(it))) text += L"\nNote: " + l->note;
+    ShowTip(tip.empty() ? text : text + L"\n" + tip);
+}
+
+std::wstring Frame::ItemPath(const Item& it) const {
+    if (!it.full.empty()) return it.full;   // (desktop item frames)
+    if (m_curFsPath.empty() || it.key.empty() || !(it.attrs & SFGAO_FILESYSTEM)) return std::wstring();
+    return m_curFsPath.back() == L'\\' ? m_curFsPath + it.key : m_curFsPath + L"\\" + it.key;
+}
+
+void Frame::UpdateTag(Item& it) {
+    App& app = App::Get();
+    if (it.tagGen == app.LabelsGen()) return;
+    it.tagGen = app.LabelsGen();
+    const ItemLabel* l = app.Global().labels ? app.LabelOf(ItemPath(it)) : nullptr;
+    it.tagColor = l ? l->color : 0;
+    it.tagNote = l && !l->note.empty();
+}
+
+void Frame::RenderTag(Canvas& c, const Item& it, int ix, int iy, int icon) {
+    const auto P = [this](int v) { return Px(v, m_dpi); };
+    const int d = Clamp(icon / 4, (int)P(7), (int)P(12));
+    if (it.tagColor > 0 && it.tagColor <= kLabelColorCount) {   // a colored dot at the icon's top-right corner
+        const int x0 = ix + icon - d + P(2), y0 = iy - P(2);
+        c.FillRoundRect(x0 - P(1), y0 - P(1), x0 + d + P(1), y0 + d + P(1), (d + P(2)) / 2.f, Premul(RGB(255, 255, 255), 235));
+        c.FillRoundRect(x0, y0, x0 + d, y0 + d, d / 2.f, Premul(kLabelColors[it.tagColor].rgb, 255));
+    }
+    if (it.tagNote) {   // a small yellow note at the bottom-left corner
+        const int x0 = ix - P(2), y1 = iy + icon + P(1), y0 = y1 - d, x1 = x0 + d;
+        c.FillRoundRect(x0 - P(1), y0 - P(1), x1 + P(1), y1 + P(1), (float)P(2), Premul(RGB(110, 85, 0), 220));
+        c.FillRoundRect(x0, y0, x1, y1, (float)P(1), Premul(RGB(255, 222, 110), 255));
+        const int lh = std::max(1, (int)P(1));
+        for (int k = 1; k <= 2; ++k) {   // two lines of "writing"
+            const int ly = y0 + k * d / 3;
+            c.FillRect(x0 + d / 5, ly, x1 - d / 5, ly + lh, Premul(RGB(150, 115, 20), 230));
+        }
+    }
+}
+
+void Frame::AppendLabelMenu(HMENU menu, std::vector<HBITMAP>& bitmaps) {
+    const auto sel = SelectedIndices();
+    if (sel.empty()) return;
+    int current = -1;   // the color every selected item has (-2 = not all the same)
+    for (int i : sel) {
+        const std::wstring path = ItemPath(*m_items[i]);
+        if (path.empty()) return;   // (not for items of virtual folders)
+        const ItemLabel* l = App::Get().LabelOf(path);
+        const int col = l ? l->color : 0;
+        current = current == -1 ? col : (current == col ? current : -2);
+    }
+    HMENU sub = CreatePopupMenu();
+    if (!sub) return;
+    const int sw = Px(14, m_dpi);
+    for (int col = 1; col <= kLabelColorCount; ++col) {
+        AppendMenuW(sub, MF_STRING | (current == col ? MF_CHECKED : 0), IdLabelFirst + col, kLabelColors[col].name);
+        if (HBITMAP bmp = MakeSwatchBitmap(kLabelColors[col].rgb, sw)) {
+            MENUITEMINFOW mii{};
+            mii.cbSize = sizeof(mii);
+            mii.fMask = MIIM_BITMAP;
+            mii.hbmpItem = bmp;
+            SetMenuItemInfoW(sub, IdLabelFirst + col, FALSE, &mii);
+            bitmaps.push_back(bmp);
+        }
+    }
+    AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(sub, MF_STRING | (current == 0 ? MF_GRAYED : 0), IdLabelFirst, L"No label");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), L"La&bel");
+    if (sel.size() == 1) {
+        const ItemLabel* l = App::Get().LabelOf(ItemPath(*m_items[sel[0]]));
+        AppendMenuW(menu, MF_STRING, IdNote, l && !l->note.empty() ? L"Edit &note…" : L"Add a &note…");
+    }
 }
 
 void Frame::RequestIcon(Item& it) {
@@ -1864,11 +2124,11 @@ void Frame::EnsureSubText(Item& it, int w0, int w1, int w2) {
     std::wstring t[3];
     if (m_s.view == ViewMode::Tiles) {
         t[0] = it.type;
-        t[1] = it.hasSize ? FormatByteSize(it.size) : FormatDateTime(it.mtime);
+        t[1] = it.hasSize ? (it.sizePartial ? L"≥ " : L"") + FormatByteSize(it.size) : FormatDateTime(it.mtime);
     } else {
         t[0] = FormatDateTime(it.mtime);
         t[1] = it.type;
-        t[2] = it.hasSize ? FormatKBSize(it.size) : std::wstring();
+        t[2] = it.hasSize ? (it.sizePartial ? L"≥ " : L"") + FormatKBSize(it.size) : std::wstring();
     }
     const int ws[3] = {w0, w1, w2};
     for (int i = 0; i < 3; ++i) {
@@ -1880,10 +2140,11 @@ void Frame::EnsureSubText(Item& it, int w0, int w1, int w2) {
 }
 
 void Frame::ClearTextCaches() {
-    for (auto& it : m_items) {
-        it->labelKey = -1;
-        it->subKey = -1;
-    }
+    for (auto* list : {&m_items, &m_typeHidden})
+        for (auto& it : *list) {
+            it->labelKey = -1;
+            it->subKey = -1;
+        }
     m_titleMaskW = -1;
     m_msgW = -1;
     for (int& w : m_headerW) w = -1;
@@ -1919,6 +2180,9 @@ void Frame::RenderItem(Canvas& c, Item& it, int index, int x, int y) {
     } else if (it.iconState == Item::IconFailed) {
         c.StrokeRoundRect(ix + icon / 6, iy + icon / 6, ix + icon - icon / 6, iy + icon - icon / 6, (float)P(3), TextColor(90));
     }
+    UpdateTag(it);
+    if (it.tagColor > 0 || it.tagNote) RenderTag(c, it, ix, iy, icon);
+    if (m_library && m_history.empty()) RenderSource(c, it, ix, iy, icon);
 
     const uint32_t fg = TextColor(255), dim = TextColor(185), shadow = Premul(RGB(0, 0, 0), 150);
     const bool useShadow = m_s.labelShadow && !dark;
@@ -1997,9 +2261,14 @@ void Frame::RenderContent(Canvas& c) {
     if (m_items.empty()) {
         if (m_state == State::Loading || m_loading) {
             if (m_showLoading) RenderMessage(c, L"Loading…", vr.top + P(16));
+        } else if (TypeFilterActive()) {
+            RenderMessage(c, L"Nothing here has “" + m_filterText + L"” in its name", vr.top + P(16));
+        } else if (m_history.empty() && HasFilters(m_s)) {
+            RenderMessage(c, L"Nothing here matches this frame's filters", vr.top + P(16));
         } else {
             RenderMessage(c, IsItemsView() ? L"Drag icons here from the desktop" : L"This folder is empty", vr.top + P(16));
         }
+        RenderFilterPill(c);
         c.ResetClip();
         return;
     }
@@ -2031,7 +2300,27 @@ void Frame::RenderContent(Canvas& c) {
         if (hotBar) c.FillRoundRect(track.left, track.top, track.right, track.bottom, RcW(track) / 2.f, Premul(ink, 26));
         c.FillRoundRect(thumb.left, thumb.top, thumb.right, thumb.bottom, RcW(thumb) / 2.f, Premul(ink, hotBar ? 170 : 120));
     }
+    RenderFilterPill(c);
     c.ResetClip();
+}
+
+void Frame::RenderFilterPill(Canvas& c) {
+    // What was typed to filter the frame, at the bottom right (Esc clears it).
+    if (!TypeFilterActive()) return;
+    const RECT vr = ViewRect();
+    const auto P = [this](int v) { return Px(v, m_dpi); };
+    const std::wstring text = L"Filter: " + m_filterText + L"   ·   Esc clears";
+    const int maxW = RcW(vr) - P(28);
+    if (maxW <= 0) return;
+    if (m_filterMaskText != text || m_filterMaskW != maxW) {
+        App::Get().Text().Render(m_fontLabel, text, maxW, 0, DT_SINGLELINE | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS, m_filterMask);
+        m_filterMaskText = text;
+        m_filterMaskW = maxW;
+    }
+    const int w = std::min(m_filterMask.w + P(16), maxW + P(16)), h = m_m.lineH + P(8);
+    const int x = vr.right - P(6) - w, y = vr.bottom - P(6) - h;
+    c.FillRoundRect(x, y, x + w, y + h, h / 2.f, Premul(RGB(0, 103, 192), 235));
+    c.DrawMask(m_filterMask, x + P(8) - 1, y + (h - (m_filterMask.h - 2)) / 2 - 1, Premul(RGB(255, 255, 255), 255));
 }
 
 // =============================================================================================
@@ -2537,6 +2826,10 @@ void Frame::OnMouseWheel(int delta, WPARAM keys, POINT screenPt) {
 
 void Frame::OnKeyDown(WPARAM vk) {
     const bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
+    if (TypeFilterActive() && !ctrl) {   // typing a filter: Backspace takes a letter back, Esc clears it
+        if (vk == VK_BACK) { SetTypeFilter(m_filterText.substr(0, m_filterText.size() - 1)); return; }
+        if (vk == VK_ESCAPE) { SetTypeFilter(std::wstring()); return; }
+    }
     switch (vk) {
     case VK_RETURN: OpenSelection(); return;
     case VK_BACK: GoBack(); return;
@@ -2596,6 +2889,81 @@ void Frame::OnKeyDown(WPARAM vk) {
     Invalidate();
 }
 
+void Frame::OnChar(wchar_t ch) {
+    // (Enter, Esc, Backspace and Ctrl+letters arrive as control characters: handled by OnKeyDown.)
+    if (ch < 32 || ch == 127 || m_renameEdit || m_state != State::Normal || IsCollapsedNow()) return;
+    if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0) return;
+    if (App::Get().Global().typeToFilter) {
+        if (ch == L' ' && m_filterText.empty()) return;
+        SetTypeFilter(m_filterText + ch);
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (now - m_typedAt > kTypeResetMs) m_typed.clear();   // a pause starts a new name
+    m_typedAt = now;
+    if (ch == L' ' && m_typed.empty()) return;             // (a space on its own is not a name)
+    m_typed += ch;
+    JumpToTyped();
+}
+
+void Frame::JumpToTyped() {
+    const int n = (int)m_items.size();
+    if (!n || m_typed.empty()) return;
+    // The same letter again and again goes from one item that starts with it to the next, as in Explorer.
+    bool repeat = m_typed.size() > 1;
+    for (size_t i = 1; repeat && i < m_typed.size(); ++i)
+        repeat = CompareStringOrdinal(&m_typed[i], 1, &m_typed[0], 1, TRUE) == CSTR_EQUAL;
+    const std::wstring prefix = repeat ? m_typed.substr(0, 1) : m_typed;
+    auto startsWith = [&](const std::wstring& name) {
+        return name.size() >= prefix.size() &&
+               CompareStringOrdinal(name.c_str(), (int)prefix.size(), prefix.c_str(), (int)prefix.size(), TRUE) == CSTR_EQUAL;
+    };
+    const int cur = (m_focus >= 0 && m_focus < n) ? m_focus : -1;
+    // A new letter looks after the current item; more letters of the same name may stay on it.
+    const int start = (m_typed.size() == 1 || repeat) ? cur + 1 : std::max(cur, 0);
+    for (int k = 0; k < n; ++k) {
+        const int i = ((start < 0 ? 0 : start) + k) % n;
+        if (!startsWith(m_items[i]->name)) continue;
+        SelectOnly(i);
+        m_focus = m_anchor = i;
+        EnsureVisible(i);
+        Invalidate();
+        return;
+    }
+}
+
+void Frame::SetTypeFilter(const std::wstring& text) {
+    if (text == m_filterText) return;
+    m_filterText = text;
+    ApplyTypeFilter();
+    // The first item that matches is selected: Enter opens it.
+    m_focus = m_anchor = -1;
+    if (TypeFilterActive() && !m_items.empty()) {
+        SelectOnly(0);
+        m_focus = m_anchor = 0;
+    }
+    m_scroll = m_scrollTarget = 0;
+    Layout();
+    Invalidate();
+}
+
+void Frame::ApplyTypeFilter() {
+    // Everything back first, then the items whose name does not contain the text go aside.
+    for (auto& it : m_typeHidden) m_items.push_back(std::move(it));
+    m_typeHidden.clear();
+    if (TypeFilterActive()) {
+        std::vector<std::unique_ptr<Item>> shown;
+        for (auto& it : m_items) {
+            const bool match = FindStringOrdinal(FIND_FROMSTART, it->name.c_str(), (int)it->name.size(), m_filterText.c_str(),
+                                                 (int)m_filterText.size(), TRUE) >= 0;
+            if (!match) it->selected = false;
+            (match ? shown : m_typeHidden).push_back(std::move(it));
+        }
+        m_items = std::move(shown);
+    }
+    SortItems();   // (also the map of item ids)
+}
+
 void Frame::OnTimer(UINT_PTR id) {
     switch (id) {
     case TmrRefresh:
@@ -2641,6 +3009,12 @@ void Frame::OnTimer(UINT_PTR id) {
     case TmrPrune:
         KillTimer(m_hwnd, TmrPrune);
         if (IsItemsView()) Refresh();   // the enumeration result forgets items that stayed missing
+        break;
+    case TmrResort:
+        KillTimer(m_hwnd, TmrResort);
+        SortItems();
+        Layout();
+        Invalidate();
         break;
     case TmrFolderWatch: {   // own folder: something changed in it that no notification reported
         const FILETIME now = FolderStamp(m_s.folder);
@@ -2735,6 +3109,7 @@ void Frame::OnViewChanged() {
     Layout();
     EnsureVisible(m_focus);
     Invalidate();
+    RequestFolderSizes();   // (Details view)
     App::Get().SaveSoon();
 }
 
@@ -2881,6 +3256,7 @@ void Frame::ShowContextMenu(POINT screen, bool onSelection) {
                 InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, IdReturnToDesktop, L"Put back on the des&ktop");
                 InsertMenuW(menu, 1, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
             }
+            if (App::Get().Global().labels) AppendLabelMenu(menu, bitmaps);
         } else {
             cm.Reset();
         }
@@ -2995,8 +3371,10 @@ void Frame::BuildFrameMenu(HMENU menu, ComPtr<IContextMenu>& cm, std::vector<HBI
         AppendMenuW(menu, MF_STRING | (ItemNames().empty() ? MF_GRAYED : 0), IdReturnAll, L"Put everything back on the des&ktop");
     else if (IsDesktopFrame())
         AppendMenuW(menu, MF_STRING | (m_s.items.empty() ? MF_GRAYED : 0), IdReturnAll, L"Put all icons back on the des&ktop");
-    else
+    else {
         AppendMenuW(menu, MF_STRING, IdChangeFolder, L"C&hange folder…");
+        AppendMenuW(menu, MF_STRING | (m_state == State::NeedsFolder ? MF_GRAYED : 0), IdAlsoFolder, L"Show another &folder here too…");
+    }
     AppendMenuW(menu, MF_STRING, IdSettings, L"Frame se&ttings…");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
@@ -3013,6 +3391,9 @@ void Frame::BuildFrameMenu(HMENU menu, ComPtr<IContextMenu>& cm, std::vector<HBI
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IdNewFrame, L"&New frame…");
     AppendMenuW(menu, MF_STRING, IdNewDesktopFrame, L"New desktop &items frame");
+    HMENU smart = CreatePopupMenu();
+    for (int i = 0; i < App::SmartCount; ++i) AppendMenuW(smart, MF_STRING, IdSmartFirst + i, App::SmartFrameName(i));
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(smart), L"New s&mart frame");
     AppendMenuW(menu, MF_STRING | (App::Get().Global().locked ? MF_CHECKED : 0), IdLock, L"&Lock frames");
     AppendMenuW(menu, MF_STRING, IdRemove, tabbed ? L"Re&move tab" : L"Re&move frame");
     if (tabbed) AppendMenuW(menu, MF_STRING, IdRemoveGroup, L"Remove the &whole frame (all tabs)");
@@ -3028,6 +3409,27 @@ void Frame::HandleMenuCommand(UINT cmd, IContextMenu* cm, POINT pt, bool itemMen
         return;
     }
     App& app = App::Get();
+    if (cmd >= IdLabelFirst && cmd <= IdLabelFirst + (UINT)kLabelColorCount) {
+        std::vector<std::wstring> paths;
+        for (int i : SelectedIndices()) paths.push_back(ItemPath(*m_items[i]));
+        app.SetLabelColor(paths, (int)(cmd - IdLabelFirst));
+        return;
+    }
+    if (cmd >= IdSmartFirst && cmd < IdSmartFirst + (UINT)App::SmartCount) {
+        app.NewSmartFrame((int)(cmd - IdSmartFirst));
+        return;
+    }
+    if (cmd == IdAlsoFolder) {   // several folders in this frame
+        std::wstring path;
+        if (PickFolder(m_hwnd, KnownFolderPath(FOLDERID_Downloads), L"Choose a folder to show in this frame too", path))
+            app.AddFolderTo(this, path);
+        return;
+    }
+    if (cmd == IdNote) {
+        const auto sel = SelectedIndices();
+        if (sel.size() == 1) BeginRename(sel[0], true);
+        return;
+    }
     if (cmd >= IdViewFirst && cmd < IdViewFirst + (UINT)ViewMode::Count) {
         m_s.view = (ViewMode)(cmd - IdViewFirst);
         m_s.iconSize = 0;   // a menu pick resets any Ctrl+wheel zoom
@@ -3150,18 +3552,26 @@ void Frame::InvokeOnBackground(const char* verb) {
     }
 }
 
-void Frame::BeginRename(int index) {
+void Frame::BeginRename(int index, bool note) {
     if (!m_folder || index < 0 || index >= (int)m_items.size()) return;
     Item& it = *m_items[index];
-    if (!(it.attrs & SFGAO_CANRENAME)) return;
+    if (!note && !(it.attrs & SFGAO_CANRENAME)) return;
+    const std::wstring path = note ? ItemPath(it) : std::wstring();
+    if (note && path.empty()) return;
     EndRename(false);
     HideTip();
     EnsureVisible(index);
     m_scroll = m_scrollTarget;   // finish any scroll animation so the edit lines up
     Render();
 
-    std::wstring name = shell::NameOf(m_folder.Get(), it.child.get(), SHGDN_INFOLDER | SHGDN_FOREDITING);
-    if (name.empty()) name = it.name;
+    std::wstring name;
+    if (note) {   // the item's note (an empty edit: a new one)
+        const ItemLabel* l = App::Get().LabelOf(path);
+        if (l) name = l->note;
+    } else {
+        name = shell::NameOf(m_folder.Get(), it.child.get(), SHGDN_INFOLDER | SHGDN_FOREDITING);
+        if (name.empty()) name = it.name;
+    }
     m_renameOriginal = name;
 
     const auto P = [this](int v) { return Px(v, m_dpi); };
@@ -3177,10 +3587,11 @@ void Frame::BeginRename(int index) {
         const int cy = (cell.top + cell.bottom) / 2;
         er = RECT{tx, cy - m_m.lineH / 2 - P(4), std::max(tx + P(140), (int)cell.right - P(2)), cy + m_m.lineH / 2 + P(4)};
     }
-    if (RcW(er) < P(140)) {
+    const int minW = note ? P(220) : P(140);   // (a note gets room to type)
+    if (RcW(er) < minW) {
         const int c = (er.left + er.right) / 2;
-        er.left = c - P(70);
-        er.right = c + P(70);
+        er.left = c - minW / 2;
+        er.right = c + minW / 2;
     }
     MapWindowPoints(m_hwnd, nullptr, reinterpret_cast<POINT*>(&er), 2);
 
@@ -3200,10 +3611,13 @@ void Frame::BeginRename(int index) {
     SendMessageW(m_renameEdit, WM_SETFONT, reinterpret_cast<WPARAM>(m_renameFont), FALSE);
     m_renameUid = it.uid;
     m_renameTitle = false;
+    m_renameNote = note;
+    m_notePath = path;
+    if (note) SendMessageW(m_renameEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"A note on this item"));
     ++m_renameSession;
     SetWindowSubclass(m_renameEdit, &Frame::RenameEditProc, 1, reinterpret_cast<DWORD_PTR>(this));
     int selEnd = (int)name.size();
-    if (!shell::IsBrowsableFolder(it.attrs)) {
+    if (!note && !shell::IsBrowsableFolder(it.attrs)) {
         const size_t dot = name.rfind(L'.');
         if (dot != std::wstring::npos && dot > 0) selEnd = (int)dot;
     }
@@ -3311,6 +3725,12 @@ void Frame::EndRename(bool commit) {
     if (hadFocus && m_hwnd) SetFocus(m_hwnd);
     const uint32_t uid = m_renameUid;
     m_renameUid = 0;
+    if (m_renameNote) {    // an item's note ("" removes it)
+        m_renameNote = false;
+        if (commit && m_hwnd && text != m_renameOriginal) App::Get().SetLabelNote(m_notePath, text);
+        Invalidate();
+        return;
+    }
     if (m_renameTitle) {   // the frame's own name
         m_renameTitle = false;
         if (!commit || !m_hwnd) { Invalidate(); return; }
@@ -3331,6 +3751,7 @@ void Frame::EndRename(bool commit) {
     if (f == m_byUid.end()) return;
     Item& it = *f->second;
     const std::wstring oldKey = it.key;
+    const std::wstring oldPath = ItemPath(it);
     LPITEMIDLIST newChild = nullptr;
     const HRESULT hr = m_folder->SetNameOf(m_hwnd, it.child.get(), text.c_str(), SHGDN_INFOLDER | SHGDN_FOREDITING, &newChild);
     if (SUCCEEDED(hr) && newChild) {
@@ -3348,6 +3769,8 @@ void Frame::EndRename(bool commit) {
         }
         it.labelKey = -1;
         it.subKey = -1;
+        const std::wstring newPath = ItemPath(it);   // its label and note go with it
+        if (!oldPath.empty() && !newPath.empty() && newPath != oldPath) App::Get().MoveLabel(oldPath, newPath);
         SortItems();
         Layout();
         Invalidate();
@@ -3555,6 +3978,9 @@ LRESULT Frame::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ACTIVATE:
         m_active = LOWORD(wp) != WA_INACTIVE;
         if (!m_active && m_mode != Mode::None && GetCapture() != m_hwnd) CancelMode();
+        // Left for another window (an item was opened, a click elsewhere): a typed filter ends - the frame never
+        // stays half empty on the desktop. (Its own rename box does not count.)
+        if (!m_active && TypeFilterActive() && !(m_renameEdit && reinterpret_cast<HWND>(lp) == m_renameEdit)) SetTypeFilter(std::wstring());
         Invalidate();
         return 0;
     case WM_SETCURSOR:
@@ -3619,6 +4045,9 @@ LRESULT Frame::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_KEYDOWN:
         OnKeyDown(wp);
+        return 0;
+    case WM_CHAR:
+        OnChar((wchar_t)wp);
         return 0;
     case WM_SYSKEYDOWN:
         if (wp == VK_RETURN) { InvokeOnSelection("properties"); return 0; }

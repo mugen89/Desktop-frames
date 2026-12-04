@@ -79,11 +79,22 @@ std::wstring I(int v) { return std::to_wstring(v); }
 
 } // namespace
 
+const LabelColor kLabelColors[kLabelColorCount + 1] = {
+    {L"None", RGB(0, 0, 0)},          {L"Red", RGB(232, 72, 85)},     {L"Orange", RGB(245, 140, 40)},
+    {L"Yellow", RGB(238, 196, 30)},   {L"Green", RGB(70, 180, 90)},   {L"Blue", RGB(50, 130, 240)},
+    {L"Purple", RGB(150, 90, 220)},   {L"Gray", RGB(140, 140, 140)},
+};
+
 void CopyStyle(const FrameSettings& from, FrameSettings& to) {
     const int id = to.id;
     const FrameKind kind = to.kind;
     const DesktopStore store = to.store;
     std::wstring folder = std::move(to.folder), title = std::move(to.title), rules = std::move(to.rules);
+    std::vector<std::wstring> moreFolders = std::move(to.moreFolders);
+    const int ruleOrder = to.ruleOrder;
+    std::wstring showOnly = std::move(to.showOnly), hidePatterns = std::move(to.hidePatterns);
+    const int hideOlderDays = to.hideOlderDays, minSizeMB = to.minSizeMB;
+    const bool filesOnly = to.filesOnly;
     std::vector<std::wstring> items = std::move(to.items);
     std::vector<LinkEntry> links = std::move(to.links);
     const RECT rect = to.rect;
@@ -95,9 +106,16 @@ void CopyStyle(const FrameSettings& from, FrameSettings& to) {
     to.kind = kind;
     to.store = store;
     to.folder = std::move(folder);
+    to.moreFolders = std::move(moreFolders);
     to.items = std::move(items);
     to.links = std::move(links);
     to.rules = std::move(rules);
+    to.ruleOrder = ruleOrder;
+    to.showOnly = std::move(showOnly);   // (filters belong to what a frame shows, not to its look)
+    to.hidePatterns = std::move(hidePatterns);
+    to.hideOlderDays = hideOlderDays;
+    to.minSizeMB = minSizeMB;
+    to.filesOnly = filesOnly;
     to.title = std::move(title);
     to.rect = rect;
     to.collapsed = collapsed;
@@ -183,7 +201,7 @@ bool Config::LoadFrom(const std::wstring& path) {
     const std::wstring text = Utf8ToWide(bytes);
 
     FrameSettings* cur = nullptr;
-    bool inGeneral = false;
+    bool inGeneral = false, inLabels = false;
     bool sawDesktopStore = false;
     size_t pos = 0;
     while (pos <= text.size()) {
@@ -197,6 +215,7 @@ bool Config::LoadFrom(const std::wstring& path) {
         if (t.front() == L'[' && t.back() == L']') {
             const std::wstring sec = t.substr(1, t.size() - 2);
             inGeneral = _wcsicmp(sec.c_str(), L"General") == 0;
+            inLabels = _wcsicmp(sec.c_str(), L"Labels") == 0;
             cur = nullptr;
             if (_wcsnicmp(sec.c_str(), L"Frame", 5) == 0) {
                 frames.emplace_back();
@@ -209,6 +228,16 @@ bool Config::LoadFrom(const std::wstring& path) {
         if (eq == std::wstring::npos) continue;
         const std::wstring key = Trim(line.substr(0, eq));
         const std::wstring tv = Trim(line.substr(eq + 1));
+        if (inLabels) {   // Item=<color>|<path>|<note>
+            const size_t a = tv.find(L'|'), b = a == std::wstring::npos ? a : tv.find(L'|', a + 1);
+            if (key != L"Item" || b == std::wstring::npos) continue;
+            ItemLabel l;
+            l.color = Clamp(ParseInt(tv.substr(0, a), 0), 0, kLabelColorCount);
+            l.path = Trim(tv.substr(a + 1, b - a - 1));
+            l.note = tv.substr(b + 1);
+            if (!l.path.empty() && (l.color > 0 || !l.note.empty())) labels.push_back(std::move(l));
+            continue;
+        }
         if (inGeneral) {
             if (key == L"Locked") global.locked = ParseBool(tv);
             else if (key == L"DrawToCreate") global.drawToCreate = ParseBool(tv);
@@ -230,6 +259,14 @@ bool Config::LoadFrom(const std::wstring& path) {
             else if (key == L"MonitorLayouts") global.monitorLayouts = ParseBool(tv);
             else if (key == L"MonitorSetup") global.monitorSetup = tv;
             else if (key == L"OpenOnDoubleClick") global.openOnDoubleClick = ParseBool(tv);
+            else if (key == L"TypeInFrames") global.typeToFilter = _wcsicmp(tv.c_str(), L"filter") == 0;
+            else if (key == L"LabelsAndNotes") global.labels = ParseBool(tv);
+            else if (key == L"UndoRemove") global.undoRemove = ParseBool(tv);
+            else if (key == L"CleanupSuggestions") global.cleanup = ParseBool(tv);
+            else if (key == L"MoveToMenu") global.moveToMenu = ParseBool(tv);
+            else if (key == L"CleanupDays") global.cleanupDays = Clamp(ParseInt(tv, 60), 1, 3650);
+            else if (key == L"CleanupFrame") global.cleanupFrame = std::max(0, ParseInt(tv, 0));
+            else if (key == L"CleanupNotified") global.cleanupNotified = std::max<int64_t>(0, _wcstoi64(tv.c_str(), nullptr, 10));
             else if (key == L"DesktopStore") {
                 global.desktopStore = (DesktopStore)IndexOf(kStoreKeys, tv, (int)DesktopStore::Folder);
                 sawDesktopStore = true;
@@ -258,7 +295,9 @@ bool Config::LoadFrom(const std::wstring& path) {
             }
         }
         else if (key == L"Folder") f.folder = tv;
+        else if (key == L"AlsoFolder") { if (!tv.empty()) f.moreFolders.push_back(tv); }
         else if (key == L"Rules") f.rules = tv;
+        else if (key == L"RuleOrder") f.ruleOrder = Clamp(ParseInt(tv, 0), 0, 100000);
         else if (key == L"Title") f.title = tv;
         else if (key == L"Rect") ParseRect(tv, f.rect);
         else if (key == L"Color") ParseColor(tv, f.color);
@@ -290,6 +329,12 @@ bool Config::LoadFrom(const std::wstring& path) {
         else if (key == L"ShowHidden") f.showHidden = ParseBool(tv);
         else if (key == L"Thumbnails") f.thumbnails = ParseBool(tv);
         else if (key == L"ShowExtensions") f.showExtensions = ParseBool(tv);
+        else if (key == L"FolderSizes") f.folderSizes = ParseBool(tv);
+        else if (key == L"ShowOnly") f.showOnly = tv;
+        else if (key == L"Hide") f.hidePatterns = tv;
+        else if (key == L"HideOlderThan") f.hideOlderDays = Clamp(ParseInt(tv, 0), 0, 36500);
+        else if (key == L"MinSize") f.minSizeMB = Clamp(ParseInt(tv, 0), 0, 1 << 20);
+        else if (key == L"FilesOnly") f.filesOnly = ParseBool(tv);
         else if (key == L"Collapsed") f.collapsed = ParseBool(tv);
         else if (key == L"Group") f.group = std::max(0, ParseInt(tv, 0));
         else if (key == L"Tab") f.tab = std::max(0, ParseInt(tv, 0));
@@ -312,6 +357,7 @@ bool Config::LoadFrom(const std::wstring& path) {
     std::vector<std::wstring> seen;
     for (auto& f : frames) {
         if (f.kind != FrameKind::DesktopItems) { f.items.clear(); f.links.clear(); f.rules.clear(); continue; }
+        f.moreFolders.clear();   // (folder frames only)
         if (f.store == DesktopStore::Folder) continue;
         f.links.clear();
         f.items.erase(std::remove_if(f.items.begin(), f.items.end(), [&](const std::wstring& k) {
@@ -373,8 +419,16 @@ bool Config::SaveTo(const std::wstring& path) const {
     out += L"MonitorLayouts=" + B(global.monitorLayouts) + L"\r\n";
     if (!global.monitorSetup.empty()) out += L"MonitorSetup=" + global.monitorSetup + L"\r\n";
     out += L"OpenOnDoubleClick=" + B(global.openOnDoubleClick) + L"\r\n";
+    out += std::wstring(L"TypeInFrames=") + (global.typeToFilter ? L"filter" : L"jump") + L"\r\n";
     out += std::wstring(L"DesktopStore=") + kStoreKeys[Clamp((int)global.desktopStore, 0, (int)DesktopStore::Count - 1)] + L"\r\n";
     out += L"StoreTipShown=" + B(global.storeTipShown) + L"\r\n";
+    out += L"LabelsAndNotes=" + B(global.labels) + L"\r\n";
+    out += L"UndoRemove=" + B(global.undoRemove) + L"\r\n";
+    out += L"CleanupSuggestions=" + B(global.cleanup) + L"\r\n";
+    out += L"MoveToMenu=" + B(global.moveToMenu) + L"\r\n";
+    out += L"CleanupDays=" + I(global.cleanupDays) + L"\r\n";
+    if (global.cleanupFrame > 0) out += L"CleanupFrame=" + I(global.cleanupFrame) + L"\r\n";
+    if (global.cleanupNotified > 0) out += L"CleanupNotified=" + std::to_wstring(global.cleanupNotified) + L"\r\n";
     if (!global.explorerAddin) out += L"ExplorerAddin=0\r\n";           // (hidden options: written only when changed)
     if (global.explorerAddinLog) out += L"ExplorerAddinLog=1\r\n";
     for (const auto& f : frames) {
@@ -383,11 +437,13 @@ bool Config::SaveTo(const std::wstring& path) const {
         if (f.kind == FrameKind::DesktopItems)
             out += std::wstring(L"Store=") + kStoreKeys[Clamp((int)f.store, 0, (int)DesktopStore::Count - 1)] + L"\r\n";
         out += L"Folder=" + f.folder + L"\r\n";
+        for (const auto& m : f.moreFolders) out += L"AlsoFolder=" + m + L"\r\n";
         if (f.kind == FrameKind::DesktopItems) {
             for (const auto& it : f.items) out += L"Item=" + it + L"\r\n";
             if (f.store == DesktopStore::Folder)
                 for (const auto& l : f.links) out += L"Link=" + l.file + L"|" + l.original + L"\r\n";
             if (!f.rules.empty()) out += L"Rules=" + f.rules + L"\r\n";
+            if (!f.rules.empty() && f.ruleOrder > 0) out += L"RuleOrder=" + I(f.ruleOrder) + L"\r\n";
         }
         out += L"Title=" + f.title + L"\r\n";
         out += L"Rect=" + I(f.rect.left) + L"," + I(f.rect.top) + L"," + I(RcW(f.rect)) + L"," + I(RcH(f.rect)) + L"\r\n";
@@ -417,12 +473,22 @@ bool Config::SaveTo(const std::wstring& path) const {
         out += L"ShowHidden=" + B(f.showHidden) + L"\r\n";
         out += L"Thumbnails=" + B(f.thumbnails) + L"\r\n";
         out += L"ShowExtensions=" + B(f.showExtensions) + L"\r\n";
+        if (f.folderSizes) out += L"FolderSizes=1\r\n";
+        if (!f.showOnly.empty()) out += L"ShowOnly=" + f.showOnly + L"\r\n";
+        if (!f.hidePatterns.empty()) out += L"Hide=" + f.hidePatterns + L"\r\n";
+        if (f.hideOlderDays > 0) out += L"HideOlderThan=" + I(f.hideOlderDays) + L"\r\n";
+        if (f.minSizeMB > 0) out += L"MinSize=" + I(f.minSizeMB) + L"\r\n";
+        if (f.filesOnly) out += L"FilesOnly=1\r\n";
         out += L"Collapsed=" + B(f.collapsed) + L"\r\n";
         if (f.group > 0) {
             out += L"Group=" + I(f.group) + L"\r\n";
             out += L"Tab=" + I(f.tab) + L"\r\n";
             out += L"ActiveTab=" + B(f.activeTab) + L"\r\n";
         }
+    }
+    if (!labels.empty()) {
+        out += L"\r\n[Labels]\r\n";
+        for (const auto& l : labels) out += L"Item=" + I(l.color) + L"|" + l.path + L"|" + l.note + L"\r\n";
     }
     const std::string bytes = WideToUtf8(out);
 

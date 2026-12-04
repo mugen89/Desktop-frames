@@ -10,6 +10,35 @@ PidlPtr ParseName(const std::wstring& name) {
     return PidlPtr(pidl);
 }
 
+bool WriteLibrary(const std::wstring& file, const std::vector<std::wstring>& folders) {
+    const size_t slash = file.find_last_of(L"\\/");
+    if (folders.empty() || slash == std::wstring::npos) return false;
+    ComPtr<IShellLibrary> lib;
+    if (FAILED(CoCreateInstance(CLSID_ShellLibrary, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&lib)))) return false;
+    int added = 0;
+    for (const auto& f : folders) {
+        ComPtr<IShellItem> item;
+        HRESULT hr = SHCreateItemFromParsingName(f.c_str(), nullptr, IID_PPV_ARGS(&item));
+        if (SUCCEEDED(hr)) hr = lib->AddFolder(item.Get());
+        if (FAILED(hr)) {
+            Log(L"library: \"%s\" not added (0x%08lx)", f.c_str(), (unsigned long)hr);
+            continue;
+        }
+        if (++added == 1) lib->SetDefaultSaveFolder(DSFT_DETECT, item.Get());   // (new items and drops)
+    }
+    if (!added) return false;
+    const std::wstring dir = file.substr(0, slash);
+    std::wstring name = file.substr(slash + 1);
+    constexpr wchar_t ext[] = L".library-ms";
+    if (name.size() > wcslen(ext) && _wcsicmp(name.c_str() + name.size() - wcslen(ext), ext) == 0) name.resize(name.size() - wcslen(ext));
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    ComPtr<IShellItem> where, saved;
+    HRESULT hr = SHCreateItemFromParsingName(dir.c_str(), nullptr, IID_PPV_ARGS(&where));
+    if (SUCCEEDED(hr)) hr = lib->Save(where.Get(), name.c_str(), LSF_OVERRIDEEXISTING, &saved);
+    if (FAILED(hr)) Log(L"library: \"%s\" not saved (0x%08lx)", file.c_str(), (unsigned long)hr);
+    return SUCCEEDED(hr);
+}
+
 std::wstring NameOf(LPCITEMIDLIST abs, SIGDN sigdn) {
     PWSTR psz = nullptr;
     std::wstring s;
@@ -68,6 +97,7 @@ HRESULT Enumerate(LPCITEMIDLIST folder, bool showHidden, bool fullNames, std::ve
         WIN32_FIND_DATAW fd{};
         if (SUCCEEDED(SHGetDataFromIDListW(sf.Get(), c, SHGDFIL_FINDDATA, &fd, sizeof(fd)))) {
             it.mtime = fd.ftLastWriteTime;
+            it.ctime = fd.ftCreationTime;
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
                 it.size = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
                 it.hasSize = true;

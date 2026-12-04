@@ -10,6 +10,9 @@
 #include "layouts.h"
 #include "fileops.h"
 #include "explorer_addin.h"
+#include "foldersize.h"
+#include "move_menu.h"
+#include "movemenu.h"
 #include "resource.h"
 #include <ctime>
 
@@ -29,16 +32,23 @@ const int kColorPresetCount = (int)(sizeof(kColorPresets) / sizeof(kColorPresets
 
 namespace {
 
-enum CtrlTimer : UINT_PTR { TmrSave = 1, TmrZCheck, TmrZSoon, TmrSync, TmrSyncVerify, TmrUpdate, TmrMonitors, TmrRuleMoves };
+enum CtrlTimer : UINT_PTR { TmrSave = 1, TmrZCheck, TmrZSoon, TmrSync, TmrSyncVerify, TmrUpdate, TmrMonitors, TmrRuleMoves, TmrCleanup };
 
 constexpr ULONGLONG kRuleMoveDelayMs = 2000;      // a new desktop file waits this long before a rule moves it
 constexpr ULONGLONG kRuleMoveGiveUpMs = 60000;    // ... and is tried again while it is open, for up to this long
 constexpr ULONGLONG kReturnedQuietMs = 60000;     // put back on the desktop: sorting rules leave it alone this long
+constexpr ULONGLONG kUndoRemoveMs = 10 * 60000;   // a removed frame can come back for this long (tray menu)
+constexpr UINT kFirstCleanupCheckMs = 3 * 60000;   // clean-up suggestions: first look a while after the start,
+constexpr UINT kCleanupTimerMs = 6 * 60 * 60000;   // then every few hours;
+constexpr int64_t kCleanupEverySec = 7 * 24 * 3600; // a suggestion at most once a week,
+constexpr size_t kCleanupMinFiles = 5;             // and only for this many files or more
+constexpr wchar_t kOldFilesTitle[] = L"Old files";
 constexpr wchar_t kDesktopItemsName[] = L"Desktop items";
 enum TrayCmd : UINT {
     CmdNewFrame = 1, CmdNewDesktopFrame, CmdSettings, CmdToggleVisible, CmdLock, CmdDrawToCreate, CmdHoverExpand, CmdSnap,
     CmdPushIcons, CmdAutostart, CmdSaveIcons, CmdRestoreIcons, CmdOpenConfig, CmdAbout, CmdExit, CmdUpdate,
-    CmdPeek, CmdRecoverIcons, CmdSortDesktop, CmdLayouts, CmdQuickHideIcons,
+    CmdPeek, CmdRecoverIcons, CmdSortDesktop, CmdLayouts, CmdQuickHideIcons, CmdUndoRemove, CmdCleanup,
+    CmdSmartFirst = 900,    // + App::SmartFrame: a new smart frame
     CmdLayoutFirst = 1000   // + index: restore that saved layout
 };
 
@@ -120,7 +130,10 @@ bool App::Init(HINSTANCE inst) {
     m_glyphFont = CheckGlyphFont();
     if (!m_workers.Start(2, m_ctrl)) return false;
     m_cfg.Load();
+    PruneLabels();
+    fileops::SetMovedHook([](const std::wstring& from, const std::wstring& to) { App::Get().MoveLabel(from, to); });
     deskicons::SetParkedListFile(Config::Directory() + L"\\parked-icons.txt");   // the icons DeskFrames hid
+    UpdateMoveToMenu();                  // (the add-in DLL is also the "Move to frame" menu)
     explorer_addin::DeleteOldCopies();   // add-ins of earlier versions that Explorer no longer has loaded
 
     // The running marker exists while DeskFrames runs. Left behind, the last run did not end normally
@@ -195,6 +208,7 @@ bool App::Init(HINSTANCE inst) {
     }
     update::Updater::Get().Init(m_ctrl, [this](update::Change c) { OnUpdateChanged(c); });
     SetTimer(m_ctrl, TmrUpdate, kFirstUpdateCheckMs, nullptr);
+    SetTimer(m_ctrl, TmrCleanup, kFirstCleanupCheckMs, nullptr);
     UpdateDesktopHook();
     RegisterHotkeys();
     m_fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, &App::WinEventProc, 0, 0,
@@ -222,6 +236,7 @@ void App::Shutdown() {
     m_shuttingDown = true;
     m_stopping = true;   // ends the icon watcher (worker thread)
     update::Updater::Get().Shutdown();   // stops a running check or download
+    foldersize::Stop();                  // (folder sizes being worked out)
     SettingsWindow::Close();
     if (m_ctrl)
         for (int i = 0; i < HotkeyCount; ++i) UnregisterHotKey(m_ctrl, kHotkeyBase + i);
@@ -696,6 +711,7 @@ void App::RemoveFrame(Frame* f, bool confirm) {
             }
             if (MessageBoxW(f->Hwnd(), msg.c_str(), DF_PRODUCT_NAME, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
         }
+        if (!f->NeedsFolder()) RecordRemoval({f});   // (asked: the user removes it - it can come back)
     }
     DetachFromGroup(f);   // a tab: the frame shows its next tab
     f->SetVisible(false);
@@ -721,6 +737,7 @@ void App::RemoveGroup(Frame* f, bool confirm) {
             else if (icons > 1) msg += L" The " + std::to_wstring(icons) + L" desktop icons in it go back to the desktop.";
             if (MessageBoxW(f->Hwnd(), msg.c_str(), DF_PRODUCT_NAME, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
         }
+        RecordRemoval(members);
     }
     for (Frame* m : members) {
         m->SetTabState(0, 0, false);
@@ -776,6 +793,77 @@ void App::NewDesktopFrame() {
         ForceForeground(f->Hwnd());
         f->BeginTitleRename();
     }
+}
+
+const wchar_t* App::SmartFrameName(int which) {
+    switch (which) {
+    case SmartAddedThisWeek: return L"Added this week";
+    case SmartRecentDownloads: return L"Recent downloads";
+    case SmartLargeFiles: return L"Large files";
+    case SmartScreenshots: return L"Screenshots";
+    default: return L"";
+    }
+}
+
+const wchar_t* App::SmartFrameText(int which) {
+    switch (which) {
+    case SmartAddedThisWeek: return L"Files that came to Downloads or the desktop in the last 7 days, newest first";
+    case SmartRecentDownloads: return L"Downloads of the last 14 days, newest first";
+    case SmartLargeFiles: return L"Files of 100 MB or more in Downloads, Documents, Videos and on the desktop, largest first";
+    case SmartScreenshots: return L"Your screenshots (Windows + Print Screen), newest first, as pictures";
+    default: return L"";
+    }
+}
+
+Frame* App::NewSmartFrame(int which, const RECT* where) {
+    if (which < 0 || which >= SmartCount) return nullptr;
+    std::vector<KNOWNFOLDERID> ids;
+    switch (which) {
+    case SmartAddedThisWeek: ids = {FOLDERID_Downloads, FOLDERID_Desktop}; break;
+    case SmartRecentDownloads: ids = {FOLDERID_Downloads}; break;
+    case SmartLargeFiles: ids = {FOLDERID_Downloads, FOLDERID_Documents, FOLDERID_Videos, FOLDERID_Desktop}; break;
+    default: ids = {FOLDERID_Screenshots}; break;
+    }
+    std::vector<std::wstring> folders;
+    for (const auto& id : ids) {
+        PWSTR p = nullptr;   // (Screenshots is made if it is not there yet)
+        if (SUCCEEDED(SHGetKnownFolderPath(id, which == SmartScreenshots ? KF_FLAG_CREATE : 0, nullptr, &p)) && p) {
+            if (GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES) folders.push_back(p);
+        }
+        CoTaskMemFree(p);
+    }
+    if (folders.empty()) return nullptr;
+    Frame* f = CreateFrame(where ? *where : DefaultFrameRect(), folders.front());
+    if (!f) return nullptr;
+    const int id = f->Id();
+    UpdateFrames(id, [&](FrameSettings& s) {
+        s.title = SmartFrameName(which);
+        s.moreFolders.assign(folders.begin() + 1, folders.end());
+        s.sort = which == SmartLargeFiles ? SortKey::Size : SortKey::Date;
+        s.sortDesc = true;
+        s.foldersFirst = false;
+        s.filesOnly = which != SmartRecentDownloads;
+        s.hideOlderDays = which == SmartAddedThisWeek ? 7 : which == SmartRecentDownloads ? 14 : 0;
+        s.minSizeMB = which == SmartLargeFiles ? 100 : 0;
+        if (which == SmartLargeFiles) s.view = ViewMode::Details;
+        if (which == SmartScreenshots) { s.view = ViewMode::Large; s.thumbnails = true; }
+        s.iconSize = 0;
+    });
+    Log(L"frame %d: smart frame \"%s\" (%zu folder(s))", id, SmartFrameName(which), folders.size());
+    SaveSoon();
+    OnFramesChanged();
+    return FindFrame(id);
+}
+
+void App::AddFolderTo(Frame* f, const std::wstring& path) {
+    if (!f || path.empty() || f->IsDesktopFrame()) return;
+    const FrameSettings& s = f->Settings();
+    if (fileops::SamePath(s.folder, path)) return;
+    for (const auto& m : s.moreFolders)
+        if (fileops::SamePath(m, path)) return;
+    UpdateFrames(f->Id(), [&](FrameSettings& x) { x.moreFolders.push_back(path); });
+    Log(L"frame %d: also shows %s", f->Id(), path.c_str());
+    SaveSoon();
 }
 
 RECT App::DefaultFrameRect() const {
@@ -1477,7 +1565,8 @@ void App::PutBackOnDesktop(Frame* from, const std::vector<std::wstring>& names, 
     });
 }
 
-int App::ReturnFromFolder(Frame* from, const std::vector<std::wstring>& names, const RECT& target, bool inside) {
+int App::ReturnFromFolder(Frame* from, const std::vector<std::wstring>& names, const RECT& target, bool inside,
+                          std::vector<std::pair<std::wstring, std::wstring>>* moved) {
     if (!from || !from->HasOwnFolder() || names.empty()) return 0;
     const int id = from->Id();
     const std::wstring folder = from->Settings().folder;
@@ -1512,6 +1601,7 @@ int App::ReturnFromFolder(Frame* from, const std::vector<std::wstring>& names, c
         from = FindFrame(id);   // (the copy engine ran a message loop of its own)
         for (const auto& r : results) {
             if (r.dest.empty()) { ++left; continue; }
+            if (moved) moved->emplace_back(r.source, r.dest);
             m_returned[shell::FoldKey(r.dest)] = quiet;
             place.push_back(shell::FoldKey(r.dest));
             if (from) from->RemoveItem(shell::FoldKey(fileops::FileNameOf(r.source)));
@@ -1656,13 +1746,19 @@ void App::RemoveFrameNow(int id, bool putBack) {
         folder = f->Settings().folder;
         if (putBack) {
             const std::vector<std::wstring> names = f->ItemNames();
-            if (!names.empty()) left = ReturnFromFolder(f, names, f->Settings().rect, true);   // laid out where the frame was
+            RemovedFrame* rec = nullptr;   // (Undo moves them back)
+            if (m_undo)
+                for (auto& r : m_undo->frames)
+                    if (r.s.id == id) rec = &r;
+            if (!names.empty()) left = ReturnFromFolder(f, names, f->Settings().rect, true, rec ? &rec->moved : nullptr);   // laid out where the frame was
         }
     }
     const auto it = std::find_if(m_frames.begin(), m_frames.end(), [id](const std::unique_ptr<Frame>& x) { return x->Id() == id; });
     if (it == m_frames.end()) return;
+    const std::wstring library = (*it)->HasSeveralFolders() ? (*it)->LibraryFile() : std::wstring();
     (*it)->Destroy();
     m_frames.erase(it);
+    if (!library.empty()) DeleteFileW(library.c_str());   // (Undo makes it again)
     if (!folder.empty()) {
         ReconcileLinks();   // the links of a frame that is gone stand for nothing any more
         if (!fileops::RemoveEmptyFrameFolder(folder) && putBack && left > 0)
@@ -2183,12 +2279,72 @@ void App::RegisterHotkeys() {
 // =============================================================================================
 // Sorting rules
 // =============================================================================================
-Frame* App::RuleTarget(const std::wstring& name, bool isFolder) const {
-    const size_t slash = name.find_last_of(L"\\/");
-    const std::wstring file = slash == std::wstring::npos ? name : name.substr(slash + 1);
+std::vector<Frame*> App::RuleFrames() const {
+    std::vector<Frame*> v;
     for (const auto& f : m_frames)
-        if (f->IsDesktopFrame() && !f->Settings().rules.empty() && rules::Matches(f->Settings().rules, file, isFolder)) return f.get();
+        if (f->IsDesktopFrame() && !f->Settings().rules.empty()) v.push_back(f.get());
+    // Frames put in order come first (1, 2, ...); the others follow in the order they were made.
+    std::stable_sort(v.begin(), v.end(), [](Frame* a, Frame* b) {
+        const int oa = a->Settings().ruleOrder > 0 ? a->Settings().ruleOrder : INT_MAX;
+        const int ob = b->Settings().ruleOrder > 0 ? b->Settings().ruleOrder : INT_MAX;
+        return oa < ob;
+    });
+    return v;
+}
+
+void App::MoveRuleOrder(int frameId, int delta) {
+    std::vector<Frame*> v = RuleFrames();
+    const auto at = std::find_if(v.begin(), v.end(), [frameId](Frame* f) { return f->Id() == frameId; });
+    if (at == v.end()) return;
+    const int i = (int)(at - v.begin()), j = i + delta;
+    if (j < 0 || j >= (int)v.size()) return;
+    std::swap(v[i], v[j]);
+    for (int k = 0; k < (int)v.size(); ++k) {   // numbered again: 1, 2, 3 ...
+        const int order = k + 1;
+        if (v[k]->Settings().ruleOrder != order) UpdateFrames(v[k]->Id(), [order](FrameSettings& s) { s.ruleOrder = order; });
+    }
+    Log(L"rules: frame %d checked %s", frameId, delta < 0 ? L"earlier" : L"later");
+    SaveSoon();
+}
+
+static std::wstring FileNameOf(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+
+Frame* App::RuleTarget(const std::wstring& name, bool isFolder) const {
+    const std::wstring file = FileNameOf(name);
+    for (Frame* f : RuleFrames())
+        if (rules::Matches(f->Settings().rules, file, isFolder)) return f;
     return nullptr;
+}
+
+App::RulePreview App::PreviewRules(int frameId, const std::wstring& text) const {
+    RulePreview p;
+    if (rules::Split(text).empty()) return p;
+    std::vector<Frame*> order = RuleFrames();
+    if (std::none_of(order.begin(), order.end(), [frameId](Frame* f) { return f->Id() == frameId; })) {
+        Frame* self = FindFrame(frameId);   // (no saved rules yet: it would be checked after the others)
+        if (!self) return p;
+        order.push_back(self);
+    }
+    std::unordered_set<std::wstring> held;
+    for (const auto& f : m_frames)
+        if (f->KeepsFilesOnDesktop())
+            for (const auto& k : f->Settings().items) held.insert(shell::FoldKey(k));
+    for (const auto& item : rules::DesktopFiles()) {
+        if (held.count(shell::FoldKey(item.path))) continue;   // already in a frame
+        const std::wstring file = FileNameOf(item.path);
+        if (!rules::Matches(text, file, item.folder)) continue;
+        Frame* first = nullptr;
+        for (Frame* f : order) {
+            const std::wstring& r = f->Id() == frameId ? text : f->Settings().rules;
+            if (rules::Matches(r, file, item.folder)) { first = f; break; }
+        }
+        if (!first || first->Id() == frameId) p.mine.push_back(file);
+        else p.earlier.emplace_back(file, first->DisplayTitle());
+    }
+    return p;
 }
 
 int App::SortDesktopNow() {
@@ -2215,6 +2371,395 @@ int App::SortDesktopNow() {
     }
     Log(L"rules: sorted %d desktop item(s) into %zu frame(s)", n, plan.size());
     return n;
+}
+
+// =============================================================================================
+// "Move to frame" in the desktop's right-click menu
+// =============================================================================================
+void App::SetMoveToMenu(bool on) {
+    m_cfg.global.moveToMenu = on;
+    SaveSoon();
+    UpdateMoveToMenu();
+}
+
+void App::UpdateMoveToMenu() {
+    // A run with its own settings file (/config: tests, a portable copy) leaves Explorer's menu alone.
+    if (Config::HasFilePathOverride()) return;
+    const std::wstring own = Config::Directory() + L"\\addin";
+    if (!m_cfg.global.moveToMenu) {
+        move_menu::Unregister(own);
+        return;
+    }
+    const std::wstring dll = explorer_addin::ExtractDll();
+    if (dll.empty()) return;
+    if (!fileops::SamePath(move_menu::RegisteredDll(), dll)) move_menu::Register(dll);
+}
+
+bool App::MoveToFrame(int frameId, const std::vector<std::wstring>& paths) {
+    Frame* f = FindFrame(frameId);
+    if (!f || paths.empty() || f->NeedsFolder()) return false;
+    const std::wstring desk = KnownFolderPath(FOLDERID_Desktop), pub = KnownFolderPath(FOLDERID_PublicDesktop);
+    std::vector<std::wstring> items;   // (only what is on the desktop - as the menu offers it)
+    for (const auto& p : paths) {
+        const std::wstring parent = fileops::ParentOf(p);
+        if ((fileops::SamePath(parent, desk) || fileops::SamePath(parent, pub) || fileops::SamePath(parent, m_moveTestDesktop)) &&
+            GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES)
+            items.push_back(p);
+    }
+    if (items.empty()) return false;
+    if (f->IsTabbed() && !f->IsActiveTab()) SwitchTab(f);   // (the frame shows them arriving)
+    Log(L"move menu: %zu item(s) into frame %d", items.size(), frameId);
+    if (f->IsDesktopFrame()) {
+        if (f->HasOwnFolder()) {
+            const int id = frameId;
+            QueueFileJob([this, id, items]() { TakeIntoFolderNow(id, items, std::wstring(), false); });
+        } else {
+            AssignDesktopItems(f, items);
+        }
+        return true;
+    }
+    // A folder frame: the items move into its folder (the first one, when it shows several).
+    const std::wstring folder = f->Settings().folder;
+    const HWND owner = f->Hwnd();
+    QueueFileJob([items, folder, owner]() {
+        std::vector<fileops::MoveResult> results;
+        fileops::Move(items, folder, owner, fileops::MoveInteractive, results);
+    });
+    return true;
+}
+
+// =============================================================================================
+// Clean-up suggestions
+// =============================================================================================
+static ULONGLONG FileTimeValue(const FILETIME& ft) { return ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime; }
+
+std::vector<std::wstring> App::OldDesktopFiles(int days) const {
+    std::vector<std::wstring> out;
+    if (days <= 0) return out;
+    std::unordered_set<std::wstring> held;   // (icons in frames are tidy already)
+    for (const auto& f : m_frames)
+        if (f->KeepsFilesOnDesktop())
+            for (const auto& k : f->Settings().items) held.insert(shell::FoldKey(k));
+    const std::wstring publicDesk = KnownFolderPath(FOLDERID_PublicDesktop);
+    FILETIME nowFt;
+    GetSystemTimeAsFileTime(&nowFt);
+    const ULONGLONG now = FileTimeValue(nowFt), age = (ULONGLONG)days * 864000000000ULL;
+    for (const auto& item : rules::DesktopFiles()) {
+        if (item.folder) continue;   // files only: folders and shortcuts are meant to be on the desktop
+        const std::wstring name = FileNameOf(item.path);
+        if (rules::Matches(L"*.lnk; *.url; *.appref-ms; *.pif; desktop.ini; ~$*", name, false)) continue;
+        if (!publicDesk.empty() && fileops::SamePath(fileops::ParentOf(item.path), publicDesk)) continue;   // (shared by all users)
+        if (held.count(shell::FoldKey(item.path))) continue;
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        if (!GetFileAttributesExW(item.path.c_str(), GetFileExInfoStandard, &a)) continue;
+        // Not opened (where Windows keeps that), changed or put there for that long.
+        const ULONGLONG newest = std::max({FileTimeValue(a.ftCreationTime), FileTimeValue(a.ftLastWriteTime), FileTimeValue(a.ftLastAccessTime)});
+        if (newest && newest + age < now) out.push_back(item.path);
+    }
+    std::sort(out.begin(), out.end(), [](const std::wstring& x, const std::wstring& y) { return _wcsicmp(x.c_str(), y.c_str()) < 0; });
+    return out;
+}
+
+void App::SuggestCleanup() {
+    const GlobalSettings& g = m_cfg.global;
+    if (!g.cleanup || m_shuttingDown || m_frames.empty()) return;
+    const int64_t now = (int64_t)_time64(nullptr);
+    if (g.cleanupNotified > 0 && now >= g.cleanupNotified && now - g.cleanupNotified < kCleanupEverySec) return;
+    const std::vector<std::wstring> old = OldDesktopFiles(g.cleanupDays);
+    if (old.size() < kCleanupMinFiles) return;
+    m_cfg.global.cleanupNotified = now;
+    SaveSoon();
+    const Frame* to = CleanupTarget(false);
+    ShowBalloon(Balloon::Cleanup, L"Clean up the desktop?",
+                std::to_wstring(old.size()) + L" files there have not been opened or changed for " + std::to_wstring(g.cleanupDays) +
+                    L" days. Click here to move them into “" + (to ? to->DisplayTitle() : std::wstring(kOldFilesTitle)) + L"”.");
+}
+
+void App::AskCleanup(HWND owner) {
+    if (m_balloon == Balloon::Cleanup) m_balloon = Balloon::None;
+    const int days = m_cfg.global.cleanupDays;
+    const std::vector<std::wstring> old = OldDesktopFiles(days);
+    if (old.empty()) {
+        MessageBoxW(owner, (L"No files on the desktop have gone unopened and unchanged for " + std::to_wstring(days) + L" days.").c_str(),
+                    DF_PRODUCT_NAME, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    const Frame* to = CleanupTarget(false);
+    const std::wstring where = to ? L"“" + to->DisplayTitle() + L"”" : L"a new frame, “" + std::wstring(kOldFilesTitle) + L"”";
+    std::wstring list;
+    const size_t show = std::min<size_t>(old.size(), 8);
+    for (size_t i = 0; i < show; ++i) list += L"\n•  " + FileNameOf(old[i]);
+    if (old.size() > show) list += L"\n… and " + std::to_wstring(old.size() - show) + L" more";
+    const std::wstring main = (old.size() == 1 ? std::wstring(L"Move 1 file") : L"Move " + std::to_wstring(old.size()) + L" files") + L" into " + where + L"?";
+    const std::wstring content = L"Not opened or changed for " + std::to_wstring(days) + L" days:" + list +
+                                 L"\n\nYou can drag any of them back out of the frame.";
+    const std::wstring move = old.size() == 1 ? std::wstring(L"Move it") : std::wstring(L"Move them");
+    TASKDIALOG_BUTTON buttons[] = {{101, move.c_str()}};
+    TASKDIALOGCONFIG tdc{};
+    tdc.cbSize = sizeof(tdc);
+    tdc.hwndParent = owner;
+    tdc.hInstance = m_inst;
+    tdc.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | (owner ? TDF_POSITION_RELATIVE_TO_WINDOW : 0);
+    tdc.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    tdc.pszWindowTitle = L"Clean up the desktop";
+    tdc.pszMainInstruction = main.c_str();
+    tdc.pszContent = content.c_str();
+    tdc.pszFooter = L"Settings → Desktop & behavior → Clean-up suggestions";
+    tdc.cButtons = ARRAYSIZE(buttons);
+    tdc.pButtons = buttons;
+    tdc.nDefaultButton = 101;
+    if (!owner) ForceForeground(m_ctrl);
+    int pressed = IDCANCEL;
+    if (FAILED(TaskDialogIndirect(&tdc, &pressed, nullptr, nullptr)) || pressed != 101) return;
+    CleanUpNow(old);
+}
+
+int App::CleanUpNow(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return 0;
+    Frame* to = CleanupTarget(true);
+    if (!to) return 0;
+    if (to->HasOwnFolder()) {   // moved into its folder (again later while a file is still open)
+        for (const auto& p : paths) QueueRuleMove(to, p, 0);
+    } else {
+        AssignDesktopItems(to, paths);
+    }
+    Log(L"clean-up: %zu old file(s) into frame %d", paths.size(), to->Id());
+    return (int)paths.size();
+}
+
+Frame* App::CleanupTarget(bool create) {
+    if (Frame* f = m_cfg.global.cleanupFrame > 0 ? FindFrame(m_cfg.global.cleanupFrame) : nullptr)
+        if (f->IsDesktopFrame() && !f->NeedsFolder()) return f;
+    for (const auto& f : m_frames)   // (one made earlier, the setting since lost)
+        if (f->IsDesktopFrame() && f->Settings().title == kOldFilesTitle) return f.get();
+    if (!create) return nullptr;
+    Frame* f = CreateFrame(DefaultFrameRect(), std::wstring(), FrameKind::DesktopItems);
+    if (!f) return nullptr;
+    const int id = f->Id();
+    UpdateFrames(id, [](FrameSettings& s) { s.title = kOldFilesTitle; });
+    if ((f = FindFrame(id)) != nullptr) f->RenameOwnFolder();   // (its folder is named after it)
+    m_cfg.global.cleanupFrame = id;
+    SaveSoon();
+    OnFramesChanged();
+    return f;
+}
+
+// =============================================================================================
+// Undo removing a frame
+// =============================================================================================
+void App::RecordRemoval(const std::vector<Frame*>& frames) {
+    if (!m_cfg.global.undoRemove || frames.empty()) return;
+    auto rec = std::make_unique<UndoRecord>();
+    rec->at = GetTickCount64();
+    for (Frame* f : frames) {
+        RemovedFrame r;
+        r.s = f->Settings();
+        if (f->IsTabbed()) {   // the frame it goes back into, if the rest of its group stays
+            for (Frame* m : GroupMembers(f->Group()))
+                if (std::find(frames.begin(), frames.end(), m) == frames.end()) { r.hostId = m->Id(); break; }
+            if (const Frame* a = ActiveTab(f->Group())) {   // (the shown tab knows the group's place)
+                r.s.rect = a->Settings().rect;
+                r.s.collapsed = a->Settings().collapsed;
+            }
+        }
+        rec->frames.push_back(std::move(r));
+    }
+    const Frame* first = frames.front();
+    rec->what = frames.size() > 1 ? L"frame with " + std::to_wstring(frames.size()) + L" tabs"
+                : first->IsTabbed() ? L"tab “" + first->DisplayTitle() + L"”"
+                                    : L"frame “" + first->DisplayTitle() + L"”";
+    m_undo = std::move(rec);
+    ShowBalloon(Balloon::UndoRemove, L"Removed the " + m_undo->what, L"Click here to undo. (Also in the tray menu for 10 minutes.)");
+}
+
+bool App::CanUndoRemove() const { return m_undo && GetTickCount64() - m_undo->at < kUndoRemoveMs; }
+
+std::wstring App::UndoRemoveText() const { return CanUndoRemove() ? m_undo->what : std::wstring(); }
+
+static void RenameInList(std::vector<std::wstring>& names, const std::wstring& from, const std::wstring& to) {
+    for (auto& n : names)
+        if (_wcsicmp(n.c_str(), from.c_str()) == 0) n = to;
+}
+
+bool App::UndoRemove() {
+    if (!CanUndoRemove()) return false;
+    std::unique_ptr<UndoRecord> rec = std::move(m_undo);
+    if (m_balloon == Balloon::UndoRemove) m_balloon = Balloon::None;
+    if (m_peeking) EndPeek();
+    if (m_quickHidden) SetQuickHidden(false);
+    std::unordered_set<std::wstring> held;   // icons other frames hold now stay there
+    for (const auto& f : m_frames)
+        if (f->KeepsFilesOnDesktop())
+            for (const auto& k : f->Settings().items) held.insert(shell::FoldKey(k));
+    std::vector<std::pair<Frame*, const RemovedFrame*>> made;
+    for (const auto& r : rec->frames) {
+        FrameSettings s = r.s;
+        if (FindFrame(s.id)) s.id = m_cfg.global.nextId++;
+        if (IsFolderStore(s) && !s.folder.empty()) {
+            // Its own folder: made again if it went, the files that went to the desktop come back into it.
+            SHCreateDirectoryExW(nullptr, s.folder.c_str(), nullptr);
+            std::vector<std::wstring> back;
+            for (const auto& [from, to] : r.moved)
+                if (GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) back.push_back(to);
+            if (!back.empty()) {
+                std::vector<fileops::MoveResult> results;
+                Log(L"undo: moving %zu item(s) back into %s", back.size(), s.folder.c_str());
+                fileops::Move(back, s.folder, m_ctrl, fileops::MoveSilent, results);
+                for (const auto& res : results) {   // (a name taken meanwhile: the order list follows)
+                    if (res.dest.empty()) continue;
+                    const auto m = std::find_if(r.moved.begin(), r.moved.end(), [&](const auto& p) { return fileops::SamePath(p.second, res.source); });
+                    if (m != r.moved.end()) RenameInList(s.items, fileops::FileNameOf(m->first), fileops::FileNameOf(res.dest));
+                }
+            }
+            // Its DeskFrames links (This PC, the Recycle Bin ...) went when the files were put back: made again.
+            std::vector<LinkEntry> links;
+            for (const auto& l : s.links) {
+                if (GetFileAttributesW((s.folder + L"\\" + l.file).c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    links.push_back(l);   // (still there: the folder was kept)
+                    continue;
+                }
+                PIDLIST_ABSOLUTE pidl = nullptr;
+                if (FAILED(SHParseDisplayName(l.original.c_str(), nullptr, &pidl, 0, nullptr)) || !pidl) continue;
+                std::wstring name = l.file;
+                if (name.size() > 4 && _wcsicmp(name.c_str() + name.size() - 4, L".lnk") == 0) name.resize(name.size() - 4);
+                const std::wstring file = fileops::CreateLink(pidl, s.folder, name);
+                CoTaskMemFree(pidl);
+                if (file.empty()) continue;
+                RenameInList(s.items, l.file, file);
+                links.push_back(LinkEntry{file, l.original});
+            }
+            s.links = std::move(links);
+        } else if (IsDesktopStore(s)) {
+            s.items.erase(std::remove_if(s.items.begin(), s.items.end(), [&](const std::wstring& k) { return held.count(shell::FoldKey(k)) > 0; }),
+                          s.items.end());
+            for (const auto& k : s.items) held.insert(shell::FoldKey(k));
+        }
+        s.group = 0;   // (tabs go back into their frames below)
+        s.tab = 0;
+        s.activeTab = false;
+        auto f = std::make_unique<Frame>(s);
+        if (!f->Create()) continue;
+        made.emplace_back(f.get(), &r);
+        m_frames.push_back(std::move(f));
+    }
+    // Tabs: back into the frame they were part of, at their place in the tab strip; a whole frame with tabs is
+    // put together again around its first tab.
+    std::unordered_map<int, int> rebuilt;   // old group -> the frame its tabs join
+    Frame* shownTab = nullptr;
+    for (auto& [f, r] : made) {
+        if (r->s.group == 0) continue;
+        Frame* host = r->hostId ? FindFrame(r->hostId) : nullptr;
+        if (!host) {
+            const auto g = rebuilt.find(r->s.group);
+            if (g == rebuilt.end()) {
+                rebuilt[r->s.group] = f->Id();
+                if (r->s.activeTab) shownTab = f;
+                continue;
+            }
+            host = FindFrame(g->second);
+        }
+        if (!host) continue;
+        MergeInto(f, host);
+        MoveTab(f, r->s.tab);
+        if (r->s.activeTab || r->hostId) shownTab = f;
+    }
+    if (shownTab && shownTab->IsTabbed()) SwitchTab(shownTab);
+    m_desktopFramesUsed = true;
+    ReconcileLinks();   // (also the icons the frames hold again)
+    UpdateManagedSnapshot();
+    EnsureZOrder();
+    SaveSoon();
+    OnFramesChanged();
+    RequestIconSync();
+    Log(L"undo: %zu frame(s) back (%s)", made.size(), rec->what.c_str());
+    return !made.empty();
+}
+
+// =============================================================================================
+// Labels and notes on icons
+// =============================================================================================
+const ItemLabel* App::LabelOf(const std::wstring& path) const {
+    if (!m_cfg.global.labels || path.empty() || m_labelIndex.empty()) return nullptr;
+    const auto it = m_labelIndex.find(shell::FoldKey(path));
+    return it == m_labelIndex.end() ? nullptr : &m_cfg.labels[it->second];
+}
+
+void App::SetLabelColor(const std::vector<std::wstring>& paths, int color) {
+    color = Clamp(color, 0, kLabelColorCount);
+    for (const auto& p : paths) {
+        if (p.empty()) continue;
+        const std::wstring k = shell::FoldKey(p);
+        const auto at = m_labelIndex.find(k);
+        if (at != m_labelIndex.end()) {
+            m_cfg.labels[at->second].color = color;
+        } else if (color > 0) {
+            m_cfg.labels.push_back(ItemLabel{p, color, std::wstring()});
+            m_labelIndex[k] = m_cfg.labels.size() - 1;
+        }
+    }
+    OnLabelsChanged();
+}
+
+void App::SetLabelNote(const std::wstring& path, const std::wstring& note) {
+    if (path.empty()) return;
+    std::wstring n = note;   // one line, not too long
+    for (auto& ch : n)
+        if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+    while (!n.empty() && iswspace(n.back())) n.pop_back();
+    while (!n.empty() && iswspace(n.front())) n.erase(0, 1);
+    if (n.size() > 300) n.resize(300);
+    const std::wstring k = shell::FoldKey(path);
+    const auto at = m_labelIndex.find(k);
+    if (at != m_labelIndex.end()) {
+        m_cfg.labels[at->second].note = n;
+    } else if (!n.empty()) {
+        m_cfg.labels.push_back(ItemLabel{path, 0, n});
+        m_labelIndex[k] = m_cfg.labels.size() - 1;
+    }
+    OnLabelsChanged();
+}
+
+void App::MoveLabel(const std::wstring& from, const std::wstring& to) {
+    if (m_labelIndex.empty() || from.empty() || to.empty()) return;
+    const auto at = m_labelIndex.find(shell::FoldKey(from));
+    if (at == m_labelIndex.end()) return;
+    m_cfg.labels[at->second].path = to;
+    Log(L"labels: \"%s\" moved to \"%s\"", from.c_str(), to.c_str());
+    OnLabelsChanged();
+}
+
+void App::SetLabelsShown(bool on) {
+    if (m_cfg.global.labels == on) return;
+    m_cfg.global.labels = on;
+    OnLabelsChanged();
+}
+
+void App::OnLabelsChanged() {
+    auto& v = m_cfg.labels;
+    v.erase(std::remove_if(v.begin(), v.end(), [](const ItemLabel& l) { return l.path.empty() || (l.color == 0 && l.note.empty()); }), v.end());
+    m_labelIndex.clear();
+    for (size_t i = 0; i < v.size(); ++i) m_labelIndex.emplace(shell::FoldKey(v[i].path), i);   // (the first one of a path counts)
+    ++m_labelsGen;
+    for (auto& f : m_frames) f->Redraw();
+    SaveSoon();
+}
+
+void App::PruneLabels() {
+    // Labels of items that are gone - their folder is there, they are not. (A drive that is not connected
+    // keeps its labels.)
+    auto& v = m_cfg.labels;
+    const size_t before = v.size();
+    v.erase(std::remove_if(v.begin(), v.end(), [](const ItemLabel& l) {
+                if (l.path.size() < 3 || l.path[1] != L':' || l.path[2] != L'\\') return false;   // (local paths only)
+                if (GetFileAttributesW(l.path.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+                const std::wstring parent = fileops::ParentOf(l.path);
+                const DWORD pa = parent.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(parent.c_str());
+                return pa != INVALID_FILE_ATTRIBUTES && (pa & FILE_ATTRIBUTE_DIRECTORY);
+            }),
+            v.end());
+    if (v.size() != before) Log(L"labels: %zu of items that are gone removed", before - v.size());
+    m_labelIndex.clear();
+    for (size_t i = 0; i < v.size(); ++i) m_labelIndex.emplace(shell::FoldKey(v[i].path), i);
 }
 
 // =============================================================================================
@@ -2349,8 +2894,15 @@ void App::ShowTrayMenu(POINT pt) {
         AppendMenuW(m, MF_STRING, CmdUpdate, (L"&Update to version " + update::VersionText(up.Latest().version) + L"…").c_str());
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     }
+    if (CanUndoRemove()) {
+        AppendMenuW(m, MF_STRING, CmdUndoRemove, (L"&Undo: remove " + UndoRemoveText()).c_str());
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
     AppendMenuW(m, MF_STRING, CmdNewFrame, L"&New frame…");
     AppendMenuW(m, MF_STRING, CmdNewDesktopFrame, L"New des&ktop items frame");
+    HMENU smart = CreatePopupMenu();
+    for (int i = 0; i < SmartCount; ++i) AppendMenuW(smart, MF_STRING, CmdSmartFirst + i, SmartFrameName(i));
+    AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(smart), L"New s&mart frame");
     AppendMenuW(m, MF_STRING, CmdSettings, L"&Settings…");
     const UINT noFrames = m_frames.empty() ? MF_GRAYED : 0;
     std::wstring hideText = m_quickHidden          ? L"Show &frames again"
@@ -2382,6 +2934,7 @@ void App::ShowTrayMenu(POINT pt) {
     AppendMenuW(icons, MF_STRING, CmdRestoreIcons, L"&Restore saved layout");
     AppendMenuW(icons, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(icons, MF_STRING, CmdSortDesktop, L"Sort into frames by their &rules");
+    AppendMenuW(icons, MF_STRING, CmdCleanup, L"&Clean up old files…");
     AppendMenuW(icons, MF_STRING, CmdRecoverIcons, L"Bring back &missing desktop icons");
     AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(icons), L"Desktop &icons");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -2393,8 +2946,14 @@ void App::ShowTrayMenu(POINT pt) {
     const UINT cmd = (UINT)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, m_ctrl, nullptr);
     PostMessageW(m_ctrl, WM_NULL, 0, 0);
     DestroyMenu(m);
+    if (cmd >= (UINT)CmdSmartFirst && cmd < (UINT)CmdSmartFirst + (UINT)SmartCount) {
+        NewSmartFrame((int)(cmd - (UINT)CmdSmartFirst));
+        return;
+    }
     switch (cmd) {
     case CmdNewFrame: NewFrameInteractive(nullptr); break;
+    case CmdUndoRemove: UndoRemove(); break;
+    case CmdCleanup: AskCleanup(nullptr); break;
     case CmdNewDesktopFrame: NewDesktopFrame(); break;
     case CmdSettings: OpenSettings(m_frames.empty() ? 0 : m_frames.front()->Id()); break;
     case CmdToggleVisible: SetQuickHidden(!m_quickHidden); break;
@@ -2477,6 +3036,10 @@ LRESULT App::OnCtrlMessage(UINT msg, WPARAM wp, LPARAM lp) {
         case NIN_BALLOONUSERCLICK:
             if (m_balloon == Balloon::UpdateAvailable)
                 OpenSettings(m_frames.empty() ? 0 : m_frames.front()->Id(), SettingsWindow::PageAbout);
+            else if (m_balloon == Balloon::UndoRemove)
+                UndoRemove();
+            else if (m_balloon == Balloon::Cleanup)
+                AskCleanup(nullptr);
             m_balloon = Balloon::None;
             break;
         case NIN_BALLOONTIMEOUT:
@@ -2502,6 +3065,31 @@ LRESULT App::OnCtrlMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DF_FILEJOBS:
         RunFileJobs();
         return 0;
+    case WM_COPYDATA: {   // "Move to frame" picked in Explorer's menu: "<frame id>\n<path>\n<path>..."
+        const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lp);
+        if (!cds || cds->dwData != movemenu::kCopyDataMove || !cds->lpData || cds->cbData < 4 || cds->cbData > (8u << 20)) break;
+        std::wstring text(static_cast<const wchar_t*>(cds->lpData), cds->cbData / sizeof(wchar_t));
+        while (!text.empty() && text.back() == L'\0') text.pop_back();
+        std::vector<std::wstring> parts;
+        for (size_t pos = 0; pos <= text.size();) {
+            size_t eol = text.find(L'\n', pos);
+            if (eol == std::wstring::npos) eol = text.size();
+            if (eol > pos) parts.push_back(text.substr(pos, eol - pos));
+            pos = eol + 1;
+        }
+        if (parts.size() < 2 || !FindFrame(_wtoi(parts[0].c_str()))) return FALSE;
+        const int id = _wtoi(parts[0].c_str());
+        parts.erase(parts.begin());
+        m_moveRequests.emplace_back(id, std::move(parts));   // (done in a moment: Explorer is waiting for the answer)
+        PostMessageW(m_ctrl, WM_DF_MOVETOFRAME, 0, 0);
+        return TRUE;
+    }
+    case WM_DF_MOVETOFRAME: {
+        auto requests = std::move(m_moveRequests);
+        m_moveRequests.clear();
+        for (auto& [id, paths] : requests) MoveToFrame(id, paths);
+        return 0;
+    }
     case WM_DF_DESKTOPNOTIFY: {
         PIDLIST_ABSOLUTE* pidls = nullptr;
         LONG ev = 0;
@@ -2552,6 +3140,11 @@ LRESULT App::OnCtrlMessage(UINT msg, WPARAM wp, LPARAM lp) {
         }
         else if (wp == TmrMonitors) { KillTimer(m_ctrl, TmrMonitors); OnMonitorsChanged(); }
         else if (wp == TmrRuleMoves) RunRuleMoves();
+        else if (wp == TmrCleanup) {
+            KillTimer(m_ctrl, TmrCleanup);
+            SuggestCleanup();
+            SetTimer(m_ctrl, TmrCleanup, kCleanupTimerMs, nullptr);
+        }
         return 0;
     case WM_HOTKEY:
         if (wp == (WPARAM)(kHotkeyBase + HotkeyPeek)) {

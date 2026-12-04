@@ -13,11 +13,15 @@ struct ItemInfo {
     uint64_t size = 0;
     bool hasSize = false;
     FILETIME mtime{};
+    FILETIME ctime{};         // created (files saved or downloaded keep an older change time sometimes)
 };
 
 namespace shell {
 
 PidlPtr ParseName(const std::wstring& name);
+// A Windows library file (.library-ms) that shows several folders as one: their items side by side, new items and
+// drops go into the first folder. False when Windows takes none of the folders (or the file cannot be written).
+bool WriteLibrary(const std::wstring& file, const std::vector<std::wstring>& folders);
 std::wstring NameOf(LPCITEMIDLIST abs, SIGDN sigdn);
 std::wstring NameOf(IShellFolder* folder, LPCITEMIDLIST child, SHGDNF flags);
 HRESULT BindFolder(LPCITEMIDLIST abs, ComPtr<IShellFolder>& out);

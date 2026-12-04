@@ -57,9 +57,9 @@ if not exist "%OBJ%\addin" mkdir "%OBJ%\addin"
 del /q "%OBJ%\addin\*.obj" 2>nul
 set "ACFLAGS=/nologo /std:c++20 /utf-8 /W4 /permissive- /EHsc /GS /guard:cf /DUNICODE /D_UNICODE /DNOMINMAX /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /I src\common"
 if /i "%CONFIG%"=="Release" (set "ACFLAGS=%ACFLAGS% /O2 /MT /DNDEBUG") else (set "ACFLAGS=%ACFLAGS% /Od /Zi /MTd /D_DEBUG /Fd%OBJ%\addin\")
-cl %ACFLAGS% /Fo"%OBJ%\addin\\" /c src\addin\addin.cpp
+cl %ACFLAGS% /Fo"%OBJ%\addin\\" /c src\addin\addin.cpp src\addin\menu.cpp
 if errorlevel 1 goto :fail
-link /nologo /DLL /DYNAMICBASE /NXCOMPAT /GUARD:CF /OUT:"%BIN%\DeskFramesExplorer.dll" /IMPLIB:"%OBJ%\addin\DeskFramesExplorer.lib" "%OBJ%\addin\addin.obj" user32.lib shell32.lib ole32.lib oleaut32.lib shlwapi.lib uuid.lib
+link /nologo /DLL /DYNAMICBASE /NXCOMPAT /GUARD:CF /OUT:"%BIN%\DeskFramesExplorer.dll" /IMPLIB:"%OBJ%\addin\DeskFramesExplorer.lib" "%OBJ%\addin\addin.obj" "%OBJ%\addin\menu.obj" user32.lib shell32.lib ole32.lib oleaut32.lib shlwapi.lib uuid.lib
 if errorlevel 1 goto :fail
 
 rem ---- 1. Application --------------------------------------------------------

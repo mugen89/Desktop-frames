@@ -526,4 +526,106 @@ the local build). `update_test online` 25/25 against the published release: foun
 ### User testing notes (round 9 input)
 _Add notes here while testing: what to change, bugs, ideas._
 
--
+- Clicking an icon in a frame and then pressing a letter key does not go to the icon that starts with it – make
+  that work like it does elsewhere.
+- Picked from `possible-upgrades.md`: C1 type to filter, C2 smart frames, C3 clean-up suggestions, C4 undo removing
+  a frame, C5 rule preview, C6 rule order and exceptions, C7 labels and notes, C8 *Move to frame* in the desktop's
+  right-click menu, D1 several folders in one frame, D4 filters, D10 folder sizes.
+- Where possible, add toggles for them in the settings.
+
+## Session 7 – 2026-12-04 (home, round 9)
+
+### Round 9 – typing in frames, filters, several folders, smart frames, labels, undo, clean-up, Move to frame (version 1.6.0)
+
+Worked from the round 9 notes above. Every pick has a switch in the settings where one makes sense.
+
+**Typing in a frame** (the bug, and C1). Letters typed in a frame now jump to the item whose name starts with them,
+as in Explorer: letters typed within a second make one name, the same letter again goes to the next item with it, a
+lone space does nothing, any alphabet (`CompareStringOrdinal`, ignoring case). *Settings → Desktop & behavior →
+Typing in a frame: Jumps to the item / Filters the items* (`TypeInFrames=jump|filter`): filter keeps only the items
+whose names contain the text, with a blue "Filter: … · Esc clears" pill; `Backspace` takes a letter off, `Esc`,
+clicking elsewhere or opening a folder clears it; refreshes keep filtering.
+
+**D4 Filters** (*Settings → Folder → Filters*, every kind of frame, top level only): *Show only* (files; folders
+stay), *Hide* (files and folders, `[folders]` = all), *Hide items not changed for* 1 day … 1 year (the newer of
+created and changed), *Hide files smaller than* 1 MB … 1 GB, *Hide folders*. Keys `ShowOnly`, `Hide`,
+`HideOlderThan`, `MinSize`, `FilesOnly`; the tooltip lists them, an empty frame says "Nothing here matches this
+frame's filters". Filters are content, not look: *copy look* and *Reset* leave them.
+
+**D10 Folder sizes** (*Icons & text → Content → Folder sizes in the Details view*, `FolderSizes=1`): one background
+thread at background priority measures the folders shown, one after the other (8 s / 1,000,000 entries at most, then
+"≥ size"; junctions not followed); answers find their folder by name, so a refresh in between does not measure
+twice; sizes are kept for a minute across refreshes; sorting by size re-sorts once they are in.
+
+**C5 / C6 Rules.** `!pattern` is an exception in rules and filters (`*.pdf; !draft*`; in *Show only*, exceptions
+alone mean "everything except"). Rule order: `RuleOrder=<n>` per frame, *Folder → Sorting rules → Rule order:
+Earlier / Later* ("2nd of 3 frames with rules"); frames never ordered come after, oldest first (as before).
+*On the desktop now* under the patterns counts the loose desktop icons the typed rules would take (a quarter second
+after typing stops) and names the frame whose rules come first for the others.
+
+**C7 Labels and notes.** Right-click icons → *Label ▸* Red … Gray / No label (several at once), *Add a note… / Edit
+note…* (an edit over the name; empty removes it). Kept in `[Labels]` as `Item=<color>|<path>|<note>`; a colored dot at
+the icon's top right, a small yellow note at its bottom left, the note in the tooltip. They follow DeskFrames' own
+moves (a hook in `fileops::Move`) and renames; a deleted file's label goes at the next start (a missing drive or
+folder keeps them). *Labels and notes on icons* (`LabelsAndNotes`).
+
+**C4 Undo removing a frame.** After *Remove frame / tab / the whole frame* (asked), a notification "Removed the frame
+“X”" – click it – or tray → *Undo: remove …* for 10 minutes brings it back: same id, place, look, settings; a tab goes
+back into its frame at its place; a frame with tabs comes back whole with the same tab shown; desktop icons it held
+are hidden again; files put back on the desktop from its own folder go back into the folder (and its links are made
+again). *Offer Undo after removing a frame* (`UndoRemove`).
+
+**C3 Clean-up suggestions** (*Settings → Desktop & behavior → Clean-up suggestions*, `CleanupSuggestions`,
+`CleanupDays` 30/60/90/180/365, `CleanupFrame`): 3 minutes after the start and then every 6 hours DeskFrames looks
+for files on the user's desktop (not shortcuts, folders, Office lock files, the public desktop or icons in frames)
+not opened, changed or put there for that long. With 5 or more, at most once a week (`CleanupNotified`), a
+notification offers to move them; clicking it (or tray → *Desktop icons → Clean up old files…*, or *Clean up…* in
+the settings) lists them and moves them into the chosen frame – an *Old files* desktop item frame made when needed.
+
+**D1 Several folders in one frame.** A folder frame's `AlsoFolder=` lines: DeskFrames writes a Windows library
+(`<settings>\libraries\Frame<id>.library-ms`, `IShellLibrary`) of its folders and shows that – the shell merges them,
+so menus, drag & drop, renames and thumbnails work as in any folder; new items and drops go into the first folder.
+Items get their real paths (full names), a badge with the folder's first letter in a color per folder, "In <folder>"
+in their tooltip; the title is "Downloads + Desktop" / "Downloads + 2 more"; every folder is watched for changes.
+Frame menu → *Show another folder here too…*, *Settings → Folder → Add a folder… / Remove*. A removed frame's
+library file goes (Undo writes it again).
+
+**C2 Smart frames** (tray, frame menu → *New smart frame ▸*, *Settings → Folder → New frame → A smart frame*):
+*Added this week* (Downloads + Desktop, 7 days, files, newest first), *Recent downloads* (14 days), *Large files*
+(Downloads, Documents, Videos, Desktop; 100 MB or more, Details, largest first), *Screenshots* (Pictures\Screenshots,
+made if missing; large thumbnails, newest first). They are ordinary folder frames with filters – everything can be
+changed afterwards.
+
+**C8 Move to frame in the desktop's right-click menu** (`src\addin\menu.cpp` in `DeskFramesExplorer.dll`,
+`src\common\movemenu.h`, `move_menu.*`): a classic `IShellExtInit` + `IContextMenu` handler, CLSID
+`{6B1E7C2A-3F4D-4E8B-9A51-2D7C0F3E8B41}`, registered for the current user under `HKCU\Software\Classes`
+(`AllFilesystemObjects\shellex\ContextMenuHandlers\DeskFrames`, plus the *Approved* list) with the extracted add-in
+DLL, re-registered when the DLL changes. It adds *Move to frame ▸ <frames>* only when every selected item is on the
+user's or the public desktop and DeskFrames runs (its controller window); the frames come from `config.ini`. A pick
+goes to DeskFrames as `WM_COPYDATA` ("<id>\n<path>…", 5 s timeout); DeskFrames answers at once and moves later:
+desktop item frames take them in (own folder: Explorer's copy engine), folder frames get them moved into their
+folder. *“Move to frame” in the desktop's right-click menu* (`MoveToMenu`, on) – off removes the registration
+(only DeskFrames' own: its DLL in `<settings>\addin`); a `/config` run never touches it; the uninstaller removes it.
+
+Also: desktop icon operations failed on an **empty desktop** (everything in frames: `IFolderView::Items` fails when
+there is nothing) – saving the icon layout wrote nothing, syncs reported -1; now an empty desktop is just empty.
+
+Verified:
+- `features_test safe` 173/173 (new: typing, filters + exceptions, folder sizes, labels and notes incl. pictures,
+  Undo for a frame / a tab / a frame with 3 tabs, clean-up with a stand-in desktop, several folders incl. a file
+  appearing in the second folder by itself, smart frames, rule order and preview, the *Move to frame* handler loaded
+  in the test and used directly – no menu for items elsewhere, "Move to fra&me" with the frames for desktop items, the
+  pick moved both files – and its registration in a test key only); `features_test desktop` 189/189 (also: Undo
+  after removing an own-folder frame with *put back* – its 4 files went back into its folder); `tabs_test tabs`
+  48/48; `update_test local` 48/48.
+- Desktop icon layout before/after the desktop run: identical; no test files left; This PC's setting as before;
+  nothing registered in the real `HKCU\Software\Classes`.
+
+Not verified / notes:
+- *Move to frame* has not been seen in Explorer's real menu: registering it would have changed this PC's Explorer.
+  It registers itself the first time 1.6.0 runs normally.
+- A library of folders on other drives or network locations: Windows may refuse some locations in libraries (the
+  frame then shows only its first folder and logs why).
+- Clean-up suggestions use the "opened" time only where Windows keeps it (on many PCs it is off for big drives:
+  then created / changed decide).
+- The test configs set `CleanupSuggestions=0` (no suggestion may offer to move real desktop files into a test frame).

@@ -1,5 +1,8 @@
 # DeskFrames – possible features
 
+> The current list to pick from is [possible-upgrades.md](possible-upgrades.md) (after 1.5.0, with IDs). This file
+> keeps the detailed [code signing and winget plan](#code-signing-and-winget--in-detail) and the older sources.
+
 A menu of upgrades we can build, grouped by area. Each one says what it brings and roughly what it costs.
 
 - **Effort:** **S** about an evening · **M** about one round · **L** several rounds

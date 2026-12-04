@@ -33,7 +33,23 @@ Windows 10 or 11, 64-bit; no administrator rights needed.
   bar, or pull it out to make it a frame of its own again.
 - **Sorting rules** – like Fences' rules: give a desktop item frame patterns such as `*.pdf; Invoice*` (or pick
   a group: documents, images, installers, shortcuts, folders …) and new desktop items that match go into it by
-  themselves. *Sort now* files the icons already on the desktop.
+  themselves. Exceptions start with `!` (`*.pdf; !draft*`), you choose which frame's rules come first, and while
+  you type, the settings show which desktop icons the rules would take. *Sort now* files the icons already on
+  the desktop.
+- **Type to find** – click into a frame and type: it jumps to the item whose name starts with what you type, as in
+  Explorer. Or, as an option, only the items whose names contain it stay (`Esc` shows them all again).
+- **Filters** – per frame: show only `*.pdf`, hide `*.tmp`, hide what was not changed for a week, a month …, hide
+  small files or folders (*Settings → Folder → Filters*).
+- **Several folders in one frame** – e.g. Downloads and `Desktop\Inbox` side by side; a small colored badge shows
+  which folder each item is in.
+- **Smart frames** – ready-made views: *Added this week*, *Recent downloads*, *Large files*, *Screenshots*.
+- **Labels and notes** – right-click an icon → *Label* (a colored dot) or *Add a note* (shown in its tooltip).
+- **Move to frame** – right-click icons on the desktop → *Move to frame ▸ <frame>*, in Explorer's own menu.
+- **Clean-up suggestions** – files lying unused on the desktop for 60 days (or what you choose) are offered for a
+  move into an *Old files* frame – at most once a week.
+- **Undo** – removed a frame by mistake? Click the notification (or tray → *Undo*, for 10 minutes): it comes back
+  with its icons, and the files that went back to the desktop return to its folder.
+- **Folder sizes** – in the Details view, worked out in the background (*Icons & text → Content*).
 - **Quick-hide** – double-click an empty spot of the desktop to hide all frames; double-click again to bring them
   back. *What quick-hide hides* chooses between *Frames only* (default) and *Frames and desktop icons* (also in
   the tray menu). Also from the tray icon or a shortcut.
@@ -157,6 +173,14 @@ Installed copies see the new release on their next check. Drafts and pre-release
 | New tab | frame menu → *New tab* (it asks for a folder or desktop icons, like a new frame) |
 | Remove a tab | right-click the tab → *Remove tab*; the **×** asks whether to remove the tab or the whole frame |
 | Sort new desktop items into a frame | *Settings → Folder* (desktop item frame) → *Sorting rules*; *Sort now* for the icons already there (also tray → *Desktop icons*) |
+| Find an item by typing | click into the frame and type the start of its name; *Settings → Desktop & behavior → Typing in a frame* makes typing filter instead (`Backspace`, `Esc`) |
+| Show only some items | *Settings → Folder → Filters* (show only, hide, not changed for, smaller than, folders) |
+| Several folders in one frame | frame menu → *Show another folder here too…*, or *Settings → Folder* → *Add a folder…* |
+| Smart frame | tray icon or frame menu → *New smart frame*, or *Settings → Folder → New frame* |
+| Label or note on an icon | right-click it → *Label* / *Add a note…* (turn off in *Settings → Desktop & behavior*) |
+| Move desktop icons into a frame from Explorer's menu | right-click them on the desktop → *Move to frame* |
+| Undo removing a frame | click the notification, or tray icon → *Undo: remove …* (for 10 minutes) |
+| Clean up the desktop | tray icon → *Desktop icons* → *Clean up old files…*, or *Settings → Desktop & behavior → Clean-up suggestions* |
 | Hide / show all frames | double-click an empty spot of the desktop (quick-hide), tray → *Hide all frames*, or a shortcut |
 | Frames above all windows | *Peek*: `Ctrl+Alt+Space` (change it in *Settings → Desktop & behavior*), or tray → *Peek*; `Esc` ends it |
 | Save / restore an arrangement | *Settings → Layouts*, or tray → *Layouts* |
@@ -176,10 +200,11 @@ Installed copies see the new release on their next check. Drafts and pre-release
 The settings window has a page per topic. **Appearance**, **Title bar**, **Icons & text** and
 **Folder** apply to the frame picked at the top (or to *All frames* at once); every change shows live.
 For a desktop item frame the **Folder** page shows how many icons it holds (or its folder) and can put them all
-back. **Desktop & behavior** holds the global options: lock, snapping, hover-to-expand, double-click to open a
-frame's folder, the right-drag gesture, keeping icons out from under frames, icon layout backup, where desktop item
-frames keep their files (and whether the Explorer add-in is working), quick-hide and Peek (with their shortcuts) and
-start with Windows. **Layouts** saves and restores arrangements and turns per-monitor-setup places on or off.
+back, its filters, and more folders for a folder frame. **Desktop & behavior** holds the global options: lock,
+snapping, hover-to-expand, double-click to open a frame's folder, typing in a frame, labels and notes, Undo, the
+right-drag gesture, keeping icons out from under frames, *Move to frame* in Explorer's menu, icon layout backup,
+where desktop item frames keep their files (and whether the Explorer add-in is working), clean-up suggestions,
+quick-hide and Peek (with their shortcuts) and start with Windows. **Layouts** saves and restores arrangements and turns per-monitor-setup places on or off.
 **About** shows the version, the project page, the settings file and **Updates**.
 The notification-area (tray) icon has the most used global options and *Exit*.
 
@@ -195,6 +220,57 @@ archives, installers, shortcuts, screenshots, folders). When a new item appears 
 downloaded, created by an installer), the first frame whose rules match takes it. Items you drag out of a frame
 stay on the desktop: rules only act on new items – and on *Sort now*, which files every icon on the desktop
 that matches.
+
+- **Exceptions** – a pattern that starts with `!` leaves those items out: `*.pdf; !draft*` takes every PDF except
+  the drafts. (In a frame's *Filters*, exceptions alone mean "everything except": *Show only* `!*.tmp`.)
+- **Order** – when the rules of several frames match, the frame checked first takes the item. *Rule order →
+  Earlier / Later* on the *Folder* page changes the order; frames you never ordered come after, oldest first.
+- **Preview** – under the patterns, *On the desktop now* lists the icons they would take right now (and which ones
+  another frame's rules get first).
+
+### Several folders, smart frames, filters
+
+A folder frame can show more folders: *Show another folder here too…* in the frame menu, or *Settings → Folder*.
+Their items appear side by side, sorted together; a small badge in a color of its own, with the folder's first
+letter, shows which folder an item is in (its tooltip says it too). New items and drops go into the first folder.
+DeskFrames shows them through a Windows library file it keeps in `libraries\` next to `config.ini`.
+
+*New smart frame* (tray, frame menu, *Settings → Folder → New frame*) makes such a frame ready to use – they are
+ordinary frames, so you can change everything afterwards:
+
+| Smart frame | Folders | Shows |
+| --- | --- | --- |
+| Added this week | Downloads, Desktop | files from the last 7 days, newest first |
+| Recent downloads | Downloads | the last 14 days, newest first |
+| Large files | Downloads, Documents, Videos, Desktop | files of 100 MB or more, largest first (Details view) |
+| Screenshots | Pictures\Screenshots | newest first, as pictures |
+
+*Filters* (*Settings → Folder*) work in every frame, at its top level (a folder you open inside the frame shows
+everything): *Show only* (files whose names match; folders stay), *Hide* (files and folders that match;
+`[folders]` = every folder), *Hide items not changed for* (1 day … 1 year: not created or changed in that time),
+*Hide files smaller than*, *Hide folders*. The frame's tooltip says which filters are on.
+
+### Labels, notes, Undo, clean-up
+
+- **Labels and notes** are kept in the settings by the item's path, so they show in every frame that shows the
+  item. They follow items that DeskFrames moves or renames; the label of a file that is gone is dropped at the next
+  start. *Labels and notes on icons* turns them off (they are kept).
+- **Undo** brings back the last removed frame (or tab, or frame with its tabs) for 10 minutes: its place, look,
+  settings and icons – a tab goes back into its frame – and the files that were put back on the desktop from its
+  own folder go back into the folder. *Offer Undo after removing a frame* turns it off.
+- **Clean-up suggestions** look at the files on your desktop (not shortcuts or folders, not icons in frames) a few
+  minutes after the start and then every few hours. When 5 or more have not been opened or changed for the time you
+  chose, a notification offers to move them into a frame – *Old files* (made when needed) or the one you pick. It
+  asks again at most once a week; tray → *Desktop icons* → *Clean up old files…* asks right away.
+
+### Move to frame (Explorer's menu)
+
+With *“Move to frame” in the desktop's right-click menu* on (the default), DeskFrames registers a small menu
+add-on – the same `DeskFramesExplorer.dll` – for your user account only (`HKCU\Software\Classes`). Right-click
+icons on the desktop and pick a frame under *Move to frame*: a desktop item frame takes them in (into its folder,
+or hidden on the desktop), a folder frame gets the files moved into its folder. The menu appears only for items on
+the desktop and only while DeskFrames runs. Turning the option off (or uninstalling) removes the registration; a
+DeskFrames started with `/config` leaves it alone.
 
 ### Quick-hide and Peek
 
@@ -342,12 +418,16 @@ instead of `main.cpp`) in `build\test`; each needs an empty work folder:
   `UpdateNotified` (newest version announced) and `LastVersion` (shows *DeskFrames was updated* once); and
   `QuickHide`, `QuickHideScope` (`frames` or `all`), `QuickHideHotkey`, `PeekHotkey` (e.g. `Ctrl+Alt+Space`, empty = none),
   `MonitorLayouts`, `MonitorSetup`, `OpenOnDoubleClick`, `DesktopStore` (`folder` or `desktop`: where desktop item
-  frames keep their files), `StoreTipShown`, and – only when set – `ExplorerAddin=0` and `ExplorerAddinLog=1`.
+  frames keep their files), `StoreTipShown`, `TypeInFrames` (`jump` or `filter`), `LabelsAndNotes`, `UndoRemove`,
+  `CleanupSuggestions`, `CleanupDays`, `CleanupFrame`, `CleanupNotified`, `MoveToMenu`, and – only when set –
+  `ExplorerAddin=0` and `ExplorerAddinLog=1`. A frame's more folders are `AlsoFolder=` lines, its filters
+  `ShowOnly=`, `Hide=`, `HideOlderThan=<days>`, `MinSize=<MB>`, `FilesOnly=1`, its rule order `RuleOrder=<n>`,
+  folder sizes `FolderSizes=1`. `[Labels]` has one `Item=<color 0-7>|<path>|<note>` line per labeled item.
 - Same folder: `layouts\` (saved layouts: `<name>.layout.ini` + `<name>.icons.txt`, and
   `monitors-<id>.ini` with the frame places per monitor setup), `parked-icons.txt` (the desktop icons DeskFrames
   has hidden), `hidden-system-icons.txt` (system icons hidden for DeskFrames links, with the setting's old values),
-  `addin\` (the Explorer add-in) and `running.marker` (exists while DeskFrames runs; left behind = it did not end
-  normally).
+  `addin\` (the Explorer add-in), `libraries\` (the library files of frames with several folders) and
+  `running.marker` (exists while DeskFrames runs; left behind = it did not end normally).
 - Frames' own folders: `DeskFrames\<frame name>` next to your Desktop folder (`%USERPROFILE%\DeskFrames` if the
   Desktop is the root of a drive).
 - Desktop icon layouts (same folder): `desktop-icons.txt` (*Save* in settings) and
@@ -355,7 +435,9 @@ instead of `main.cpp`) in `build\test`; each needs an empty work folder:
 - Downloaded updates: `%TEMP%\DeskFrames-update` (cleared at the next start and by the uninstaller).
 - Registry (current user only): `Software\DeskFrames`, the *Apps & features* entry, and the
   `Run` value when *Start with Windows* is on; Windows' own `HideDesktopIcons` values for system icons that
-  DeskFrames links stand for (put back as they were when the links are gone, and by the uninstaller).
+  DeskFrames links stand for (put back as they were when the links are gone, and by the uninstaller); the *Move to
+  frame* menu add-on (`Software\Classes\CLSID\{6B1E7C2A-3F4D-4E8B-9A51-2D7C0F3E8B41}`,
+  `Software\Classes\AllFilesystemObjects\shellex\ContextMenuHandlers\DeskFrames`, removed by the uninstaller).
 - Diagnostics (`/log`, `ExplorerAddinLog=1`): `%TEMP%\DeskFrames.log`, `%TEMP%\DeskFramesExplorer.log`.
 
 ## Source layout
@@ -365,7 +447,9 @@ build.bat                 build script (finds MSVC via vswhere)
 res\app.ico               icon (generated by tools\make_icon.ps1)
 src\common\product.h      product name, version, registry keys - shared by app and setup
 src\common\addin_protocol.h  messages and shared memory between DeskFrames and its Explorer add-in
+src\common\movemenu.h    the "Move to frame" menu add-on: its CLSID and message (app, add-in and setup)
 src\addin\addin.cpp       the Explorer add-in (DeskFramesExplorer.dll): hides held desktop icons from inside Explorer
+src\addin\menu.cpp        ... and the "Move to frame" menu in Explorer (IShellExtInit + IContextMenu)
 src\app\                  the application
   main.cpp                entry point, single instance, command line
   app.*                   controller: tray icon, frames, tab groups, fonts, z-order, desktop gesture,
@@ -390,7 +474,9 @@ src\app\                  the application
                           swatches, choice cards, buttons, flat combo boxes
   updater.*               update check and download (WinHTTP, GitHub releases API, SHA-256 and
                           version checks, starts the setup with /update)
-  rules.*                 sorting rules of desktop item frames (patterns, groups, desktop files)
+  rules.*                 sorting rules of desktop item frames (patterns, exceptions, groups, desktop files)
+  foldersize.*            folder sizes for the Details view (a background thread of its own)
+  move_menu.*             registers the "Move to frame" menu add-on for the current user
   layouts.*               saved layouts and frame places per monitor setup
   hotkeys.*               global shortcuts (Peek, quick-hide): parsing and the choices in settings
 src\setup\                installer / uninstaller / updater wizard (single exe)
