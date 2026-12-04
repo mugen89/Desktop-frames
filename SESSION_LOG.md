@@ -517,6 +517,12 @@ Not verified / notes:
 - During the experiments, copies of the add-in were loaded into Explorer from the scratchpad; they stay loaded,
   idle, until Explorer restarts (sign-out or restart).
 
+Published on the user's request ("commit", "push it and merge into main", "publish the release"): committed as
+`7e40a89` on `round8-plan`, fast-forwarded into `main`, pushed and released as **v1.5.0** with `tools\release.ps1`
+and hand-written notes (tag on `7e40a89`; `DeskFramesSetup.exe` 1,741,824 bytes, SHA-256 `97f1374d…`, the same as
+the local build). `update_test online` 25/25 against the published release: found, downloaded and verified as
+*Update now* does.
+
 ### User testing notes (round 9 input)
 _Add notes here while testing: what to change, bugs, ideas._
 
