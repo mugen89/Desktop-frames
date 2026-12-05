@@ -55,7 +55,7 @@ Frame* FrameDropTarget::TabUnder(POINT pt) const {
 }
 
 void FrameDropTarget::SpringLoad(Frame* tab) {
-    const int id = tab ? tab->Id() : 0;
+    const int id = tab && App::Get().Global().dragOpensTab ? tab->Id() : 0;   // (Settings → Tabs)
     const ULONGLONG now = GetTickCount64();
     if (id != m_springTab) {
         m_springTab = id;

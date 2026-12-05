@@ -12,6 +12,8 @@ const wchar_t* const kKindKeys[] = {L"folder", L"desktop"};
 const wchar_t* const kStoreKeys[] = {L"folder", L"desktop"};
 const wchar_t* const kBackgroundKeys[] = {L"color", L"gradient", L"picture"};
 const wchar_t* const kSpeedKeys[] = {L"fast", L"normal", L"slow"};
+const wchar_t* const kTabShapeKeys[] = {L"rounded", L"square", L"flat"};
+const wchar_t* const kTabWidthKeys[] = {L"same", L"fit"};
 
 template <size_t N>
 int IndexOf(const wchar_t* const (&arr)[N], const std::wstring& v, int def) {
@@ -178,6 +180,15 @@ void CopyLook(const FrameSettings& from, FrameSettings& to) {
     to.tint = from.tint;
     to.tintColor = from.tintColor;
     to.tintStrength = from.tintStrength;
+    to.tabShape = from.tabShape;
+    to.tabWidth = from.tabWidth;
+    to.tabAccent = from.tabAccent;
+    to.tabAccentAuto = from.tabAccentAuto;
+    to.tabAccentColor = from.tabAccentColor;
+    to.tabIcons = from.tabIcons;
+    to.tabAdd = from.tabAdd;
+    to.tabClose = from.tabClose;
+    to.tabLines = from.tabLines;
 }
 
 // A note in config.ini is one line: "\" and line breaks are escaped.
@@ -332,6 +343,9 @@ bool Config::LoadFrom(const std::wstring& path) {
             else if (key == L"AnimateRoll") global.animRoll = ParseBool(tv);
             else if (key == L"AnimationSpeed") global.animSpeed = IndexOf(kSpeedKeys, tv, 1);
             else if (key == L"NoteOnHover") global.noteHover = ParseBool(tv);
+            else if (key == L"MergeTabs") global.mergeOnDrop = ParseBool(tv);
+            else if (key == L"WheelSwitchesTabs") global.wheelTabs = ParseBool(tv);
+            else if (key == L"DragOpensTab") global.dragOpensTab = ParseBool(tv);
             else if (key == L"NotesHotkey") global.notesKey = tv;
             else if (key == L"CleanupDays") global.cleanupDays = Clamp(ParseInt(tv, 60), 1, 3650);
             else if (key == L"CleanupFrame") global.cleanupFrame = std::max(0, ParseInt(tv, 0));
@@ -381,6 +395,14 @@ bool Config::LoadFrom(const std::wstring& path) {
         else if (key == L"IconTint") f.tint = ParseBool(tv);
         else if (key == L"TintColor") ParseColor(tv, f.tintColor);
         else if (key == L"TintStrength") f.tintStrength = Clamp(ParseInt(tv, 100), 10, 100);
+        else if (key == L"TabShape") f.tabShape = IndexOf(kTabShapeKeys, tv, 0);
+        else if (key == L"TabWidth") f.tabWidth = IndexOf(kTabWidthKeys, tv, 0);
+        else if (key == L"TabAccent") f.tabAccent = ParseBool(tv);
+        else if (key == L"TabAccentColor") f.tabAccentAuto = !ParseColor(tv, f.tabAccentColor);
+        else if (key == L"TabIcons") f.tabIcons = ParseBool(tv);
+        else if (key == L"TabAdd") f.tabAdd = ParseBool(tv);
+        else if (key == L"TabClose") f.tabClose = ParseBool(tv);
+        else if (key == L"TabLines") f.tabLines = ParseBool(tv);
         else if (key == L"TitleCount") f.titleCount = ParseBool(tv);
         else if (key == L"TitleItalic") f.titleItalic = ParseBool(tv);
         else if (key == L"TitleUpper") f.titleUpper = ParseBool(tv);
@@ -523,6 +545,9 @@ bool Config::SaveTo(const std::wstring& path) const {
     out += L"AnimateRoll=" + B(global.animRoll) + L"\r\n";
     out += std::wstring(L"AnimationSpeed=") + kSpeedKeys[Clamp(global.animSpeed, 0, 2)] + L"\r\n";
     out += L"NoteOnHover=" + B(global.noteHover) + L"\r\n";
+    out += L"MergeTabs=" + B(global.mergeOnDrop) + L"\r\n";
+    out += L"WheelSwitchesTabs=" + B(global.wheelTabs) + L"\r\n";
+    out += L"DragOpensTab=" + B(global.dragOpensTab) + L"\r\n";
     out += L"NotesHotkey=" + global.notesKey + L"\r\n";
     out += L"CleanupDays=" + I(global.cleanupDays) + L"\r\n";
     if (global.cleanupFrame > 0) out += L"CleanupFrame=" + I(global.cleanupFrame) + L"\r\n";
@@ -553,6 +578,14 @@ bool Config::SaveTo(const std::wstring& path) const {
         if (f.tint) out += L"IconTint=1\r\n";
         if (f.tintColor != FrameSettings{}.tintColor) out += L"TintColor=" + ColorStr(f.tintColor) + L"\r\n";
         if (f.tintStrength != 100) out += L"TintStrength=" + I(f.tintStrength) + L"\r\n";
+        if (f.tabShape) out += std::wstring(L"TabShape=") + kTabShapeKeys[Clamp(f.tabShape, 0, 2)] + L"\r\n";
+        if (f.tabWidth) out += std::wstring(L"TabWidth=") + kTabWidthKeys[Clamp(f.tabWidth, 0, 1)] + L"\r\n";
+        if (f.tabAccent) out += L"TabAccent=1\r\n";
+        if (!f.tabAccentAuto) out += L"TabAccentColor=" + ColorStr(f.tabAccentColor) + L"\r\n";
+        if (!f.tabIcons) out += L"TabIcons=0\r\n";
+        if (!f.tabAdd) out += L"TabAdd=0\r\n";
+        if (!f.tabClose) out += L"TabClose=0\r\n";
+        if (!f.tabLines) out += L"TabLines=0\r\n";
         if (f.titleCount) out += L"TitleCount=1\r\n";
         if (f.titleItalic) out += L"TitleItalic=1\r\n";
         if (f.titleUpper) out += L"TitleUpper=1\r\n";

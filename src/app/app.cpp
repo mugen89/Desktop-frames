@@ -190,7 +190,7 @@ bool App::Init(HINSTANCE inst) {
         const bool storeTip = !m_cfg.global.storeTipShown &&
                               std::any_of(m_frames.begin(), m_frames.end(), [](const std::unique_ptr<Frame>& f) { return f->KeepsFilesOnDesktop(); });
         const wchar_t* tip = L"Desktop item frames can now keep their files in a real folder - no flashing icons. "
-                             L"Settings → Desktop & behavior.";
+                             L"Settings → Desktop.";
         // LastVersion is saved since 1.3.0: missing means DeskFrames was updated from an older version.
         const update::Version last = update::ParseVersion(m_cfg.global.lastVersion);
         if (!last.valid || update::CompareVersions(update::CurrentVersion(), last) > 0)
@@ -1262,7 +1262,7 @@ Frame* App::NewTab(Frame* host) {
 }
 
 Frame* App::MergeTargetAt(POINT pt, const Frame* moving) const {
-    if (!moving || moving->NeedsFolder() || m_cfg.global.locked) return nullptr;
+    if (!moving || moving->NeedsFolder() || m_cfg.global.locked || !m_cfg.global.mergeOnDrop) return nullptr;
     std::vector<Frame*> hits;
     for (const auto& f : m_frames) {
         Frame* p = f.get();
@@ -2724,7 +2724,7 @@ void App::AskCleanup(HWND owner) {
     tdc.pszWindowTitle = L"Clean up the desktop";
     tdc.pszMainInstruction = main.c_str();
     tdc.pszContent = content.c_str();
-    tdc.pszFooter = L"Settings → Desktop & behavior → Clean-up suggestions";
+    tdc.pszFooter = L"Settings → Desktop → Clean-up suggestions";
     tdc.cButtons = ARRAYSIZE(buttons);
     tdc.pButtons = buttons;
     tdc.nDefaultButton = 101;

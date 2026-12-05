@@ -339,8 +339,9 @@ RECT Frame::TabStripRect() const {
 }
 
 // The strip of tabs under the title bar, like a browser's: tabs of one width - as wide as the longest name needs,
-// within limits - that get narrower together when they don't fit, then "+" (a new tab). When they don't fit even
-// at their narrowest, the strip shows the ones around the tab you see and "⌄" at the right lists them all.
+// within limits - or each as wide as its name (Settings → Tabs). They get narrower together when they don't fit;
+// then "+" (a new tab). When they don't fit even at their narrowest, the strip shows the ones around the tab you see
+// and "⌄" at the right end lists them all.
 Frame::TabStrip Frame::LayoutTabStrip() const {
     TabStrip ts;
     if (!IsTabbed() || m_m.tabsH <= 0 || !m_hwnd) return ts;
@@ -353,15 +354,16 @@ Frame::TabStrip Frame::LayoutTabStrip() const {
     const int left = P(8), right = std::max(left, W - P(8));
     const int btn = std::max(P(16), std::min(P(24), bottom - top - P(2)));   // "+" and "⌄"
     const int by = top + (bottom - top - btn) / 2;
-    const int addRoom = btn + P(8);
+    const int addRoom = m_s.tabAdd ? btn + P(8) : 0;
     const int minW = P(48), maxW = P(180);
     TextRenderer& tr = App::Get().Text();
-    int need = P(96);   // the longest name: its icon, the name and the x
-    for (const Frame* f : members) {
-        const ImagePtr icon = f->TitleIcon();
-        need = std::max(need, P(12) + (icon ? icon->w + P(6) : 0) + tr.TextWidth(m_fontTab, f->TabLabel()) + P(8) + P(16) + P(8));
+    std::vector<int> want((size_t)n);   // what each tab needs: its icon, its name, room for the x
+    for (int i = 0; i < n; ++i) {
+        const ImagePtr icon = m_s.tabIcons ? members[i]->TitleIcon() : nullptr;
+        const int w = P(12) + (icon ? icon->w + P(6) : 0) + tr.TextWidth(m_fontTab, members[i]->TabLabel()) + P(10) +
+                      (m_s.tabClose ? P(16) + P(4) : 0);
+        want[(size_t)i] = Clamp(w, P(m_s.tabWidth == 1 ? 56 : 96), maxW);
     }
-    need = std::min(need, maxW);
     int avail = std::max(0, right - left - addRoom);
     int first = 0, count = n;
     if (avail < n * minW) {   // too many to fit: the ones around the tab you see, and the list of all
@@ -373,18 +375,35 @@ Frame::TabStrip Frame::LayoutTabStrip() const {
             if (members[i] == this) shown = i;
         first = shown < count ? 0 : shown - count + 1;
     }
-    const int w = std::max(std::min(need, avail / count), std::min(minW, avail));
+    std::vector<int> w((size_t)count);
+    if (m_s.tabWidth == 1 && count == n) {   // each as wide as its name: when they don't fit, the narrow ones keep theirs
+        std::vector<int> order((size_t)count);
+        for (int i = 0; i < count; ++i) order[(size_t)i] = i;
+        std::sort(order.begin(), order.end(), [&](int x, int y) { return want[(size_t)x] < want[(size_t)y]; });
+        int remaining = avail, rest = count;
+        for (int i : order) {
+            const int share = remaining / std::max(1, rest);
+            w[(size_t)i] = std::max(std::min(minW, share), std::min(want[(size_t)i], share));
+            remaining -= w[(size_t)i];
+            --rest;
+        }
+    } else {   // one width: what the longest name needs
+        int need = 0;
+        for (int i = first; i < first + count; ++i) need = std::max(need, want[(size_t)i]);
+        std::fill(w.begin(), w.end(), std::max(std::min(need, avail / count), std::min(minW, avail)));
+    }
     int x = left;
-    for (int i = first; i < first + count; ++i) {
+    for (int k = 0; k < count; ++k) {
+        const int i = first + k;
         TabSlot s;
         s.id = members[i]->Id();
         s.frame = members[i];
         s.active = members[i] == this;
-        s.rc = RECT{x, top, x + w, bottom};
+        s.rc = RECT{x, top, x + w[(size_t)k], bottom};
         ts.slots.push_back(s);
-        x += w;
+        x += w[(size_t)k];
     }
-    ts.add = RECT{x + P(4), by, x + P(4) + btn, by + btn};
+    if (m_s.tabAdd) ts.add = RECT{x + P(4), by, x + P(4) + btn, by + btn};
     return ts;
 }
 
@@ -393,7 +412,7 @@ RECT Frame::TabCloseRect(const RECT& tab) const {
     return RECT{r - s, y, r, y + s};
 }
 
-bool Frame::TabCloseFits(const RECT& tab) const { return RcW(tab) >= Px(64, m_dpi); }
+bool Frame::TabCloseFits(const RECT& tab) const { return m_s.tabClose && RcW(tab) >= Px(64, m_dpi); }
 
 // A tab being dragged is drawn where the mouse has it, along the strip.
 RECT Frame::DraggedTabRect(const TabStrip& ts, const RECT& rc) const {
@@ -2600,16 +2619,19 @@ void Frame::RenderTitle(Canvas& c) {
     c.ResetClip();
 }
 
-// The tab strip's background: the title bar's color - but the tab you see is cut out of it (rounded at the top, its
-// feet curving out into the body), so it keeps the body's background and joins the contents, like a browser's tab.
+// The tab strip's background: the title bar's color - but the tab you see is cut out of it, so it keeps the body's
+// background and joins the contents, like a browser's tab: rounded at the top with feet curving out into the body,
+// or square (hard edges). Flat tabs: the whole strip in the title bar's color (a line marks the tab you see).
 void Frame::RenderTabStripBack(Canvas& c, uint32_t chrome) {
     const TabStrip ts = LayoutTabStrip();
     RECT a{};
-    for (const TabSlot& s : ts.slots)
-        if (s.active) a = s.rc;
+    if (m_s.tabShape != 2)
+        for (const TabSlot& s : ts.slots)
+            if (s.active) a = s.rc;
     if (m_mode == Mode::TabDrag && m_dragTabId == m_s.id && !IsRectEmpty(&a)) a = DraggedTabRect(ts, a);
     const bool cut = !IsRectEmpty(&a);
-    const float rt = (float)Px(7, m_dpi), rf = (float)Px(6, m_dpi);
+    const bool rounded = m_s.tabShape == 0;
+    const float rt = rounded ? (float)Px(7, m_dpi) : 0.f, rf = rounded ? (float)Px(6, m_dpi) : 0.f;
     auto cover = [](float v) { return (int)std::lround(Clamp(v + 0.5f, 0.f, 1.f) * 255.f); };
     c.ReplaceFill(TabStripRect(), chrome, [&](int x, int y) -> int {
         if (!cut) return 0;
@@ -2622,7 +2644,7 @@ void Frame::RenderTabStripBack(Canvas& c, uint32_t chrome) {
             }
             return 255;
         }
-        if (fy >= a.bottom - rf) {   // its feet
+        if (rf > 0.f && fy >= a.bottom - rf) {   // its feet
             if (fx >= a.left - rf && fx < a.left) return cover(std::hypot(fx - (a.left - rf), fy - (a.bottom - rf)) - rf);
             if (fx >= a.right && fx < a.right + rf) return cover(std::hypot(fx - (a.right + rf), fy - (a.bottom - rf)) - rf);
         }
@@ -2631,12 +2653,16 @@ void Frame::RenderTabStripBack(Canvas& c, uint32_t chrome) {
 }
 
 // The tabs: icon and name, thin lines between the tabs in the strip, the x of the tab under the mouse; "+" (a new tab)
-// and, when not all tabs fit, the list of all tabs. The tab being dragged follows the mouse.
+// and, when not all tabs fit, the list of all tabs. The tab being dragged follows the mouse. The tab you see: its
+// accent line at the top (rounded, square) - flat tabs: a line under it, in the accent or the title's color.
 void Frame::RenderTabs(Canvas& c) {
     const TabStrip ts = LayoutTabStrip();
     if (ts.slots.empty()) return;
     const auto P = [this](int v) { return Px(v, m_dpi); };
-    c.SetClip(TabStripRect());
+    const RECT strip = TabStripRect();
+    c.SetClip(strip);
+    const bool square = m_s.tabShape == 1, flat = m_s.tabShape == 2;
+    const COLORREF accent = m_s.tabAccentAuto ? ui::T().accent : m_s.tabAccentColor;
     const COLORREF chromeText = TitleTextRgb();
     const bool darkChrome = (GetRValue(chromeText) * 2126 + GetGValue(chromeText) * 7152 + GetBValue(chromeText) * 722) / 10000 < 128;
     const COLORREF ink = darkChrome ? RGB(0, 0, 0) : RGB(255, 255, 255);
@@ -2648,7 +2674,7 @@ void Frame::RenderTabs(Canvas& c) {
         const TabSlot& s = ts.slots[i];
         return !s.active && i != hot && !(dragging && s.id == m_dragTabId) && m_dropTabId != s.id;
     };
-    for (int i = 0; i + 1 < n; ++i) {
+    for (int i = 0; m_s.tabLines && i + 1 < n; ++i) {
         if (!plain(i) || !plain(i + 1)) continue;
         const RECT& r = ts.slots[i].rc;
         const int h = RcH(r);
@@ -2658,18 +2684,29 @@ void Frame::RenderTabs(Canvas& c) {
     masks.reserve(ts.slots.size());
     auto draw = [&](const TabSlot& s, const RECT& rc, int i, bool moving) {
         const bool isHot = i == hot, drop = m_dropTabId == s.id;
-        const float rad = (float)P(6);
+        const float rad = square ? 0.f : (float)P(6);
         if (drop) {
             c.FillRoundRect(rc.left + P(2), rc.top, rc.right - P(2), rc.bottom - P(2), rad, Premul(RGB(80, 150, 255), 130));
             c.StrokeRoundRect(rc.left + P(2), rc.top, rc.right - P(2), rc.bottom - P(2), rad, Premul(RGB(160, 205, 255), 230));
-        } else if (!s.active && (isHot || moving)) {
+        } else if ((!s.active || flat) && (isHot || moving)) {
             c.FillRoundRect(rc.left + P(2), rc.top, rc.right - P(2), rc.bottom - P(3), rad, Premul(ink, moving ? 56 : 30));
         }
+        if (s.active && flat) {   // the tab you see: a line under it
+            c.FillRoundRect(rc.left + P(10), rc.bottom - P(4), rc.right - P(10), rc.bottom - P(1), (float)P(1),
+                            m_s.tabAccent ? Premul(accent, 255) : Premul(chromeText, 225));
+        } else if (s.active && m_s.tabAccent) {   // ... its accent line, along its top edge
+            RECT top{rc.left, rc.top, rc.right, rc.top + std::max(2, (int)P(2))};
+            IntersectRect(&top, &top, &strip);
+            c.SetClip(top);
+            c.FillRoundRect(rc.left, rc.top, rc.right, rc.bottom, square ? 0.f : (float)P(7), Premul(accent, 255), CornerTop);
+            c.SetClip(strip);
+        }
         const bool closeShown = isHot && !moving && TabCloseFits(rc);
-        const uint32_t textColor = s.active ? TextColor(255) : Premul(chromeText, isHot || moving || drop ? 235 : 170);
+        const uint32_t textColor = s.active && !flat ? TextColor(255)
+                                                     : Premul(chromeText, s.active || isHot || moving || drop ? 240 : 170);
         int x = rc.left + P(12);
         const int right = closeShown ? TabCloseRect(rc).left - P(4) : rc.right - P(10);
-        const ImagePtr icon = s.frame->TitleIcon();
+        const ImagePtr icon = m_s.tabIcons ? s.frame->TitleIcon() : nullptr;
         if (icon && right - x >= icon->w + P(14)) {
             c.DrawImage(*icon, x, (rc.top + rc.bottom - icon->h) / 2, s.active || isHot || moving ? 255 : 190);
             x += icon->w + P(6);
@@ -2693,7 +2730,8 @@ void Frame::RenderTabs(Canvas& c) {
         if (closeShown) {
             const RECT b = TabCloseRect(rc);
             if (m_hot.kind == HitKind::TabClose && m_hot.index == i)
-                c.FillRoundRect(b.left, b.top, b.right, b.bottom, RcW(b) / 2.f, Premul(s.active ? bodyInk : ink, m_mode == Mode::Button ? 72 : 44));
+                c.FillRoundRect(b.left, b.top, b.right, b.bottom, square ? 0.f : RcW(b) / 2.f,
+                                Premul(s.active && !flat ? bodyInk : ink, m_mode == Mode::Button ? 72 : 44));
             DrawGlyph(c, Glyph::Close, b, textColor, true);
         }
     };
@@ -3514,7 +3552,7 @@ void Frame::OnRButtonUp(POINT pt) {
 }
 
 void Frame::OnMouseWheel(int delta, WPARAM keys, POINT screenPt) {
-    if (IsTabbed() && !(keys & MK_CONTROL)) {   // over the title bar or the tabs: the wheel goes through the tabs
+    if (IsTabbed() && App::Get().Global().wheelTabs && !(keys & MK_CONTROL)) {   // over the title bar or the tabs: through the tabs
         POINT pt = screenPt;
         ScreenToClient(m_hwnd, &pt);
         if (pt.y >= 0 && pt.y < (IsCollapsedNow() ? m_m.titleH : BandH()) && TitleShown()) {

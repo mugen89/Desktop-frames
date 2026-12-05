@@ -13,6 +13,7 @@
 #include "shell.h"
 #include "desktopicons.h"
 #include "jobs.h"
+#include "settings_window.h"
 #include <wincodec.h>
 #include <cstdio>
 #include <cstdarg>
@@ -111,6 +112,17 @@ public:
     }
     static int TitleH(Frame* f) { return f->m_m.titleH; }
     static int TabsH(Frame* f) { return f->m_m.tabsH; }
+    static std::vector<RECT> TabRectsClient(Frame* f) {
+        std::vector<RECT> v;
+        for (const auto& s : f->TabSlots()) v.push_back(s.rc);
+        return v;
+    }
+    static int ActiveSlot(Frame* f) {
+        const auto s = f->TabSlots();
+        for (size_t i = 0; i < s.size(); ++i)
+            if (s[i].active) return (int)i;
+        return -1;
+    }
     static std::wstring TitleMaskText(Frame* f) { return f->m_titleMaskText; }
     static RECT ToScreen(Frame* f, RECT r) {
         if (!IsRectEmpty(&r)) MapWindowPoints(f->Hwnd(), nullptr, reinterpret_cast<POINT*>(&r), 2);
@@ -689,6 +701,178 @@ static void TestPersistence() {
     Check(a && b && EqualRect(&a->rect, &b->rect), L"saved shared place");
 }
 
+// ---- round 13: tab looks, the merging options, the Tabs settings page ------------------------------------------
+static uint32_t PixelAt(const Image& img, int x, int y) {
+    return (x >= 0 && y >= 0 && x < img.w && y < img.h) ? img.px[(size_t)y * img.w + x] : 0;
+}
+
+static bool Near(uint32_t px, COLORREF c, int tol = 28) {   // an opaque canvas pixel (0xAARRGGBB) against a color
+    return std::abs((int)((px >> 16) & 255) - (int)GetRValue(c)) <= tol && std::abs((int)((px >> 8) & 255) - (int)GetGValue(c)) <= tol &&
+           std::abs((int)(px & 255) - (int)GetBValue(c)) <= tol;
+}
+
+static std::wstring Hex(uint32_t px) {
+    wchar_t b[16];
+    swprintf_s(b, L"#%06X", px & 0xFFFFFFu);
+    return b;
+}
+
+static void TestTabLooks() {
+    wprintf(L"\n== tab looks and options ==\n");
+    Frame* alpha = ById(1); Frame* beta = ById(2); Frame* eps = ById(5);
+    if (!alpha || !beta || !eps || !alpha->IsTabbed() || alpha->Group() != beta->Group()) {
+        Check(false, L"Alpha and Beta are tabs of one frame");
+        return;
+    }
+    const int gid = alpha->Group();
+    Frame* shown = A().ActiveTab(gid);
+    const COLORREF body = RGB(40, 90, 160), chrome = RGB(10, 20, 40), red = RGB(230, 30, 30);
+    A().UpdateFrames(shown->Id(), [&](FrameSettings& s) {   // a plain, opaque look for reading pixels
+        s.opacity = 100;
+        s.color = body;
+        s.titleColorAuto = false;
+        s.titleColor = chrome;
+        s.blur = false;
+        s.glass = false;
+        s.glow = false;
+        s.border = false;
+        s.background = FrameBackground::Color;
+        s.titleMode = TitleMode::Always;
+    });
+    Pump(50);
+    auto look = [&](const std::function<void(FrameSettings&)>& fn) {
+        A().UpdateFrames(shown->Id(), fn);
+        Pump(30);
+        FrameTest::Render(shown);
+        return FrameTest::Snapshot(shown);
+    };
+    const int ai = FrameTest::ActiveSlot(shown);
+    const RECT a = ai >= 0 ? FrameTest::TabRectsClient(shown)[ai] : RECT{};
+    // Rounded (the default): its top corner is the strip's color, inside near its foot the body's
+    Image img = look([](FrameSettings& s) { s.tabShape = 0; s.tabAccent = false; });
+    const uint32_t rCorner = PixelAt(img, a.left, a.top), rInside = PixelAt(img, a.left + 3, a.bottom - 2);
+    Check(Near(rCorner, chrome) && Near(rInside, body), L"rounded tab: corner in the strip's color (%s), inside the body's (%s)",
+          Hex(rCorner).c_str(), Hex(rInside).c_str());
+    SavePng(img, g_work + L"\\12_tab_rounded.png");
+    // Square: hard edges - the very corner is the body's color too
+    img = look([](FrameSettings& s) { s.tabShape = 1; });
+    const uint32_t sCorner = PixelAt(img, a.left, a.top);
+    Check(Near(sCorner, body), L"square tab: hard edges (its corner %s is the body's color)", Hex(sCorner).c_str());
+    SavePng(img, g_work + L"\\13_tab_square.png");
+    // Accent line along the top (own color)
+    img = look([&](FrameSettings& s) { s.tabAccent = true; s.tabAccentAuto = false; s.tabAccentColor = red; });
+    const uint32_t line = PixelAt(img, (a.left + a.right) / 2, a.top);
+    Check(Near(line, red), L"accent line on the tab you see (%s)", Hex(line).c_str());
+    SavePng(img, g_work + L"\\14_tab_accent.png");
+    // Flat: no cut-out, a line under the tab you see
+    img = look([](FrameSettings& s) { s.tabShape = 2; });
+    const uint32_t fInside = PixelAt(img, a.left + 3, a.bottom - 8), under = PixelAt(img, (a.left + a.right) / 2, a.bottom - 2);
+    Check(Near(fInside, chrome) && Near(under, red), L"flat tabs: the tab sits in the strip (%s), a line under it (%s)",
+          Hex(fInside).c_str(), Hex(under).c_str());
+    SavePng(img, g_work + L"\\15_tab_flat.png");
+    look([](FrameSettings& s) { s.tabShape = 1; s.tabAccent = false; s.tabAccentAuto = true; });
+    // Width: the same for all, or each as wide as its name
+    auto widths = [&]() {
+        std::vector<int> w;
+        for (const RECT& r : FrameTest::TabRectsClient(shown)) w.push_back(RcW(r));
+        return w;
+    };
+    const std::vector<int> same = widths();
+    look([](FrameSettings& s) { s.tabWidth = 1; });
+    const std::vector<int> fit = widths();
+    Check(same.size() == 2 && fit.size() == 2 && same[0] == same[1] && fit[0] != fit[1] && std::max(fit[0], fit[1]) <= same[0] &&
+              std::min(fit[0], fit[1]) < same[0],
+          L"width: the same for all (%d, %d), or each as wide as its name (%d, %d)", same.size() > 1 ? same[0] : 0, same.size() > 1 ? same[1] : 0,
+          fit.size() > 1 ? fit[0] : 0, fit.size() > 1 ? fit[1] : 0);
+    SavePng(FrameTest::Snapshot(shown), g_work + L"\\16_tab_fit.png");
+    // Parts off: icons (narrower tabs), +, x
+    look([](FrameSettings& s) { s.tabIcons = false; s.tabAdd = false; s.tabClose = false; });
+    const std::vector<int> bare = widths();
+    const RECT add = FrameTest::AddRect(shown);
+    const auto rects = FrameTest::TabRects(shown);
+    const int other = ai == 0 ? 1 : 0;
+    SendMouse(shown, WM_MOUSEMOVE, Center(rects[other]), 0);
+    const RECT xr = FrameTest::CloseRect(shown, other);
+    const bool noX = !FrameTest::IsTabCloseAt(shown, Center(xr));
+    Check(bare.size() == 2 && bare[0] < fit[0] && IsRectEmpty(&add) && noX, L"icons, + and x can be turned off (tabs %d and %d px wide)",
+          bare.size() > 1 ? bare[0] : 0, bare.size() > 1 ? bare[1] : 0);
+    look([](FrameSettings& s) { s.tabIcons = true; s.tabAdd = true; s.tabClose = true; s.tabWidth = 0; s.tabShape = 0; });
+    bool shared = true;
+    for (Frame* m : A().GroupMembers(gid)) shared &= m->Settings().tabShape == 0 && m->Settings().tabIcons;
+    Check(shared, L"the tabs of a frame share their look");
+
+    // The merging options: dropping a frame onto another one can be turned off; so can the wheel
+    A().Global().mergeOnDrop = false;
+    {
+        const RECT er = eps->WindowRect();
+        const POINT grab{er.left + 60, er.top + FrameTest::TitleH(eps) / 2};
+        const POINT target = Center(shown->WindowRect());
+        SendMouse(eps, WM_MOUSEMOVE, grab, 0);
+        SendMouse(eps, WM_LBUTTONDOWN, grab, MK_LBUTTON);
+        for (int i = 1; i <= 8; ++i)
+            SendMouse(eps, WM_MOUSEMOVE, POINT{grab.x + (target.x - grab.x) * i / 8, grab.y + (target.y - grab.y) * i / 8}, MK_LBUTTON);
+        const bool none = FrameTest::MergeTarget(eps) == 0;
+        SendMouse(eps, WM_LBUTTONUP, target, 0);
+        Pump(50);
+        Check(none && !eps->IsTabbed(), L"merging off: a frame dropped onto another one is only moved");
+        eps->SetGeometry(er, false);   // (back where it was)
+        A().OnFrameGeometryChanged(eps);
+    }
+    A().Global().mergeOnDrop = true;
+    A().Global().wheelTabs = false;
+    {
+        Frame* before = A().ActiveTab(gid);
+        const POINT p = Center(FrameTest::TabRects(before)[0]);
+        SendMessageW(before->Hwnd(), WM_MOUSEMOVE, 0, 0);
+        SendMessageW(before->Hwnd(), WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)(SHORT)-WHEEL_DELTA), MAKELPARAM((WORD)(SHORT)p.x, (WORD)(SHORT)p.y));
+        Pump(30);
+        Check(A().ActiveTab(gid) == before, L"wheel switching off: the wheel over the tabs leaves them");
+    }
+    A().Global().wheelTabs = true;
+    // ... and they are kept
+    A().UpdateFrames(shown->Id(), [](FrameSettings& s) { s.tabShape = 1; s.tabWidth = 1; s.tabAccent = true; s.tabAccentAuto = false;
+                                                         s.tabAccentColor = RGB(1, 2, 3); s.tabLines = false; });
+    A().Global().dragOpensTab = false;
+    A().SaveNow();
+    {
+        Config c;
+        c.Load();
+        const FrameSettings* fs = nullptr;
+        for (const auto& f : c.frames) if (f.id == shown->Id()) fs = &f;
+        Check(fs && fs->tabShape == 1 && fs->tabWidth == 1 && fs->tabAccent && !fs->tabAccentAuto && fs->tabAccentColor == RGB(1, 2, 3) &&
+                  !fs->tabLines && fs->tabIcons && !c.global.dragOpensTab && c.global.mergeOnDrop && c.global.wheelTabs,
+              L"the tab looks and the merging options are saved and read back");
+    }
+    A().Global().dragOpensTab = true;
+    A().UpdateFrames(shown->Id(), [](FrameSettings& s) { s.tabShape = 0; s.tabWidth = 0; s.tabAccent = false; s.tabAccentAuto = true; s.tabLines = true; });
+
+    // The Tabs settings page: the frame's tabs, moved and separated from there
+    SettingsWindow::Show(shown->Id(), SettingsWindow::PageTabs);
+    Pump(400);
+    HWND win = FindWindowW(L"DeskFrames.Settings", nullptr);
+    HWND panel = win ? FindWindowExW(win, nullptr, L"DeskFrames.SettingsPage", nullptr) : nullptr;
+    int hints = 0;
+    for (HWND w = FindWindowExW(nullptr, nullptr, TOOLTIPS_CLASSW, nullptr); w; w = FindWindowExW(nullptr, w, TOOLTIPS_CLASSW, nullptr))
+        if (GetWindow(w, GW_OWNER) == win) hints += (int)SendMessageW(w, TTM_GETTOOLCOUNT, 0, 0);
+    Check(panel && hints >= 6, L"the Tabs page has hints (%d)", hints);
+    auto click = [&](int id) {
+        HWND b = panel ? GetDlgItem(panel, id) : nullptr;
+        if (b) SendMessageW(panel, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), reinterpret_cast<LPARAM>(b));
+        Pump(150);
+        return b != nullptr;
+    };
+    const std::vector<Frame*> order0 = A().GroupMembers(gid);
+    const bool moved = click(2750);   // the first tab: Move right
+    const std::vector<Frame*> order1 = A().GroupMembers(gid);
+    Check(moved && order0.size() == 2 && order1.size() == 2 && order1[0] == order0[1] && order1[1] == order0[0],
+          L"Tabs page: Move right puts the first tab second");
+    panel = win ? FindWindowExW(win, nullptr, L"DeskFrames.SettingsPage", nullptr) : nullptr;
+    const bool separated = click(2801);   // the second tab: Separate
+    Check(separated && !alpha->IsTabbed() && !beta->IsTabbed(), L"Tabs page: Separate makes it a frame of its own (one tab left: a plain frame)");
+    SettingsWindow::Close();
+    Pump(100);
+}
+
 static std::vector<std::wstring> g_testFiles;
 
 static void CleanupDesktopFiles() {
@@ -945,6 +1129,7 @@ int wmain(int argc, wchar_t** argv) {
     if (phase == L"all" || phase == L"tabs") {
         TestTabs();
         TestPersistence();
+        TestTabLooks();
     }
     if (phase == L"all" || phase == L"icons") {
         TestManualOrder();

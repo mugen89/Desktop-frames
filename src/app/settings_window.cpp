@@ -41,12 +41,16 @@ enum CtlId : int {
     IdPanelForgetFirst = 2440,     // + index: Remove
     IdAnimFade = 2500, IdAnimRoll, IdAnimSpeed, IdIdleFade, IdIdleOpacity, IdGlow, IdGlowAuto, IdGlowColor, IdBackground, IdColor2Auto,
     IdColor2, IdPicture, IdGlass, IdTint, IdTintColor, IdTintStrength,
+    IdMergeOnDrop = 2600, IdWheelTabs, IdDragOpensTab, IdTabShape, IdTabWidth, IdTabAccent, IdTabAccentAuto, IdTabAccentColor,
+    IdTabIcons, IdTabAdd, IdTabClose, IdTabLines, IdTabNew,
+    IdTabLeftFirst = 2700, IdTabRightFirst = 2750, IdTabOwnFirst = 2800,   // + the tab's position (Tabs page: the frame's tabs)
 };
 
 const int kTitleSizes[] = {0, 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28};
 // Filters: the choices of "Hide items not changed for" (days) and "Hide files smaller than" (MB); 0 = off.
 const int kOlderDays[] = {0, 1, 7, 30, 90, 365};
 constexpr size_t kMaxMoreRows = 20;   // more folders listed on the Folder page
+constexpr int kMaxTabRows = 40;       // tabs listed on the Tabs page (IdTab...First + position)
 constexpr int kMaxPanelFolders = 21;  // folders listed in the frame panel (its folder + the more ones)
 constexpr int kPanelPage = 99;        // the frame panel's "page" (not in the sidebar)
 constexpr wchar_t kPopupClass[] = L"DeskFrames.SettingsPopup";
@@ -63,19 +67,27 @@ const int kLabelSizes[] = {0, 8, 9, 10, 11, 12, 14, 16, 18, 20};
 
 struct NavItem { const wchar_t* text; wchar_t glyph; };
 const NavItem kNav[] = {
-    {L"Appearance", 0xE790}, {L"Title bar", 0xE8D2}, {L"Icons & text", 0xE8B9}, {L"Effects", 0xE706},
-    {L"Folder", 0xE8B7}, {L"Desktop & behavior", 0xE7F4}, {L"Layouts", 0xE81E}, {L"About", 0xE946},
+    {L"Appearance", 0xE790}, {L"Title bar", 0xE8D2}, {L"Tabs", 0xE7C4}, {L"Icons & text", 0xE8B9}, {L"Effects", 0xE706},
+    {L"Folder", 0xE8B7}, {L"Behavior", 0xE713}, {L"Desktop", 0xE7F4}, {L"Quick-hide & Peek", 0xE890}, {L"Layouts", 0xE81E},
+    {L"About", 0xE946},
 };
+static_assert(ARRAYSIZE(kNav) == SettingsWindow::PageCount, "a sidebar entry per page");
 const wchar_t* const kSubtitles[] = {
     L"Background color, transparency and shape of your frames.",
     L"How the title bar looks and when it is shown.",
+    L"Frames merged into one: how their tabs look, how frames become tabs, and a frame's tabs.",
     L"Icon size, labels, sorting and what a frame lists.",
     L"Motion and finishing touches: fades, a glow, glass, gradients and pictures, icon tint.",
-    L"What a frame shows - a folder or icons from the desktop - and the name in its title bar.",
-    L"How frames behave on the desktop. These options apply to all frames.",
+    L"What a frame shows - a folder or icons from the desktop - its filters and its note.",
+    L"How frames act when you use them, their notes, and starting with Windows. For all frames.",
+    L"Drawing frames, desktop icons, where desktop item frames keep their files, clean-up.",
+    L"Hide all frames at once - or bring them above your windows for a moment.",
     L"Save your frames and desktop icons as a layout, and keep frames in place when monitors change.",
     L"Version, updates and tips.",
 };
+static_assert(ARRAYSIZE(kSubtitles) == SettingsWindow::PageCount, "a subtitle per page");
+// The sidebar's two groups: the frame pages, then the pages for all of DeskFrames (a small heading above each).
+const wchar_t* const kNavGroups[] = {L"Frames", L"DeskFrames"};
 
 enum class RowKind { Control, Slider, Edit, Wide, Text, Memo };   // Memo: an edit box of several lines, the row's width
 // Text rows whose text changes while the page is shown (found by this number).
@@ -93,6 +105,8 @@ struct Row {
     RECT rc{}, editBox{}, valueRc{};
     int labelRight = 0;
     int dyn = DynNone;
+    std::wstring hint;        // more about the option: an (i) after its name shows it when pointed at
+    RECT hintRc{};
 };
 
 struct Section {
@@ -249,6 +263,16 @@ public:
     bool updateRefreshPosted = false;
     std::vector<std::wstring> peekChoices, hideChoices, notesChoices;   // shortcut combos: config text per entry
     std::vector<std::wstring> layoutNames;                // Layouts page: the saved layouts in the list
+    std::wstring tabsKeyBuilt;                            // Tabs page: the frame's tabs it lists (TabsKey)
+    std::wstring TabsKey() const;
+    HWND hintTip = nullptr;                               // the hints' tooltip
+    int tipTools = 0;                                     // ... its tools: one per hint shown (in row order)
+    void SyncHints();                                     // the tooltip's tools follow the hints' places
+    const wchar_t* HintText(int index) const;
+    // The row just added gets a hint (call it before the next Sec(): that may move the sections).
+    static void Hint(Section& s, const wchar_t* text) {
+        if (!s.rows.empty()) s.rows.back().hint = text;
+    }
 
     int P(int v) const { return MulDiv(v, (int)dpi, 96); }
 
@@ -268,7 +292,10 @@ public:
     void BuildIcons();
     void BuildEffects();
     void BuildFolder();
+    void BuildTabs();
     void BuildBehavior();
+    void BuildDesktop();
+    void BuildHide();
     void BuildLayouts();
     void BuildAbout();
     void BuildUpdates();
@@ -580,7 +607,10 @@ void Impl::BuildPage() {
     case SettingsWindow::PageIcons: BuildIcons(); break;
     case SettingsWindow::PageEffects: BuildEffects(); break;
     case SettingsWindow::PageFolder: BuildFolder(); break;
+    case SettingsWindow::PageTabs: BuildTabs(); break;
     case SettingsWindow::PageBehavior: BuildBehavior(); break;
+    case SettingsWindow::PageDesktop: BuildDesktop(); break;
+    case SettingsWindow::PageHide: BuildHide(); break;
     case SettingsWindow::PageLayouts: BuildLayouts(); break;
     case kPanelPage: BuildPanel(); break;
     default: BuildAbout(); break;
@@ -602,8 +632,11 @@ void Impl::BuildAppearance() {
     bg.rows.push_back(MakeRow(RowKind::Slider, L"Brightness", L"", {Add(ui::CreateSlider(panel, IdBright, 0, 100, 0, ui::SliderStyle::Brightness), IdBright)}));
     bg.rows.push_back(MakeRow(RowKind::Slider, L"Opacity", L"",
                               {Add(ui::CreateSlider(panel, IdOpacity, 0, 100, 50, ui::SliderStyle::Alpha), IdOpacity)}));
+    Hint(bg, L"How much of the wallpaper shows through. The title bar stays a little stronger, so its text stays readable.");
     bg.rows.push_back(MakeRow(RowKind::Control, L"Blur background", L"Blurs the wallpaper and icons behind the frame",
                               {Add(ui::CreateToggle(panel, IdBlur, true), IdBlur)}));
+    Hint(bg, L"Windows' own blur, as behind the Start menu. It can't fade: while a frame fades in or out (Effects), the blur is "
+             L"off for that moment.");
     Section& shape = Sec(L"Shape");
     shape.rows.push_back(MakeRow(RowKind::Slider, L"Corner radius", L"", {Add(ui::CreateSlider(panel, IdRadius, 0, 20, 8), IdRadius)}));
     shape.rows.push_back(MakeRow(RowKind::Control, L"Border", L"A thin outline around the frame",
@@ -620,6 +653,8 @@ void Impl::BuildTitle() {
     tt.rows.push_back(std::move(te));
     tt.rows.push_back(MakeRow(RowKind::Control, L"Icon", L"The folder's icon, none, or an emoji",
                               {Add(ui::CreateSegmented(panel, IdTitleIconKind, {L"Folder", L"None", L"Emoji"}, 0), IdTitleIconKind)}));
+    Hint(tt, L"Emoji: any emoji or symbol, drawn in color. Type or paste it into the box below - Win + . (period) opens Windows' "
+             L"emoji panel. Frames with tabs show it on their tab too.");
     Row em = MakeRow(RowKind::Edit, L"Emoji", L"Type or paste one - Win + . opens the emoji panel", {});
     em.edit = EditCtl(IdTitleEmoji);
     em.editW = 120;
@@ -627,6 +662,7 @@ void Impl::BuildTitle() {
     tt.rows.push_back(std::move(em));
     tt.rows.push_back(MakeRow(RowKind::Control, L"Show the item count", L"After the name: Downloads · 12",
                               {Add(ui::CreateToggle(panel, IdTitleCount, false), IdTitleCount)}));
+    Hint(tt, L"Counts what the frame shows right now - filters and hidden items left out.");
     Section& vis = Sec(L"Show the title bar");
     Row cards = MakeRow(RowKind::Wide, L"", L"", {Add(ui::CreateChoiceCards(panel, IdTitleMode, {L"Always", L"On mouseover", L"Never"}, 0,
         [this](Canvas& c, int i, const RECT& a, UINT d) { PaintTitlePreview(c, i, a, d, Cur()); }), IdTitleMode)});
@@ -661,6 +697,7 @@ void Impl::BuildTitle() {
     Section& more = Sec(L"Size");
     more.rows.push_back(MakeRow(RowKind::Control, L"Height of the title bar", L"",
                                 {Add(ui::CreateSegmented(panel, IdTitleBar, {L"Slim", L"Normal", L"Tall"}, 1), IdTitleBar)}));
+    Hint(more, L"A frame with tabs: the strip of tabs under the title bar gets slim, normal or tall with it.");
 }
 
 void Impl::BuildPanel() {
@@ -731,6 +768,8 @@ void Impl::BuildIcons() {
     view.rows.push_back(std::move(v));
     view.rows.push_back(MakeRow(RowKind::Slider, L"Icon size", L"Or Ctrl + mouse wheel over a frame",
                                 {Add(ui::CreateSlider(panel, IdIconSize, 16, 256, 48), IdIconSize)}));
+    Hint(view, L"16 to 256 pixels. Ctrl + mouse wheel over a frame zooms step by step - below the smallest icons it switches to "
+               L"the Small icons, List and Details views. Ctrl+0 resets it.");
     view.rows.push_back(MakeRow(RowKind::Control, L"Spacing", L"",
                                 {Add(ui::CreateSegmented(panel, IdSpacing, {L"Compact", L"Normal", L"Wide"}, 1), IdSpacing)}));
 
@@ -764,10 +803,14 @@ void Impl::BuildIcons() {
     content.rows.push_back(MakeRow(RowKind::Control, L"Show hidden items", L"", {Add(ui::CreateToggle(panel, IdShowHidden, false), IdShowHidden)}));
     content.rows.push_back(MakeRow(RowKind::Control, L"Show thumbnails", L"Picture previews instead of file icons",
                                    {Add(ui::CreateToggle(panel, IdThumbs, true), IdThumbs)}));
+    Hint(content, L"Pictures, videos and documents show a small preview, as in Explorer, in the views with icons of 32 pixels or more.");
     content.rows.push_back(MakeRow(RowKind::Control, L"Always show file extensions", L"Otherwise the Windows setting is used",
                                    {Add(ui::CreateToggle(panel, IdShowExt, false), IdShowExt)}));
+    Hint(content, L"Shows .txt, .pdf … at the end of file names even when Explorer hides them (Explorer → View → File name extensions).");
     content.rows.push_back(MakeRow(RowKind::Control, L"Folder sizes in the Details view", L"Worked out in the background",
                                    {Add(ui::CreateToggle(panel, IdFolderSizes, false), IdFolderSizes)}));
+    Hint(content, L"Each folder's size is added up in the background and shown in the Size column. Very large folders take a moment; "
+                  L"a size measured only in part shows as “at least”.");
 }
 
 void Impl::BuildEffects() {
@@ -781,6 +824,8 @@ void Impl::BuildEffects() {
     Section& nu = Sec(L"Fade while not used");
     nu.rows.push_back(MakeRow(RowKind::Control, L"Fade the frame while the mouse is away", L"It comes back as soon as you point at it",
                               {Add(ui::CreateToggle(panel, IdIdleFade, false), IdIdleFade)}));
+    Hint(nu, L"A moment after the mouse leaves the frame - and nothing else uses it: a menu, its note, its panel, Peek - it fades to "
+             L"the amount below.");
     nu.rows.push_back(MakeRow(RowKind::Slider, L"How much stays visible", L"",
                               {Add(ui::CreateSlider(panel, IdIdleOpacity, 10, 90, 35, ui::SliderStyle::Accent), IdIdleOpacity)}));
     Section& gl = Sec(L"Hover glow");
@@ -792,6 +837,8 @@ void Impl::BuildEffects() {
     Section& bg = Sec(L"Background");
     bg.rows.push_back(MakeRow(RowKind::Control, L"Fill", L"The frame's color and opacity are on the Appearance page",
                               {Add(ui::CreateSegmented(panel, IdBackground, {L"Color", L"Gradient", L"Picture"}, 0), IdBackground)}));
+    Hint(bg, L"Gradient: from the frame's color down to a darker shade, or to a second color of your own. Picture: any picture "
+             L"Windows can read, cut to fill the frame - the frame's opacity applies to it too.");
     bg.rows.push_back(MakeRow(RowKind::Control, L"Gradient: automatic second color", L"A darker shade of the frame color",
                               {Add(ui::CreateColorButton(panel, IdColor2, RGB(0, 0, 0)), IdColor2),
                                Add(ui::CreateToggle(panel, IdColor2Auto, true), IdColor2Auto)}));
@@ -802,6 +849,8 @@ void Impl::BuildEffects() {
     ic.rows.push_back(MakeRow(RowKind::Control, L"All icons in one color", L"A calm, even look - pick the color",
                               {Add(ui::CreateColorButton(panel, IdTintColor, RGB(110, 180, 255)), IdTintColor),
                                Add(ui::CreateToggle(panel, IdTint, false), IdTint)}));
+    Hint(ic, L"Every icon in shades of one color: dark parts get a deep shade of it, light parts a light one. The strength mixes "
+             L"it with the icons' own colors.");
     ic.rows.push_back(MakeRow(RowKind::Slider, L"Strength", L"",
                               {Add(ui::CreateSlider(panel, IdTintStrength, 10, 100, 100, ui::SliderStyle::Accent), IdTintStrength)}));
 }
@@ -861,6 +910,8 @@ void Impl::BuildFolder() {
         fr.rows.push_back(MakeRow(RowKind::Control, L"Show another folder in this frame too",
                                   L"Side by side - a small badge shows which folder an item is in",
                                   {Add(ui::CreateButton(panel, IdAlsoAdd, L"Add a folder…"), IdAlsoAdd)}));
+        Hint(fr, L"The frame shows the items of all its folders together. New files and things dropped on the frame go into "
+                 L"the first folder. Turn a folder off and on in the frame's panel (the gear in its title bar).");
         if (folderPageMore > 0)
             fr.rows.push_back(MakeRow(RowKind::Control, L"Group by folder", L"Each folder's items under its name",
                                       {Add(ui::CreateToggle(panel, IdGroupByFolder, false), IdGroupByFolder)}));
@@ -878,6 +929,8 @@ void Impl::BuildFolder() {
         r.editW = 400;
         SendMessageW(r.edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"e.g. *.pdf; *.docx; Invoice*"));
         ru.rows.push_back(std::move(r));
+        Hint(ru, L"File name patterns, separated by ;  - * stands for any text, ? for one character, and a pattern starting with ! "
+                 L"leaves those out: *.pdf; !draft*. New items on the desktop that match move into this frame by themselves.");
         Row pv = MakeRow(RowKind::Text, L"On the desktop now", L" ", {});
         pv.dyn = DynRulePreview;
         ru.rows.push_back(std::move(pv));
@@ -890,6 +943,7 @@ void Impl::BuildFolder() {
         ru.rows.push_back(MakeRow(RowKind::Control, L"Rule order", L" ",
                                   {Add(ui::CreateButton(panel, IdRuleEarlier, L"Earlier"), IdRuleEarlier),
                                    Add(ui::CreateButton(panel, IdRuleLater, L"Later"), IdRuleLater)}));
+        Hint(ru, L"When the rules of several frames match a new item, the frame that is checked first takes it.");
         ru.rows.push_back(MakeRow(RowKind::Control, L"Icons already on the desktop",
                                   L"Moves the ones that match a frame's rules into that frame",
                                   {Add(ui::CreateButton(panel, IdSortNow, L"Sort now"), IdSortNow)}));
@@ -901,6 +955,8 @@ void Impl::BuildFolder() {
     so.editW = 400;
     SendMessageW(so.edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"e.g. *.pdf; *.docx  (empty: everything)"));
     fi.rows.push_back(std::move(so));
+    Hint(fi, L"File name patterns, separated by ; (* is any text, ? one character). Filters work at the frame's top level - a "
+             L"folder you open inside the frame shows everything.");
     Row hi = MakeRow(RowKind::Edit, L"Hide", L"Matching files and folders", {});
     hi.edit = EditCtl(IdFilterHide);
     hi.editW = 400;
@@ -910,6 +966,7 @@ void Impl::BuildFolder() {
                      {Combo(IdFilterOlder, {L"Off", L"1 day", L"1 week", L"1 month", L"3 months", L"1 year"})});
     od.ctlW = 160;
     fi.rows.push_back(std::move(od));
+    Hint(fi, L"Uses the newer of the dates the item was made and last changed - a file you just downloaded counts as new.");
     Row ms = MakeRow(RowKind::Control, L"Hide files smaller than", L"", {Combo(IdFilterMinSize, {L"Off", L"1 MB", L"10 MB", L"100 MB", L"1 GB"})});
     ms.ctlW = 160;
     fi.rows.push_back(std::move(ms));
@@ -923,6 +980,8 @@ void Impl::BuildFolder() {
     nt.rows.push_back(MakeRow(RowKind::Control, L"Color", L"", {Add(ui::CreateSwatches(panel, IdNoteColor, noteColors, 0), IdNoteColor)}));
     nt.rows.push_back(MakeRow(RowKind::Control, L"Pin it under the title bar", L"Otherwise it shows when you point at its button",
                               {Add(ui::CreateToggle(panel, IdNoteShow, false), IdNoteShow)}));
+    Hint(nt, L"Pinned, the note is always shown in a strip under the title bar. Otherwise it opens in a card when you point at "
+             L"the note button at the left of the title bar (Behavior page).");
     Section& nf = Sec(L"New frame");
     std::vector<std::wstring> smart{L"Choose…"};
     for (int i = 0; i < App::SmartCount; ++i) smart.push_back(App::SmartFrameName(i));
@@ -930,6 +989,8 @@ void Impl::BuildFolder() {
                      {Combo(IdSmartCombo, smart)});
     sm.ctlW = 200;
     nf.rows.push_back(std::move(sm));
+    Hint(nf, L"Added this week: new files in Downloads and on the desktop. Recent downloads: the last 14 days. Large files: 100 MB "
+             L"or more. Screenshots: your screenshots as pictures. They are ordinary frames - change anything afterwards.");
     nf.rows.push_back(MakeRow(RowKind::Control, L"Show a folder",
                               L"You can also right-click and drag on an empty part of the desktop",
                               {Add(ui::CreateButton(panel, IdNewFrame, L"New frame…", true), IdNewFrame)}));
@@ -938,39 +999,157 @@ void Impl::BuildFolder() {
                               {Add(ui::CreateButton(panel, IdNewDesktopFrame, L"New desktop items frame"), IdNewDesktopFrame)}));
 }
 
+void Impl::BuildTabs() {
+    Section& mk = Sec(L"Making tabs  ·  all frames");
+    mk.rows.push_back(MakeRow(RowKind::Control, L"Make tabs by dropping a frame onto another",
+                              L"Drag a frame by its title bar onto another frame and let go",
+                              {Add(ui::CreateToggle(panel, IdMergeOnDrop, true), IdMergeOnDrop)}));
+    Hint(mk, L"While you drag, the frame under the mouse gets a blue outline and a tip says “Drop to add as a tab”. "
+             L"Off: frames dragged over each other are only moved - handy if frames get merged by accident.");
+    mk.rows.push_back(MakeRow(RowKind::Control, L"Mouse wheel over the tabs switches tabs", L"Also over the title bar of a frame with tabs",
+                              {Add(ui::CreateToggle(panel, IdWheelTabs, true), IdWheelTabs)}));
+    Hint(mk, L"Ctrl+Tab and Ctrl+Shift+Tab switch tabs too, when the frame has the keyboard (click into it first).");
+    mk.rows.push_back(MakeRow(RowKind::Control, L"Hold a dragged item over a tab to open it", L"Dropping it on a tab always puts it into that tab",
+                              {Add(ui::CreateToggle(panel, IdDragOpensTab, true), IdDragOpensTab)}));
+    Hint(mk, L"When you drag files or icons onto a frame with tabs, holding them over a tab for a moment shows that tab - "
+             L"so you can drop them exactly where they belong in it.");
+    Section& lk = Sec(L"Look");
+    lk.rows.push_back(MakeRow(RowKind::Control, L"Shape", L"Square: hard edges  ·  Flat: a line under the tab you see",
+                              {Add(ui::CreateSegmented(panel, IdTabShape, {L"Rounded", L"Square", L"Flat"}, 0), IdTabShape)}));
+    Hint(lk, L"Rounded and Square: the tab you see is joined to the frame's contents, like a browser's tab. Flat: all tabs sit "
+             L"in the strip, and a line under it marks the tab you see.");
+    lk.rows.push_back(MakeRow(RowKind::Control, L"Width", L"",
+                              {Add(ui::CreateSegmented(panel, IdTabWidth, {L"Same for all", L"Fits the name"}, 0), IdTabWidth)}));
+    Hint(lk, L"Same for all: every tab as wide as the longest name needs, like a browser's tabs. Fits the name: short names make "
+             L"narrow tabs. Tabs that don't fit get narrower; with too many, ⌄ at the end of the strip lists them all.");
+    lk.rows.push_back(MakeRow(RowKind::Control, L"Accent line on the tab you see", L"Along its top edge  ·  flat tabs: the line under it",
+                              {Add(ui::CreateToggle(panel, IdTabAccent, false), IdTabAccent)}));
+    lk.rows.push_back(MakeRow(RowKind::Control, L"Windows accent color", L"Or a color of your own",
+                              {Add(ui::CreateColorButton(panel, IdTabAccentColor, RGB(0, 120, 215)), IdTabAccentColor),
+                               Add(ui::CreateToggle(panel, IdTabAccentAuto, true), IdTabAccentAuto)}));
+    Hint(lk, L"The accent color chosen in Windows (Settings → Personalization → Colors). Picking a color of your own with the "
+             L"button also turns the accent line on.");
+    Section& pa = Sec(L"Show on the tabs");
+    pa.rows.push_back(MakeRow(RowKind::Control, L"Icons", L"The folder's icon, or the title's emoji",
+                              {Add(ui::CreateToggle(panel, IdTabIcons, true), IdTabIcons)}));
+    pa.rows.push_back(MakeRow(RowKind::Control, L"+ after the tabs", L"A new tab - also in the frame menu: New tab",
+                              {Add(ui::CreateToggle(panel, IdTabAdd, true), IdTabAdd)}));
+    Hint(pa, L"A new tab asks what to show, like a new frame: a folder, Desktop icons, or a smart frame (…).");
+    pa.rows.push_back(MakeRow(RowKind::Control, L"× on the tab under the mouse", L"Removes that tab - it asks first",
+                              {Add(ui::CreateToggle(panel, IdTabClose, true), IdTabClose)}));
+    Hint(pa, L"Removing a tab never deletes files, and it can come back for 10 minutes (tray menu → Undo). Right-click a tab → "
+             L"Remove tab does the same.");
+    pa.rows.push_back(MakeRow(RowKind::Control, L"Lines between tabs", L"", {Add(ui::CreateToggle(panel, IdTabLines, true), IdTabLines)}));
+    // The picked frame's tabs: move them, make one a frame of its own again, add one.
+    Section& th = Sec(L"This frame's tabs");
+    tabsKeyBuilt = TabsKey();
+    const Frame* f = App::Get().FindFrame(target);
+    if (!f) {
+        th.rows.push_back(MakeRow(RowKind::Text, L"Choose a frame", L"Pick one frame at the top to see its tabs and move them.", {}));
+    } else if (!f->IsTabbed()) {
+        th.rows.push_back(MakeRow(RowKind::Control, L"This frame has no tabs yet", L"Drag another frame onto it by its title bar - or add a tab",
+                                  {Add(ui::CreateButton(panel, IdTabNew, L"New tab"), IdTabNew)}));
+    } else {
+        const std::vector<Frame*> members = App::Get().GroupMembers(f->Group());
+        for (int i = 0; i < (int)members.size() && i < kMaxTabRows; ++i) {
+            const Frame* m = members[i];
+            std::wstring where = m->NeedsFolder() ? std::wstring(L"Asks what to show")
+                                                  : m->IsDesktopFrame() ? std::wstring(L"Desktop icons") : m->Settings().folder;
+            if (m->IsActiveTab()) where = L"The tab you see  ·  " + where;
+            std::wstring name = m->DisplayTitle();
+            if (name.empty()) name = L"(no name)";
+            th.rows.push_back(MakeRow(RowKind::Control, name, where,
+                                      {Add(ui::CreateButton(panel, IdTabLeftFirst + i, L"Move left"), IdTabLeftFirst + i),
+                                       Add(ui::CreateButton(panel, IdTabRightFirst + i, L"Move right"), IdTabRightFirst + i),
+                                       Add(ui::CreateButton(panel, IdTabOwnFirst + i, L"Separate"), IdTabOwnFirst + i)}));
+        }
+        th.rows.push_back(MakeRow(RowKind::Control, L"Add a tab", L"It asks what to show", {Add(ui::CreateButton(panel, IdTabNew, L"New tab"), IdTabNew)}));
+        Hint(th, L"Separate makes a tab a frame of its own again, next to this one. To rename a tab, pick it at the top and change "
+                 L"its title on the Title bar page.");
+    }
+}
+
+// The tabs the Tabs page lists (rebuilt when they change: moved, added, shown, renamed).
+std::wstring Impl::TabsKey() const {
+    const Frame* f = App::Get().FindFrame(target);
+    if (!f) return L"-";
+    if (!f->IsTabbed()) return L"0";
+    std::wstring k;
+    for (const Frame* m : App::Get().GroupMembers(f->Group()))
+        k += std::to_wstring(m->Id()) + (m->IsActiveTab() ? L"*" : L"") + (m->NeedsFolder() ? L"?" : L"") + m->DisplayTitle() + L"|";
+    return k;
+}
+
 void Impl::BuildBehavior() {
     Section& fr = Sec(L"Frames");
     fr.rows.push_back(MakeRow(RowKind::Control, L"Lock frames", L"Prevent moving and resizing", {Add(ui::CreateToggle(panel, IdLock, false), IdLock)}));
+    Hint(fr, L"Locked frames can't be moved or resized; everything else works as usual - opening items, switching tabs, rolling up.");
     fr.rows.push_back(MakeRow(RowKind::Control, L"Snap to screen edges and other frames", L"",
                               {Add(ui::CreateToggle(panel, IdSnap, true), IdSnap)}));
+    Hint(fr, L"While you move or resize a frame, its edges stick to the screen's edges and line up with other frames.");
     fr.rows.push_back(MakeRow(RowKind::Control, L"Expand collapsed frames on hover", L"A rolled-up frame opens while the mouse is over it",
                               {Add(ui::CreateToggle(panel, IdHoverExpand, true), IdHoverExpand)}));
+    Hint(fr, L"Double-click a title bar to roll a frame up to just its title bar. With this on, pointing at it opens it for a look; "
+             L"it rolls up again when the mouse leaves.");
     fr.rows.push_back(MakeRow(RowKind::Control, L"Double-click an empty spot inside a frame to open its folder in Explorer",
                               L"Also in the frame menu: Open in Explorer",
                               {Add(ui::CreateToggle(panel, IdOpenOnDblClick, true), IdOpenOnDblClick)}));
     Row ty = MakeRow(RowKind::Control, L"Typing in a frame", L"Jump to a name, or show only the matching items",
                      {Add(ui::CreateSegmented(panel, IdTypeInFrames, {L"Jumps to the item", L"Filters the items"}, 0), IdTypeInFrames)});
     fr.rows.push_back(std::move(ty));
+    Hint(fr, L"Click into a frame and type. Jumps: the first item whose name starts with what you type is selected, as in Explorer. "
+             L"Filters: only the items whose names contain it stay - Backspace takes a letter back, Esc shows everything again.");
     fr.rows.push_back(MakeRow(RowKind::Control, L"Labels and notes on icons", L"Right-click an icon in a frame: Label, Add a note",
                               {Add(ui::CreateToggle(panel, IdLabels, true), IdLabels)}));
+    Hint(fr, L"A label is a colored dot on an icon; a note is a few words shown when you point at it. They stay with the file "
+             L"when it moves between frames.");
     fr.rows.push_back(MakeRow(RowKind::Control, L"Offer Undo after removing a frame", L"A notification, and the tray menu for 10 minutes",
                               {Add(ui::CreateToggle(panel, IdUndoRemove, true), IdUndoRemove)}));
-    Section& dk = Sec(L"Desktop");
-    dk.rows.push_back(MakeRow(RowKind::Control, L"Draw new frames by right-dragging on the desktop",
+    Hint(fr, L"Undo brings back the frame (or tab) with its place, look, settings and icons - and files that were put back on the "
+             L"desktop go back into its folder.");
+    const GlobalSettings& g = App::Get().Global();
+    Section& nn = Sec(L"Frame notes");
+    nn.rows.push_back(MakeRow(RowKind::Control, L"Show a frame's note when pointing at its note button",
+                              L"The button at the left of the title bar; otherwise a click opens the note",
+                              {Add(ui::CreateToggle(panel, IdNoteHover, true), IdNoteHover)}));
+    Hint(nn, L"A frame's note is written in a card like a sticky note: click the note button (or frame menu → Add a note to this "
+             L"frame…). Its color, and pinning it under the title bar, are in the card and on the Folder page.");
+    Row nk = MakeRow(RowKind::Control, L"Notes shortcut", L" ", {HotkeyCombo(IdNotesKey, g.notesKey, notesChoices)});
+    nk.ctlW = 200;
+    nn.rows.push_back(std::move(nk));
+    Hint(nn, L"Shows every frame's note at once, over your windows. Press it again, press Esc or click elsewhere to hide them.");
+    Section& st = Sec(L"Startup");
+    st.rows.push_back(MakeRow(RowKind::Control, L"Start DeskFrames when I sign in", L"",
+                              {Add(ui::CreateToggle(panel, IdAutostart, false), IdAutostart)}));
+}
+
+void Impl::BuildDesktop() {
+    Section& dr = Sec(L"Drawing frames");
+    dr.rows.push_back(MakeRow(RowKind::Control, L"Draw new frames by right-dragging on the desktop",
                               L"A normal right-click still opens the desktop menu",
                               {Add(ui::CreateToggle(panel, IdDrawToCreate, true), IdDrawToCreate)}));
-    dk.rows.push_back(MakeRow(RowKind::Control, L"Choose what a drawn frame shows from a menu",
+    Hint(dr, L"Hold the right mouse button on an empty part of the desktop, drag a rectangle and let go. Draw it around desktop "
+             L"icons and the new frame offers to keep them.");
+    dr.rows.push_back(MakeRow(RowKind::Control, L"Choose what a drawn frame shows from a menu",
                               L"When you let go, a menu of the kinds of frame instead of the new frame's buttons",
                               {Add(ui::CreateToggle(panel, IdDrawMenu, false), IdDrawMenu)}));
+    Hint(dr, L"Off: the new frame shows buttons - Desktop icons, Choose folder…, Documents … and … for smart frames. On: a menu "
+             L"right where you let go; the frame appears once you pick, and closing the menu makes nothing.");
+    Section& dk = Sec(L"Desktop icons");
     dk.rows.push_back(MakeRow(RowKind::Control, L"Keep desktop icons out from under frames",
                               L"Covered icons move to the nearest free spot (turns off “Auto arrange icons”)",
                               {Add(ui::CreateToggle(panel, IdPushIcons, true), IdPushIcons)}));
+    Hint(dk, L"Desktop icons that a frame would cover move to the nearest free place on the desktop - also when a frame is moved "
+             L"or made bigger. Windows' own “Auto arrange icons” would move them back, so it is turned off.");
     dk.rows.push_back(MakeRow(RowKind::Control, L"“Move to frame” in the desktop's right-click menu",
                               L"Right-click desktop icons → Move to frame (a small menu add-on, for you only)",
                               {Add(ui::CreateToggle(panel, IdMoveToMenu, true), IdMoveToMenu)}));
+    Hint(dk, L"Adds Move to frame ▸ to the menu of desktop icons in Explorer, listing your desktop item frames. It is set up for "
+             L"your user only - no administrator rights - and removed when you turn this off.");
     dk.rows.push_back(MakeRow(RowKind::Control, L"Desktop icon layout", L"Save the icon positions, or put them back later",
                               {Add(ui::CreateButton(panel, IdSaveIcons, L"Save"), IdSaveIcons),
                                Add(ui::CreateButton(panel, IdRestoreIcons, L"Restore"), IdRestoreIcons)}));
+    Hint(dk, L"Handy before changing the screen resolution or plugging in a monitor: Restore puts every saved icon back where it was.");
     dk.rows.push_back(MakeRow(RowKind::Control, L"Desktop icons missing?",
                               L"Shows icons that are still hidden although no frame holds them (e.g. after a crash)",
                               {Add(ui::CreateButton(panel, IdRecoverIcons, L"Bring them back"), IdRecoverIcons)}));
@@ -978,6 +1157,9 @@ void Impl::BuildBehavior() {
     di.rows.push_back(MakeRow(RowKind::Control, L"Keep their files", L"Switching moves their files",
                               {Add(ui::CreateSegmented(panel, IdDesktopStore, {L"In the frame's own folder", L"On the desktop"}, 0),
                                    IdDesktopStore)}));
+    Hint(di, L"In the frame's own folder: an icon dropped into a frame really moves into a folder of that frame, so nothing has to "
+             L"be hidden on the desktop. On the desktop: files stay in your Desktop folder and their icons are hidden there. "
+             L"Switching converts every desktop item frame - it asks first.");
     const GlobalSettings& gs = App::Get().Global();
     di.rows.push_back(MakeRow(RowKind::Text, gs.desktopStore == DesktopStore::Folder ? L"In the frame's own folder" : L"On the desktop",
                               gs.desktopStore == DesktopStore::Folder
@@ -991,6 +1173,8 @@ void Impl::BuildBehavior() {
     cu.rows.push_back(MakeRow(RowKind::Control, L"Suggest moving old files off the desktop",
                               L"At most once a week, when 5 or more files have been lying there unused",
                               {Add(ui::CreateToggle(panel, IdCleanup, true), IdCleanup)}));
+    Hint(cu, L"A notification offers to move files you haven't opened or changed for a while into a frame. You see the list "
+             L"first, and nothing moves without your OK.");
     Row cd = MakeRow(RowKind::Control, L"Files not opened or changed for", L"Shortcuts and folders are left alone",
                      {Combo(IdCleanupDays, {L"30 days", L"60 days", L"90 days", L"180 days", L"1 year"})});
     cd.ctlW = 160;
@@ -1000,30 +1184,30 @@ void Impl::BuildBehavior() {
     cu.rows.push_back(std::move(cf));
     cu.rows.push_back(MakeRow(RowKind::Control, L"Clean up now", L"Shows which files, then moves them",
                               {Add(ui::CreateButton(panel, IdCleanupNow, L"Clean up…"), IdCleanupNow)}));
-    Section& qh = Sec(L"Quick-hide and Peek");
+}
+
+void Impl::BuildHide() {
+    const GlobalSettings& g = App::Get().Global();
+    Section& qh = Sec(L"Quick-hide");
     qh.rows.push_back(MakeRow(RowKind::Control, L"Double-click an empty spot of the desktop to hide or show all frames",
                               L"Quick-hide, like in Fences - also from the tray icon",
                               {Add(ui::CreateToggle(panel, IdQuickHide, true), IdQuickHide)}));
+    Hint(qh, L"Double-click the desktop where there is no icon: all frames fade away; double-click again and they come back. "
+             L"DeskFrames always starts with everything shown.");
     qh.rows.push_back(MakeRow(RowKind::Control, L"What quick-hide hides", L"Icons in frames always go too",
                               {Add(ui::CreateSegmented(panel, IdQuickHideIcons, {L"Frames only", L"Frames and desktop icons"}, 0),
                                    IdQuickHideIcons)}));
-    const GlobalSettings& g = App::Get().Global();
+    Hint(qh, L"Frames and desktop icons: the whole desktop goes empty - only your wallpaper is left.");
     Row hk = MakeRow(RowKind::Control, L"Quick-hide shortcut", L" ", {HotkeyCombo(IdQuickHideKey, g.quickHideKey, hideChoices)});
     hk.ctlW = 200;
     qh.rows.push_back(std::move(hk));
-    Row pk = MakeRow(RowKind::Control, L"Peek shortcut", L" ", {HotkeyCombo(IdPeekKey, g.peekKey, peekChoices)});
-    pk.ctlW = 200;
-    qh.rows.push_back(std::move(pk));
-    Section& nn = Sec(L"Frame notes");
-    nn.rows.push_back(MakeRow(RowKind::Control, L"Show a frame's note when pointing at its note button",
-                              L"The button at the left of the title bar; otherwise a click opens the note",
-                              {Add(ui::CreateToggle(panel, IdNoteHover, true), IdNoteHover)}));
-    Row nk = MakeRow(RowKind::Control, L"Notes shortcut", L" ", {HotkeyCombo(IdNotesKey, g.notesKey, notesChoices)});
-    nk.ctlW = 200;
-    nn.rows.push_back(std::move(nk));
-    Section& st = Sec(L"Startup");
-    st.rows.push_back(MakeRow(RowKind::Control, L"Start DeskFrames when I sign in", L"",
-                              {Add(ui::CreateToggle(panel, IdAutostart, false), IdAutostart)}));
+    Hint(qh, L"Works from anywhere, also while windows cover the desktop.");
+    Section& pk = Sec(L"Peek");
+    Row pr = MakeRow(RowKind::Control, L"Peek shortcut", L" ", {HotkeyCombo(IdPeekKey, g.peekKey, peekChoices)});
+    pr.ctlW = 200;
+    pk.rows.push_back(std::move(pr));
+    Hint(pk, L"All frames come above your windows for a moment, over a dimmed screen, so you can open something without "
+             L"minimizing anything. Opening an item, a click elsewhere or Esc ends it. Also in the tray menu.");
 }
 
 // A shortcut choice list; `choices` gets the config text of every entry (the current one is added if it is
@@ -1046,6 +1230,7 @@ void Impl::BuildLayouts() {
     SendMessageW(save.edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Name, e.g. Work"));
     SendMessageW(save.edit, EM_LIMITTEXT, 60, 0);
     sv.rows.push_back(std::move(save));
+    Hint(sv, L"Saves every frame - its place, look, folders, tabs and settings - and where the desktop icons are, under a name.");
     layoutNames = layouts::Names();
     std::vector<std::wstring> names = layoutNames;
     if (names.empty()) names.push_back(L"(none yet)");
@@ -1054,10 +1239,13 @@ void Impl::BuildLayouts() {
                         Add(ui::CreateButton(panel, IdLayoutDelete, L"Delete"), IdLayoutDelete)});
     list.ctlW = 220;
     sv.rows.push_back(std::move(list));
+    Hint(sv, L"The saved frames take the place of the current ones, and the desktop icons go back where they were.");
     Section& mon = Sec(L"Monitors");
     mon.rows.push_back(MakeRow(RowKind::Control, L"Remember where frames are for each monitor setup",
                                L"Frames return to their places when you plug a monitor in or out",
                                {Add(ui::CreateToggle(panel, IdMonitorLayouts, true), IdMonitorLayouts)}));
+    Hint(mon, L"For every set of monitors (laptop alone, at the desk with two screens …) DeskFrames remembers where the frames "
+              L"were, and puts them back there when that set comes back.");
     Section& tip = Sec(L"Tip");
     tip.rows.push_back(MakeRow(RowKind::Text, L"Layouts in the tray menu",
                                L"Right-click the DeskFrames icon in the notification area → Layouts to switch between saved "
@@ -1210,15 +1398,15 @@ void Impl::BuildAbout() {
                                 L"“Desktop icons” for a frame that holds icons you drag in from the desktop. Draw the frame "
                                 L"around desktop icons and it offers to keep them.", {}));
     tips.rows.push_back(MakeRow(RowKind::Text, L"Desktop item frames",
-                                L"Drag icons from the desktop into the frame; drag them out to put them back. The files "
-                                L"stay on the desktop - only their icons move into the frame. Icons stay where you drop them; "
-                                L"drag them inside the frame to arrange them. If DeskFrames ever stops unexpectedly, press F5 "
-                                L"on the desktop to show the icons there again.", {}));
+                                L"Drag icons from the desktop into the frame; drag them out to put them back. Where their "
+                                L"files are kept is on the Desktop page: in the frame's own folder (nothing is hidden on the "
+                                L"desktop) or on the desktop, with their icons hidden there. Icons stay where you drop them; "
+                                L"drag them inside the frame to arrange them.", {}));
     tips.rows.push_back(MakeRow(RowKind::Text, L"Tabs",
                                 L"Drag a frame by its title bar onto another frame and drop it there: they become tabs of one "
-                                L"frame. Click a tab (or turn the mouse wheel over the tabs, or press Ctrl+Tab) to switch. "
-                                L"Shift+drag a tab to move it along the title bar, or pull it out to make it a frame of its own "
-                                L"again. Right-click a tab for more.", {}));
+                                L"frame, in a strip under its title bar. Click a tab (or turn the mouse wheel over the tabs, or "
+                                L"press Ctrl+Tab) to switch; drag a tab along the strip to move it, or out of the frame to make it "
+                                L"a frame of its own again. The Tabs page changes how they look.", {}));
     tips.rows.push_back(MakeRow(RowKind::Text, L"Browsing",
                                 L"Double-click a folder to open it inside the frame. Go back with the ↑ button, Backspace "
                                 L"or the mouse back button.", {}));
@@ -1261,6 +1449,7 @@ void Impl::BuildUpdates() {
     u.rows.push_back(MakeRow(RowKind::Control, L"Check for updates automatically",
                              L"Once a day, DeskFrames asks GitHub for the newest version number - nothing else is sent",
                              {Add(ui::CreateToggle(panel, IdAutoUpdate, true), IdAutoUpdate)}));
+    Hint(u, L"A new version is announced with a notification; nothing is installed until you choose Update now.");
     updateKey = UpdateLayoutKey();
 }
 
@@ -1490,7 +1679,24 @@ void Impl::LoadValues() {
             }
         }
         break;
+    case SettingsWindow::PageTabs:
+        SetVal(IdMergeOnDrop, g.mergeOnDrop ? 1 : 0);
+        SetVal(IdWheelTabs, g.wheelTabs ? 1 : 0);
+        SetVal(IdDragOpensTab, g.dragOpensTab ? 1 : 0);
+        SetVal(IdTabShape, Clamp(s.tabShape, 0, 2));
+        SetVal(IdTabWidth, Clamp(s.tabWidth, 0, 1));
+        SetVal(IdTabAccent, s.tabAccent ? 1 : 0);
+        SetVal(IdTabAccentAuto, s.tabAccentAuto ? 1 : 0);
+        ui::SetColor(C(IdTabAccentColor), s.tabAccentAuto ? ui::T().accent : s.tabAccentColor);
+        SetVal(IdTabIcons, s.tabIcons ? 1 : 0);
+        SetVal(IdTabAdd, s.tabAdd ? 1 : 0);
+        SetVal(IdTabClose, s.tabClose ? 1 : 0);
+        SetVal(IdTabLines, s.tabLines ? 1 : 0);
+        if (TabsKey() != tabsKeyBuilt) PostMessageW(hwnd, WM_APP_REBUILD, 0, 0);   // (its tabs changed: listed again)
+        break;
     case SettingsWindow::PageBehavior:
+    case SettingsWindow::PageDesktop:
+    case SettingsWindow::PageHide:
         SetVal(IdLock, g.locked ? 1 : 0);
         SetVal(IdSnap, g.snap ? 1 : 0);
         SetVal(IdHoverExpand, g.hoverExpand ? 1 : 0);
@@ -1584,6 +1790,15 @@ void Impl::LoadValues() {
             Enable(IdColor2Auto, s.background == FrameBackground::Gradient);
         }
         if (page == SettingsWindow::PageIcons && haveFrames) Enable(IdTextColor, s.text == TextMode::Custom);
+        if (page == SettingsWindow::PageTabs && haveFrames) {
+            Enable(IdTabAccentAuto, s.tabAccent);   // (picking a color turns the line on)
+            if (const Frame* f = App::Get().FindFrame(target); f && f->IsTabbed()) {   // the first and the last tab go no further
+                const int n = (int)App::Get().GroupMembers(f->Group()).size();
+                Enable(IdTabLeftFirst, false);
+                Enable(IdTabRightFirst + n - 1, false);
+            }
+            if (const Frame* f = App::Get().FindFrame(target)) Enable(IdTabNew, !f->NeedsFolder());
+        }
     }
     SetSliderTexts();
     loading = false;
@@ -1652,6 +1867,8 @@ void Impl::Layout() {
     RECT rc;
     GetClientRect(panel, &rc);
     const int W = RcW(rc);
+    const HFONT body = ui::Font(ui::FontKind::Body, dpi);
+    const int lineH = TextHeight(body, L"Ag", 1000);
     const int left = compact ? P(10) : P(36);
     const int right = compact ? std::max(left + P(100), W - P(10)) : std::max(left + P(320), std::min(W - P(36), left + P(880)));
     int y = (compact ? P(2) : P(26)) - scroll;
@@ -1695,6 +1912,16 @@ void Impl::Layout() {
             if (r.label.empty() && r.kind == RowKind::Control) h = P(56);
             r.rc = RECT{left, y, right, y + h};
             PositionRow(r);
+            r.hintRc = RECT{};
+            if (!r.hint.empty() && !r.label.empty() && (r.kind == RowKind::Control || r.kind == RowKind::Slider || r.kind == RowKind::Edit)) {
+                // (i) right after the label (which gives up room for it): on its line, the upper one when there is a description
+                const int lx = r.rc.left + P(18);
+                const int lr = std::max(lx + P(40), r.labelRight - P(12)) - P(24);
+                const int tw = std::min(ui::TextWidth(body, r.label), std::max(0, lr - lx));
+                const int mid = (r.rc.top + r.rc.bottom) / 2;
+                const int cy = r.desc.empty() ? mid : mid + P(1) - lineH / 2;
+                r.hintRc = RECT{lx + tw + P(4), cy - P(10), lx + tw + P(24), cy + P(10)};
+            }
             y += h;
         }
         s.card = RECT{left, cardTop, right, y};
@@ -1702,6 +1929,54 @@ void Impl::Layout() {
     }
     contentH = y + scroll + P(10);
     UpdateScrollbar();
+    SyncHints();
+}
+
+// The hints' tooltip: a tool per (i) on the page, in row order - their rectangles follow the scrolling; the text comes
+// from the rows when the tip shows (TTN_GETDISPINFO).
+void Impl::SyncHints() {
+    if (!panel) return;
+    int n = 0;
+    for (const Section& s : sections)
+        for (const Row& r : s.rows) n += IsRectEmpty(&r.hintRc) ? 0 : 1;
+    if (!hintTip && n == 0) return;
+    if (!hintTip) {
+        hintTip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT,
+                              CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!hintTip) return;
+        SendMessageW(hintTip, TTM_SETMAXTIPWIDTH, 0, P(380));
+        SendMessageW(hintTip, TTM_SETDELAYTIME, TTDT_INITIAL, 200);
+        SendMessageW(hintTip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30000);
+    }
+    TTTOOLINFOW ti{};
+    ti.cbSize = sizeof(ti);
+    ti.hwnd = panel;
+    for (int i = n; i < tipTools; ++i) {   // fewer hints than before: the tools beyond them go
+        ti.uId = (UINT_PTR)i;
+        SendMessageW(hintTip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+    }
+    int i = 0;
+    for (const Section& s : sections)
+        for (const Row& r : s.rows) {
+            if (IsRectEmpty(&r.hintRc)) continue;
+            ti.uFlags = TTF_SUBCLASS;
+            ti.uId = (UINT_PTR)i;
+            ti.rect = r.hintRc;
+            ti.lpszText = LPSTR_TEXTCALLBACKW;
+            SendMessageW(hintTip, i < tipTools ? TTM_NEWTOOLRECTW : TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+            ++i;
+        }
+    tipTools = n;
+}
+
+const wchar_t* Impl::HintText(int index) const {
+    int i = 0;
+    for (const Section& s : sections)
+        for (const Row& r : s.rows) {
+            if (IsRectEmpty(&r.hintRc)) continue;
+            if (i++ == index) return r.hint.c_str();
+        }
+    return L"";
 }
 
 void Impl::UpdateScrollbar() {
@@ -1732,8 +2007,9 @@ void Impl::SetScroll(int y) {
 // Painting
 // ------------------------------------------------------------------------------------------
 RECT Impl::NavRect(int i) const {
-    const int top = P(84) + i * P(42);
-    return RECT{P(10), top, SidebarWidth(dpi) - P(10), top + P(38)};
+    const int headings = i >= SettingsWindow::PageBehavior ? 2 : 1;   // (the groups' headings above it)
+    const int top = P(76) + headings * P(30) + i * P(38);
+    return RECT{P(10), top, SidebarWidth(dpi) - P(10), top + P(36)};
 }
 
 int Impl::NavAt(POINT pt) const {
@@ -1767,6 +2043,11 @@ void Impl::PaintSidebar(HDC dc) {
     GdiText(canvas, L"Settings", RECT{P(56), P(42), w, P(62)}, ui::Font(ui::FontKind::Small, dpi), t.textDim,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     const bool glyphs = App::Get().HasGlyphFont();
+    for (int g = 0; g < 2; ++g) {   // "Frames" above the frame pages, "DeskFrames" above the pages for everything
+        const RECT first = NavRect(g == 0 ? 0 : SettingsWindow::PageBehavior);
+        GdiText(canvas, kNavGroups[g], RECT{first.left + P(14), first.top - P(28), first.right, first.top - P(4)},
+                ui::Font(ui::FontKind::Small, dpi), t.textDim, DT_LEFT | DT_BOTTOM | DT_SINGLELINE);
+    }
     for (int i = 0; i < SettingsWindow::PageCount; ++i) {
         const RECT r = NavRect(i);
         if (glyphs)
@@ -1816,6 +2097,7 @@ void Impl::PaintPanel(HDC dc) {
         GdiText(c, note, noteRc, ui::Font(ui::FontKind::Body, dpi), t.textDim, DT_LEFT | DT_WORDBREAK);
     const HFONT body = ui::Font(ui::FontKind::Body, dpi), smallFont = ui::Font(ui::FontKind::Small, dpi);
     const HFONT strong = ui::Font(ui::FontKind::BodyStrong, dpi);
+    const bool glyphs = App::Get().HasGlyphFont();
     for (const Section& s : sections) {
         GdiText(c, s.title, s.header, strong, t.text, DT_LEFT | DT_BOTTOM | DT_SINGLELINE);
         for (const Row& r : s.rows) {
@@ -1828,11 +2110,16 @@ void Impl::PaintPanel(HDC dc) {
                 continue;
             }
             if (r.kind == RowKind::Wide || r.label.empty()) continue;
+            const bool hint = !IsRectEmpty(&r.hintRc);
+            const int labelR = hint ? r.hintRc.left : lr;
+            if (hint)
+                GdiText(c, glyphs ? std::wstring(1, (wchar_t)0xE946) : std::wstring(L"\x24D8"), r.hintRc,
+                        glyphs ? ui::Font(ui::FontKind::GlyphSmall, dpi) : smallFont, t.textDim, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             if (r.desc.empty()) {
-                GdiText(c, r.label, RECT{lx, r.rc.top, lr, r.rc.bottom}, body, t.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                GdiText(c, r.label, RECT{lx, r.rc.top, labelR, r.rc.bottom}, body, t.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             } else {
                 const int mid = (r.rc.top + r.rc.bottom) / 2;
-                GdiText(c, r.label, RECT{lx, r.rc.top, lr, mid + P(1)}, body, t.text, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
+                GdiText(c, r.label, RECT{lx, r.rc.top, labelR, mid + P(1)}, body, t.text, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
                 GdiText(c, r.desc, RECT{lx, mid + P(3), lr, r.rc.bottom}, smallFont, t.textDim,
                         DT_LEFT | DT_TOP | DT_SINGLELINE | (r.desc.find(L'\\') != std::wstring::npos ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS));
             }
@@ -1907,6 +2194,21 @@ void Impl::OnCommand(int id, int code, HWND from) {
         }
         return;
     }
+    if (id >= IdTabLeftFirst && id < IdTabOwnFirst + kMaxTabRows) {   // the Tabs page: one of the frame's tabs
+        if (clicked && target) {
+            Frame* f = app.FindFrame(target);
+            const std::vector<Frame*> members = f && f->IsTabbed() ? app.GroupMembers(f->Group()) : std::vector<Frame*>{};
+            const int kind = (id - IdTabLeftFirst) / 50, i = (id - IdTabLeftFirst) % 50;   // (left, right, separate)
+            if (i < (int)members.size()) {
+                if (kind == 0) app.MoveTab(members[i], i - 1);
+                else if (kind == 1) app.MoveTab(members[i], i + 1);
+                else app.DetachTab(members[i]);
+                app.SaveSoon();
+            }
+            PostMessageW(hwnd, WM_APP_REBUILD, 0, 0);
+        }
+        return;
+    }
     if (id >= IdPanelForgetFirst && id < IdPanelForgetFirst + kMaxPanelFolders) {   // ... Remove (from its list)
         if (clicked && target) {
             app.RemoveFolderFrom(app.FindFrame(target), id - IdPanelForgetFirst);
@@ -1933,6 +2235,52 @@ void Impl::OnCommand(int id, int code, HWND from) {
         break;
     case IdPanelTitle:
         if (clicked) PostMessageW(hwnd, WM_APP_FULLSETTINGS, SettingsWindow::PageTitle, 0);
+        break;
+    // ---- tabs
+    case IdMergeOnDrop:
+    case IdWheelTabs:
+    case IdDragOpensTab:
+        if (changed) {
+            GlobalSettings& g = app.Global();
+            if (id == IdMergeOnDrop) g.mergeOnDrop = v != 0;
+            else if (id == IdWheelTabs) g.wheelTabs = v != 0;
+            else g.dragOpensTab = v != 0;
+            app.SaveSoon();
+        }
+        break;
+    case IdTabShape: if (changed) Update([v](FrameSettings& s) { s.tabShape = Clamp(v, 0, 2); }); break;
+    case IdTabWidth: if (changed) Update([v](FrameSettings& s) { s.tabWidth = Clamp(v, 0, 1); }); break;
+    case IdTabAccent:
+    case IdTabAccentAuto:
+    case IdTabIcons:
+    case IdTabAdd:
+    case IdTabClose:
+    case IdTabLines:
+        if (changed) {
+            Update([id, v](FrameSettings& s) {
+                const bool on = v != 0;
+                if (id == IdTabAccent) s.tabAccent = on;
+                else if (id == IdTabAccentAuto) s.tabAccentAuto = on;
+                else if (id == IdTabIcons) s.tabIcons = on;
+                else if (id == IdTabAdd) s.tabAdd = on;
+                else if (id == IdTabClose) s.tabClose = on;
+                else s.tabLines = on;
+            });
+            LoadValues();
+        }
+        break;
+    case IdTabAccentColor:
+        if (clicked) {
+            COLORREF c = ui::GetColor(from);
+            if (PickColor(hwnd, c)) {
+                Update([c](FrameSettings& s) { s.tabAccentColor = c; s.tabAccentAuto = false; s.tabAccent = true; });
+                LoadValues();
+            }
+        }
+        break;
+    case IdTabNew:
+        if (clicked)
+            if (Frame* f = app.FindFrame(target)) app.NewTab(f);   // (it is shown, and asks what to show)
         break;
     // ---- effects
     case IdAnimFade:
@@ -2488,7 +2836,7 @@ LRESULT CALLBACK Impl::MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_GETMINMAXINFO: {
         auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
         const UINT d = GetDpiForWindow(h);
-        mmi->ptMinTrackSize = POINT{MulDiv(760, (int)d, 96), MulDiv(520, (int)d, 96)};
+        mmi->ptMinTrackSize = POINT{MulDiv(760, (int)d, 96), MulDiv(620, (int)d, 96)};   // (the whole sidebar)
         return 0;
     }
     case WM_DPICHANGED: {
@@ -2668,6 +3016,14 @@ LRESULT CALLBACK Impl::PanelProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN:
         SetFocus(h);   // clicking empty space leaves an edit box (commits the folder)
         return 0;
+    case WM_NOTIFY: {   // a hint's text, when its tooltip shows
+        auto* hdr = reinterpret_cast<NMHDR*>(lp);
+        if (hdr->code == TTN_GETDISPINFOW && self->hintTip && hdr->hwndFrom == self->hintTip) {
+            reinterpret_cast<NMTTDISPINFOW*>(lp)->lpszText = const_cast<wchar_t*>(self->HintText((int)hdr->idFrom));
+            return 0;
+        }
+        break;
+    }
     default:
         break;
     }

@@ -784,9 +784,23 @@ static void TestSettingsPages() {
             }
         Check(win && SaveWindowPng(win, g_work + L"\\" + name + L".png"), L"%s.png", name);
     };
-    shot(0, SettingsWindow::PageBehavior, L"settings_behavior", true);
-    shot(0, SettingsWindow::PageBehavior, L"settings_behavior_top", false);
-    shot(0, SettingsWindow::PageBehavior, L"settings_behavior_2", false, 2);
+    shot(0, SettingsWindow::PageBehavior, L"settings_behavior", false);
+    shot(0, SettingsWindow::PageBehavior, L"settings_behavior_bottom", true);
+    shot(0, SettingsWindow::PageDesktop, L"settings_desktop", false);
+    shot(0, SettingsWindow::PageDesktop, L"settings_desktop_bottom", true);
+    shot(0, SettingsWindow::PageHide, L"settings_hide", false);
+    shot(1, SettingsWindow::PageTabs, L"settings_tabs", false);
+    shot(1, SettingsWindow::PageTabs, L"settings_tabs_bottom", true);
+    {   // hints: an (i) after some options' names, explained when pointed at (a tooltip tool for each)
+        HWND win = FindWindowW(L"DeskFrames.Settings", nullptr);
+        int tools = 0;
+        for (HWND w = FindWindowExW(nullptr, nullptr, TOOLTIPS_CLASSW, nullptr); w; w = FindWindowExW(nullptr, w, TOOLTIPS_CLASSW, nullptr))
+            if (win && GetWindow(w, GW_OWNER) == win) tools += (int)SendMessageW(w, TTM_GETTOOLCOUNT, 0, 0);
+        Check(tools >= 6, L"the settings pages have hints (the Tabs page: %d)", tools);
+        const int pages = SettingsWindow::PageCount;
+        Check(pages == 11 && SettingsWindow::PageTabs < SettingsWindow::PageFolder && SettingsWindow::PageDesktop > SettingsWindow::PageBehavior,
+              L"the pages: the frame pages (with Tabs), then Behavior, Desktop, Quick-hide & Peek, Layouts, About");
+    }
     shot(0, SettingsWindow::PageLayouts, L"settings_layouts", false);
     shot(3, SettingsWindow::PageFolder, L"settings_rules", true);
     shot(3, SettingsWindow::PageFolder, L"settings_rules_top", false);

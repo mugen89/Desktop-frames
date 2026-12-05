@@ -11,7 +11,7 @@ Windows 10 or 11, 64-bit; no administrator rights needed.
   Double-click an empty spot inside a frame to open its folder in Explorer.
 - **Desktop item frames** – drag icons from the desktop into a frame and they live there; drag them back
   out (or right-click → *Put back on the desktop*) to return them. Where their files are kept is one switch
-  (*Settings → Desktop & behavior → Keep their files*, see [below](#where-desktop-item-frames-keep-their-files)):
+  (*Settings → Desktop → Keep their files*, see [below](#where-desktop-item-frames-keep-their-files)):
   - **In the frame's own folder** (the default for new installs) – a dropped icon's file really moves into the
     frame's folder (`C:\Users\<you>\DeskFrames\<frame name>`), so nothing has to be hidden on the desktop and
     nothing ever flashes. This PC, the Recycle Bin and other system icons stay where they are: the frame gets a
@@ -31,7 +31,8 @@ Windows 10 or 11, 64-bit; no administrator rights needed.
   tabs of one frame, shown like a browser's – a strip of tabs under the title bar, and the title bar shows the
   tab you see. Folder frames and desktop item frames can be mixed. Click a tab (or turn the mouse wheel over the
   tabs, or `Ctrl+Tab`) to switch; drag a tab along the strip to move it, or out of the frame to make it a frame of
-  its own again; **+** adds a tab.
+  its own again; **+** adds a tab. *Settings → Tabs*: rounded, square (hard edges) or flat tabs, one width or each
+  as wide as its name, an accent line, icons / **+** / **×** / lines on or off – and the merging options.
 - **Sorting rules** – like Fences' rules: give a desktop item frame patterns such as `*.pdf; Invoice*` (or pick
   a group: documents, images, installers, shortcuts, folders …) and new desktop items that match go into it by
   themselves. Exceptions start with `!` (`*.pdf; !draft*`), you choose which frame's rules come first, and while
@@ -90,7 +91,7 @@ Windows 10 or 11, 64-bit; no administrator rights needed.
   alignment and colors; label font, size, color, shadow and lines per name; compact / normal / wide spacing.
 - **Keeps desktop icons visible** – like Stardock Fences, desktop icons that end up under a frame are
   moved to the nearest free spot (never under another frame or another desktop widget).
-  The layout from before DeskFrames first moved anything is kept, and *Desktop & behavior →
+  The layout from before DeskFrames first moved anything is kept, and *Settings → Desktop →
   Desktop icon layout* can save and restore positions at any time.
 - **Collapse** – double-click the title bar (or use the chevron) to roll a frame up; collapsed frames
   peek open while you hover over them.
@@ -171,36 +172,37 @@ Installed copies see the new release on their next check. Drafts and pre-release
 
 | Action | How |
 | --- | --- |
-| New frame | right-drag on empty desktop (the new frame asks what to show – or a menu does: *Settings → Desktop & behavior → Choose what a drawn frame shows from a menu*), or tray icon → *New frame…* |
+| New frame | right-drag on empty desktop (the new frame asks what to show – or a menu does: *Settings → Desktop → Choose what a drawn frame shows from a menu*), or tray icon → *New frame…* |
 | New desktop item frame | right-drag on empty desktop → *Desktop icons*, or tray icon / frame menu → *New desktop items frame* |
 | Put icons into a desktop item frame | drag them from the desktop onto the frame (several at once work too) – or draw a new frame around them. Own folder: the files move into the frame's folder (system icons get a shortcut) |
 | Take icons out again | drag them onto an empty spot of the desktop, or right-click → *Put back on the desktop* (frame menu: *Put all icons back on the desktop* / *Put everything back on the desktop*). Own folder: the files move back to the desktop |
 | Arrange icons in a desktop item frame | drag them inside the frame (*Sort by → Manual*) |
-| Where desktop item frames keep their files | *Settings → Desktop & behavior → Keep their files*: *In the frame's own folder* or *On the desktop* (converts every desktop item frame; it asks first) |
-| Open a frame's folder in Explorer | double-click an empty spot inside the frame (or frame menu → *Open in Explorer*); turn it off in *Settings → Desktop & behavior → Frames* |
-| Make tabs | drag a frame by its title bar onto another frame and drop it |
+| Where desktop item frames keep their files | *Settings → Desktop → Keep their files*: *In the frame's own folder* or *On the desktop* (converts every desktop item frame; it asks first) |
+| Open a frame's folder in Explorer | double-click an empty spot inside the frame (or frame menu → *Open in Explorer*); turn it off in *Settings → Behavior → Frames* |
+| Make tabs | drag a frame by its title bar onto another frame and drop it (*Settings → Tabs* can turn that off) |
+| Tab look | *Settings → Tabs*: shape (rounded, square, flat), width, accent line, icons / **+** / **×** / lines between tabs |
 | Switch tabs | click a tab in the strip under the title bar, mouse wheel over the tabs or the title bar, `Ctrl+Tab` / `Ctrl+Shift+Tab`; with more tabs than fit, **⌄** at the end of the strip lists them all |
 | Reorder / pull out a tab | drag the tab along the strip / out of the frame; or right-click the tab → *Move tab left / right*, *Move tab to its own frame* |
 | Move a frame with tabs | drag its title bar (or the free part of the tab strip) |
 | New tab | **+** after the tabs, or frame menu → *New tab* (it asks for a folder or desktop icons, like a new frame) |
 | Remove a tab | point at the tab and click its **×**, or right-click the tab → *Remove tab* (both ask first); the title bar's **×** asks whether to remove the tab or the whole frame |
 | Sort new desktop items into a frame | *Settings → Folder* (desktop item frame) → *Sorting rules*; *Sort now* for the icons already there (also tray → *Desktop icons*) |
-| Find an item by typing | click into the frame and type the start of its name; *Settings → Desktop & behavior → Typing in a frame* makes typing filter instead (`Backspace`, `Esc`) |
+| Find an item by typing | click into the frame and type the start of its name; *Settings → Behavior → Typing in a frame* makes typing filter instead (`Backspace`, `Esc`) |
 | Show only some items | *Settings → Folder → Filters* (show only, hide, not changed for, smaller than, folders) |
 | Several folders in one frame | frame menu → *Show another folder here too…*, the frame panel (gear) → *Add a folder…*, or *Settings → Folder*; turn one off and on: the panel's switches or frame menu → *Folders in this frame*; take it out: *Remove* |
 | One frame's quick settings | the gear in its title bar: its folders, layout and sort (*Title and look…* / *All settings…* open the settings window) |
 | Write a note on a frame | point at a frame and click the note button at the left of its title bar (or frame menu → *Add a note to this frame…*); type – it is saved as you go; `Esc`, `Ctrl+Enter` or a click elsewhere closes the card |
-| Read a frame's note | point at its note button (a small sticky note in the title bar); turn that off in *Settings → Desktop & behavior → Frame notes* to open it with a click |
-| Read all notes | `Ctrl+Alt+N` (change it in *Settings → Desktop & behavior*): every frame's note, over your windows; again, `Esc` or a click elsewhere hides them |
+| Read a frame's note | point at its note button (a small sticky note in the title bar); turn that off in *Settings → Behavior → Frame notes* to open it with a click |
+| Read all notes | `Ctrl+Alt+N` (change it in *Settings → Behavior*): every frame's note, over your windows; again, `Esc` or a click elsewhere hides them |
 | Group items by folder | the gear → *Group by folder*, or frame menu → *Folders in this frame* → *Group by folder* |
 | Fades, glow, glass, backgrounds, icon tint | *Settings → Effects* |
 | Smart frame | a new frame's **…** button, tray icon or frame menu → *New smart frame*, or *Settings → Folder → New frame* |
-| Label or note on an icon | right-click it → *Label* / *Add a note…* (turn off in *Settings → Desktop & behavior*) |
+| Label or note on an icon | right-click it → *Label* / *Add a note…* (turn off in *Settings → Behavior*) |
 | Move desktop icons into a frame from Explorer's menu | right-click them on the desktop → *Move to frame* |
 | Undo removing a frame | click the notification, or tray icon → *Undo: remove …* (for 10 minutes) |
-| Clean up the desktop | tray icon → *Desktop icons* → *Clean up old files…*, or *Settings → Desktop & behavior → Clean-up suggestions* |
+| Clean up the desktop | tray icon → *Desktop icons* → *Clean up old files…*, or *Settings → Desktop → Clean-up suggestions* |
 | Hide / show all frames | double-click an empty spot of the desktop (quick-hide), tray → *Hide all frames*, or a shortcut |
-| Frames above all windows | *Peek*: `Ctrl+Alt+Space` (change it in *Settings → Desktop & behavior*), or tray → *Peek*; `Esc` ends it |
+| Frames above all windows | *Peek*: `Ctrl+Alt+Space` (change it in *Settings → Quick-hide & Peek*), or tray → *Peek*; `Esc` ends it |
 | Save / restore an arrangement | *Settings → Layouts*, or tray → *Layouts* |
 | Desktop icons missing | tray → *Desktop icons* → *Bring back missing desktop icons* (or `F5` on the desktop) |
 | Rename a frame | `F2` with nothing selected, or frame menu → *Rename frame…* |
@@ -215,21 +217,22 @@ Installed copies see the new release on their next check. Drafts and pre-release
 | Select | click, `Ctrl`/`Shift`+click, drag a rectangle, `Ctrl+A`, arrow keys |
 | File operations | `Enter`, `F2`, `Delete` (`Shift+Delete` permanently), `Ctrl+C/X/V`, `Alt+Enter`, `F5` |
 
-The settings window has a page per topic. **Appearance**, **Title bar**, **Icons & text**, **Effects** and
-**Folder** apply to the frame picked at the top (or to *All frames* at once); every change shows live (the motion
-options on the Effects page are for all frames).
-For a desktop item frame the **Folder** page shows how many icons it holds (or its folder) and can put them all
-back, its filters, and more folders for a folder frame. **Desktop & behavior** holds the global options: lock,
-snapping, hover-to-expand, double-click to open a frame's folder, typing in a frame, labels and notes, frame notes
-(pointing shows them, their shortcut), Undo, the
-right-drag gesture (and whether a menu asks what a drawn frame shows), keeping icons out from under frames, *Move to frame* in Explorer's menu, icon layout backup,
-where desktop item frames keep their files (and whether the Explorer add-in is working), clean-up suggestions,
-quick-hide and Peek (with their shortcuts) and start with Windows. **Layouts** saves and restores arrangements and turns per-monitor-setup places on or off.
-**About** shows the version, the project page, the settings file and **Updates**.
+The settings window has a page per topic, in two groups. **Frames** – **Appearance**, **Title bar**, **Tabs**,
+**Icons & text**, **Effects** and **Folder** – apply to the frame picked at the top (or to *All frames* at once);
+every change shows live (the motion options on the Effects page and the merging options on the Tabs page are for
+all frames). For a desktop item frame the **Folder** page shows how many icons it holds (or its folder) and can put
+them all back, its filters, and more folders for a folder frame. **DeskFrames** – the options for everything:
+**Behavior** (lock, snapping, hover-to-expand, double-click to open a frame's folder, typing in a frame, labels and
+notes, Undo, frame notes – pointing shows them, their shortcut – and starting with Windows), **Desktop** (the
+right-drag gesture and whether a menu asks what a drawn frame shows, keeping icons out from under frames, *Move to
+frame* in Explorer's menu, icon layout backup, where desktop item frames keep their files and whether the Explorer
+add-in is working, clean-up suggestions), **Quick-hide & Peek** (with their shortcuts), **Layouts** (saves and
+restores arrangements, per-monitor-setup places) and **About** (the version, the project page, the settings file and
+**Updates**). Options that need more words have an **ⓘ** after their name: point at it for an explanation.
 The notification-area (tray) icon has the most used global options and *Exit*.
 
 > If Stardock Fences is still running, both programs react to right-drags and to double-clicks on the desktop
-> (drawing, quick-hide). Turn off one of them (DeskFrames: *Settings → Desktop & behavior*). Don't pull icons
+> (drawing, quick-hide). Turn off one of them (DeskFrames: *Settings → Desktop* and *Quick-hide & Peek*). Don't pull icons
 > that sit inside a Stardock fence into a desktop item frame: Fences keeps moving its icons back.
 
 ### Sorting rules
@@ -295,14 +298,14 @@ A frame can have a note – a few lines of text. A frame with a note shows a sma
 title bar; on any frame, a note button with a plus appears there while the mouse is over the frame.
 
 - **Reading**: point at the button and the note opens in a card under it, like a sticky note; it goes when the mouse
-  leaves the button and the card. (*Settings → Desktop & behavior → Frame notes* can turn this off: then a click
+  leaves the button and the card. (*Settings → Behavior → Frame notes* can turn this off: then a click
   opens it.)
 - **Writing**: click the button (or the card, or frame menu → *Add a note to this frame… / Edit the frame's
   note…*). The card takes the keyboard; `Enter` starts a new line and what you type is saved as you go. `Esc`,
   `Ctrl+Enter` or a click elsewhere closes it. Its footer has seven colors (the Windows Sticky Notes colors), a
   **pin** – the note then also shows under the title bar, all the time – and **Delete** (`Ctrl+Z` brings the text
   back while the card is open). An empty note is no note.
-- **All notes**: the notes shortcut (`Ctrl+Alt+N` by default, *Settings → Desktop & behavior → Frame notes*)
+- **All notes**: the notes shortcut (`Ctrl+Alt+N` by default, *Settings → Behavior → Frame notes*)
   shows the notes of all frames at once, over your windows (like Peek); press it again, press `Esc` or click
   elsewhere to hide them.
 - The note is also on *Settings → Folder → Note*, with its color and the pin.
@@ -380,10 +383,16 @@ keep their contents loaded, so switching is instant.
   opens.
 - Removing the tab you see shows the one you saw before it. A frame left with one tab is a plain frame again.
 - Desktop icons in tabs you don't see stay hidden from the desktop, like the ones in the tab you see.
+- **Settings → Tabs** – *Making tabs* (for all frames): dropping a frame onto another one makes tabs (off: frames
+  are only moved), the mouse wheel switches tabs, holding a dragged item over a tab opens it. *Look* (per frame,
+  shared by its tabs): **Shape** – *Rounded* (like a browser), *Square* (hard edges) or *Flat* (a line under the tab
+  you see); **Width** – *Same for all* or *Fits the name*; an **accent line** on the tab you see (the Windows accent
+  color or your own); *Show on the tabs*: icons, **+**, the **×**, lines between tabs. *This frame's tabs*: the
+  picked frame's tabs with *Move left* / *Move right* / *Separate*, and *New tab*.
 
 ### Where desktop item frames keep their files
 
-*Settings → Desktop & behavior → Keep their files* is one switch for all desktop item frames. Changing it asks
+*Settings → Desktop → Keep their files* is one switch for all desktop item frames. Changing it asks
 first and then converts every desktop item frame: its files move into a folder of its own, or back onto the
 desktop – in the order the frame shows them. New installs keep them in the frame's own folder; after an update
 from 1.4, frames keep their files on the desktop until you switch (a note says so once).
@@ -434,7 +443,7 @@ being selected or focused (`Ctrl+A`, arrow keys, typing a name – so `Delete` n
 DeskFrames goes away, it lets go of the desktop within two seconds and refreshes it, so every icon comes back.
 
 If it cannot start (another Explorer version, security software), DeskFrames parks icons as before and *Settings
-→ Desktop & behavior* says so. `[General] ExplorerAddin=0` in `config.ini` turns it off completely;
+→ Desktop* says so. `[General] ExplorerAddin=0` in `config.ini` turns it off completely;
 `ExplorerAddinLog=1` makes it write `%TEMP%\DeskFramesExplorer.log` (what Explorer does with the desktop icons).
 On ARM64 Windows it cannot load into Explorer: parking is used there.
 
@@ -506,7 +515,7 @@ instead of `main.cpp`) in `build\test`; each needs an empty work folder:
   frames keep their files), `StoreTipShown`, `TypeInFrames` (`jump` or `filter`), `LabelsAndNotes`, `UndoRemove`,
   `CleanupSuggestions`, `CleanupDays`, `CleanupFrame`, `CleanupNotified`, `MoveToMenu`, `AnimateFade`, `AnimateRoll`,
   `AnimationSpeed` (`fast`, `normal`, `slow`), `NoteOnHover`, `NotesHotkey` (e.g. `Ctrl+Alt+N`, empty = none), `DrawToCreate`,
-  `DrawMenu` (a drawn frame asks with a menu), and – only when set –
+  `DrawMenu` (a drawn frame asks with a menu), `MergeTabs`, `WheelSwitchesTabs`, `DragOpensTab`, and – only when set –
   `ExplorerAddin=0` and `ExplorerAddinLog=1`. A frame's more folders are `AlsoFolder=` lines, its filters
   `ShowOnly=`, `Hide=`, `HideOlderThan=<days>`, `MinSize=<MB>`, `FilesOnly=1`, its rule order `RuleOrder=<n>`,
   folder sizes `FolderSizes=1`, folders turned off `FolderOff=` lines, `GroupByFolder=1`. Title options: `TitleIcon=`
@@ -514,7 +523,9 @@ instead of `main.cpp`) in `build\test`; each needs an empty work folder:
   (slim / tall); the frame's note `Note=` (one line: `\n` for a line break, `\\` for a backslash), `NoteColor=1..6`,
   `NotePinned=1`. Effects: `FadeWhenIdle=1`, `IdleOpacity=<10-90>`, `Glow=1`, `GlowColor=#RRGGBB` (none = the Windows
   accent color), `Glass=1`, `Background=gradient|picture`, `GradientColor=#RRGGBB` (none = a darker shade),
-  `Picture=<file>`, `IconTint=1`, `TintColor=#RRGGBB`, `TintStrength=<10-100>`.
+  `Picture=<file>`, `IconTint=1`, `TintColor=#RRGGBB`, `TintStrength=<10-100>`. Tabs: `TabShape=square|flat`,
+  `TabWidth=fit`, `TabAccent=1`, `TabAccentColor=#RRGGBB` (none = the Windows accent color), `TabIcons=0`, `TabAdd=0`,
+  `TabClose=0`, `TabLines=0`.
   `[Labels]` has one `Item=<color 0-7>|<path>|<note>` line per labeled item.
 - Same folder: `layouts\` (saved layouts: `<name>.layout.ini` + `<name>.icons.txt`, and
   `monitors-<id>.ini` with the frame places per monitor setup), `parked-icons.txt` (the desktop icons DeskFrames

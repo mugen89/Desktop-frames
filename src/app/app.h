@@ -100,7 +100,7 @@ public:
     std::wstring UndoRemoveText() const;             // "frame “Work”" ("" = nothing to undo)
     bool UndoRemove();                               // false = nothing to undo
 
-    // Clean-up suggestions (Settings → Desktop & behavior): files on the desktop that nobody opened or changed for
+    // Clean-up suggestions (Settings → Desktop): files on the desktop that nobody opened or changed for
     // a while (not shortcuts, not folders) go into a frame - "Old files" unless another one is chosen.
     std::vector<std::wstring> OldDesktopFiles(int days) const;
     void SuggestCleanup();                           // (about daily) a notification when there are enough of them
@@ -108,7 +108,7 @@ public:
     int CleanUpNow(const std::vector<std::wstring>& paths);   // into the clean-up frame; returns how many
     Frame* CleanupTarget(bool create);               // that frame (made when `create` and there is none)
 
-    // "Move to frame" in the desktop's right-click menu (Settings → Desktop & behavior; movemenu.h)
+    // "Move to frame" in the desktop's right-click menu (Settings → Desktop; movemenu.h)
     void SetMoveToMenu(bool on);
     void UpdateMoveToMenu();                         // registered (or not) as the setting says
     bool MoveToFrame(int frameId, const std::vector<std::wstring>& paths);   // the menu was used
@@ -199,7 +199,7 @@ public:
     static std::wstring IconLayoutFile();
 
     // Desktop item frames.
-    // Where a new desktop item frame keeps its files (Settings → Desktop & behavior); one that keeps them in a
+    // Where a new desktop item frame keeps its files (Settings → Desktop); one that keeps them in a
     // folder of its own gets that folder now.
     void PrepareDesktopFrame(FrameSettings& s);
     // Desktop store: an item (parsing name) belongs to at most one frame.
@@ -222,7 +222,7 @@ public:
     void NoteReturnedToDesktop(const std::vector<std::wstring>& fileNames);
     // System icons DeskFrames hid that no DeskFrames link stands for any more are shown again; the held icons follow.
     void ReconcileLinks();
-    // Settings → Desktop & behavior: where desktop item frames keep their files. Every desktop item frame is converted
+    // Settings → Desktop: where desktop item frames keep their files. Every desktop item frame is converted
     // (asks first, owned by `owner`): its files move into a folder of its own, or back onto the desktop, where they
     // stay hidden while the frame holds them. False when the user said no.
     bool SetDesktopStore(DesktopStore to, HWND owner);

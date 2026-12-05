@@ -853,3 +853,61 @@ Not verified / notes:
 - No real mouse: the strip's hover, drags and the menus' look on screen are covered by messages and pictures. The
   desktop and icons phases were not run (desktop code unchanged; the drawn-frame menu test reads icon positions only,
   and the drawn rectangle shows on the screen for a moment).
+
+Published on the user's request ("commit and publish"): committed as `78b1254` on `round12`, fast-forwarded into
+`main`, pushed and released as **v1.9.0** with `tools\release.ps1` and hand-written notes (`DeskFramesSetup.exe`
+2,110,464 bytes, SHA-256 `048a5df2…`, the same as the local build). `update_test online` 25/25 against the release.
+
+### User testing notes (round 13 input)
+
+- "This is good": more customization - "I like hard edges on my tabs".
+- Theme the settings by tabs (pages) and polish them; hints on some options.
+- A merge tab in the settings with everything about merging frames.
+- Asked: besides the shape (rounded / square / flat), the Tabs page gets *Width*, *Accent line* and *Parts on/off*
+  (not "switch by pointing"); the settings are *split by topic* (Behavior, Desktop, Quick-hide & Peek; a grouped
+  sidebar).
+
+## Session 10 – 2026-12-05 (home, round 13)
+
+### Round 13 – tab looks, a Tabs page with the merging options, the settings by topic with hints (version 1.10.0)
+
+**Tab looks** (per frame, shared by its tabs - `CopyLook`; `TabShape=square|flat`, `TabWidth=fit`, `TabAccent=1`,
+`TabAccentColor=` (none = the Windows accent color), `TabIcons=0`, `TabAdd=0`, `TabClose=0`, `TabLines=0`):
+- *Shape*: rounded (as in 1.9: rounded top, feet into the body), **square** (the same cut-out, no rounding - hard
+  edges; hover shapes square too) or **flat** (no cut-out: the whole strip in the title bar's color, the tab you see
+  marked by a line under it, in the accent or the title text's color).
+- *Width*: the same for all (what the longest name needs, 96-180 px) or each as wide as its name (56-180 px; when
+  they don't fit, the narrow ones keep their width and the rest share the room). Overflow (⌄) as before.
+- *Accent line* on the tab you see, along its top edge (the tab's rounded shape drawn into a 2 px clip, so it follows
+  the corners); flat tabs: the line under it.
+- *Parts*: icons (also left out of the width), "+", the x (`TabCloseFits` false), lines between tabs.
+
+**The merging options** (all frames; `MergeTabs`, `WheelSwitchesTabs`, `DragOpensTab`): `App::MergeTargetAt` finds
+nothing with merging off (a frame dropped onto another is only moved); the wheel over the tabs / title bar can be
+left to scrolling; holding a drag over a tab (`FrameDropTarget::SpringLoad`) can be turned off - a drop on a tab
+still goes into it.
+
+**The settings window**: pages `Appearance, Title bar, Tabs, Icons & text, Effects, Folder` (the frame pages: a frame
+or *All frames* at the top) and `Behavior, Desktop, Quick-hide & Peek, Layouts, About` (*Desktop & behavior* split:
+Behavior = frames, frame notes, startup; Desktop = drawing frames, desktop icons, desktop item frames, clean-up;
+Quick-hide & Peek). The sidebar has a small heading above each group ("Frames", "DeskFrames"; min. window height
+620). **Tabs page**: *Making tabs · all frames* (the three options), *Look* (shape, width, accent line + its color),
+*Show on the tabs* (icons, +, x, lines), *This frame's tabs* - per tab *Move left / Move right / Separate*
+(`App::MoveTab`, `App::DetachTab`) and *New tab* (`App::NewTab`); "Choose a frame" for *All frames*, "no tabs yet" +
+*New tab* for a frame without tabs; rebuilt when its tabs change (`TabsKey`). **Hints**: `Row::hint` - an (i)
+(Segoe MDL2 0xE946, small, dim) right after the option's name, which gives up the room for it; a tooltip
+(`TTF_SUBCLASS` tools on the page, rectangles following the scrolling, text by `TTN_GETDISPINFO`, 380 px wide,
+30 s) explains it. 51 hints on every page (what an option really does, where the related settings are). The
+About page's tips were out of date (Shift+drag tabs, files staying on the desktop) - rewritten. Texts that named
+*Desktop & behavior* (a tray tip, the clean-up dialog's footer) name the new pages.
+
+Verified: `tabs_test tabs` 69/69 (new: the rounded tab's corner in the strip's color and its inside the body's; the
+square tab's corner the body's; the accent line's color; flat tabs - no cut-out, the line under; same widths vs
+names' widths; icons / + / x off; the tabs share it; merging off - dropped frames only move; the wheel off; the keys
+saved and read back; the Tabs page: 9 hints, *Move right* reorders, *Separate* detaches; pictures
+`12_tab_rounded` … `16_tab_fit`); `features_test safe` 241/241 (new: pictures of the Behavior, Desktop, Quick-hide &
+Peek and Tabs pages, hints on the page, the page order); `update_test local` 48/48.
+
+Not verified / notes:
+- The hints' tooltips appearing under the real mouse were not seen (their tools are there, with the right count).
+- 1.10.0 compares as newer than 1.9.0 (numbers per part); the updater was not run online yet (it is after publishing).

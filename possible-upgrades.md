@@ -1,6 +1,6 @@
 # DeskFrames – possible upgrades (after 1.5.0)
 
-A long list of what could come next, to review and pick from. Rounds 9-12 built the ones marked *done*. Every item has an ID: put an `x` in the *Pick*
+A long list of what could come next, to review and pick from. Rounds 9-13 built the ones marked *done*. Every item has an ID: put an `x` in the *Pick*
 column, or reply with the IDs you want (for example "A2, B1, G1").
 
 - **Effort:** **S** about an evening · **M** about one round · **L** several rounds
@@ -100,7 +100,7 @@ Later: B4 desktop pages, K1 workspaces, H2 + H3 code signing and winget (mostly 
 
 | Pick | ID | Upgrade | What it brings | Effort | Value | Fences |
 | --- | --- | --- | --- | --- | --- | --- |
-| part (round 12) | E1 | Tab styles | Flat, segmented, rounded or menu-only tab bars (round 12: browser-like tabs in a strip under the title bar, which shows the tab you see). | S | ★ | ✓ |
+| done (round 13) | E1 | Tab styles | Flat, segmented, rounded or menu-only tab bars (round 12: browser-like tabs in a strip under the title bar; round 13: rounded / square / flat, width, accent line, parts on or off). | S | ★ | ✓ |
 | | E2 | Color per tab | Each tab has its own accent color. | S | ★ | |
 | | E3 | Drop at a position | A frame dropped onto the tab strip lands where it is dropped, not as the last tab. | S | ★ | |
 | done (round 12) | E4 | Overflow menu | A ⌄ menu lists every tab when they no longer fit in the strip. | S | ★ | |

@@ -1,6 +1,6 @@
 // "Move to frame" in the desktop's right-click menu: a classic context menu handler (IShellExtInit + IContextMenu) in
 // DeskFramesExplorer.dll (src\addin\menu.cpp). DeskFrames registers it for the current user only (HKCU\Software\
-// Classes, Settings → Desktop & behavior); Explorer loads it when it shows a menu for files or folders. It adds its
+// Classes, Settings → Desktop); Explorer loads it when it shows a menu for files or folders. It adds its
 // submenu only for items on the desktop, and only while DeskFrames runs; a pick is sent to DeskFrames (WM_COPYDATA to
 // its controller window), which moves the items into that frame. DeskFrames, the add-in and the setup include this.
 #pragma once

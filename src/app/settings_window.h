@@ -4,7 +4,9 @@
 
 class SettingsWindow {
 public:
-    enum Page : int { PageAppearance = 0, PageTitle, PageIcons, PageEffects, PageFolder, PageBehavior, PageLayouts, PageAbout, PageCount };
+    // The frame pages (a frame - or all frames - picked at the top), then the pages for all of DeskFrames.
+    enum Page : int { PageAppearance = 0, PageTitle, PageTabs, PageIcons, PageEffects, PageFolder,
+                      PageBehavior, PageDesktop, PageHide, PageLayouts, PageAbout, PageCount };
 
     static void Show(int frameId, int page = -1);   // frameId 0 = all frames; page -1 = keep the current page
     // One frame's quick settings in a small panel (the title bar's gear): its folders, layout and sort, and buttons to

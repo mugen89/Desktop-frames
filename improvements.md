@@ -5,6 +5,16 @@
 
 Effort is a rough guess: **S** = an evening, **M** = a round, **L** = several rounds.
 
+## Done in round 13
+
+- **Tab looks** (*Settings → Tabs*): rounded, square (hard edges) or flat tabs; one width or each as wide as its
+  name; an accent line on the tab you see; icons, **+**, **×** and lines between tabs on or off.
+- **Merging options**: making tabs by dropping a frame onto another, the wheel over the tabs and opening a tab by
+  holding a drag over it can each be turned off; the picked frame's tabs can be moved, separated and added there.
+- **The settings by topic**: *Desktop & behavior* became **Behavior**, **Desktop** and **Quick-hide & Peek**; a new
+  **Tabs** page; the sidebar grouped into the frame pages and the pages for all of DeskFrames; **hints** – an ⓘ
+  after options that need more words, explained when pointed at.
+
 ## Done in round 12
 
 - **Tabs like a browser's**: a strip of tabs under the title bar (the tab you see joined to the contents), the title

@@ -90,6 +90,17 @@ struct FrameSettings {
     COLORREF tintColor = RGB(110, 180, 255);
     int tintStrength = 100;              // 10..100 %
 
+    // Tabs (Settings → Tabs): how the strip of tabs looks - shared by the tabs of a frame, like the rest of its look
+    int tabShape = 0;                    // 0 rounded (like a browser's), 1 square (hard edges), 2 flat (a line under the tab you see)
+    int tabWidth = 0;                    // 0 all tabs one width, 1 each as wide as its name
+    bool tabAccent = false;              // a colored line on the tab you see
+    bool tabAccentAuto = true;           // ... in the Windows accent color (else tabAccentColor)
+    COLORREF tabAccentColor = RGB(0, 120, 215);
+    bool tabIcons = true;                // the tabs' icons (the folder's icon or the title's emoji)
+    bool tabAdd = true;                  // "+" after the tabs: a new tab
+    bool tabClose = true;                // the x on the tab under the mouse
+    bool tabLines = true;                // thin lines between the tabs
+
     // Icons & labels
     ViewMode view = ViewMode::Large;
     int iconSize = 0;                    // icon views: size in DIP (16..256), 0 = default for the view
@@ -182,11 +193,11 @@ struct GlobalSettings {
     bool typeToFilter = false;
 
     // Desktop item frames
-    // Where they keep their files (Settings → Desktop & behavior). New installs: in folders of their own; a
+    // Where they keep their files (Settings → Desktop). New installs: in folders of their own; a
     // config from before 1.5.0 that has desktop item frames: on the desktop, as before (no files move unasked).
     DesktopStore desktopStore = DesktopStore::Folder;
     bool storeTipShown = false;         // the "files can now be kept in a folder" note after an update was shown
-    bool labels = true;                 // labels and notes on icons (Settings → Desktop & behavior)
+    bool labels = true;                 // labels and notes on icons (Settings → Behavior)
     bool undoRemove = true;             // after removing a frame: "Undo" in a notification and the tray menu
     // Clean-up suggestions: files lying on the desktop that nobody opened or changed for a while go into a frame.
     bool cleanup = true;
@@ -199,6 +210,10 @@ struct GlobalSettings {
     bool animFade = true;               // frames fade in and out (shown, hidden, quick-hide, switching tabs)
     bool animRoll = true;               // rolling a frame up or opening it slides (also the hover peek)
     int animSpeed = 1;                  // 0 fast, 1 normal, 2 slow
+    // Tabs (Settings → Tabs; all frames)
+    bool mergeOnDrop = true;            // a frame dropped onto another one becomes a tab there
+    bool wheelTabs = true;              // the mouse wheel over the tabs (or a tabbed frame's title bar) switches tabs
+    bool dragOpensTab = true;           // something dragged and held over a tab opens that tab
     // Frame notes
     bool noteHover = true;              // pointing at a frame's note button shows its note
     std::wstring notesKey = L"Ctrl+Alt+N";   // shows the notes of all frames (over the windows); "" = none

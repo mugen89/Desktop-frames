@@ -1,5 +1,5 @@
 // A frame's note, shown like a sticky note in a card under the note button at the left of its title bar: while the
-// button is pointed at (Settings → Desktop & behavior → Frame notes), or - after a click - to write in. What is typed
+// button is pointed at (Settings → Behavior → Frame notes), or - after a click - to write in. What is typed
 // is saved as you type; Esc, Ctrl+Enter or a click elsewhere closes the card. Its footer has the note's color, a pin
 // (the note also shows under the title bar) and Delete. The notes shortcut shows the cards of all frames (App).
 #pragma once
