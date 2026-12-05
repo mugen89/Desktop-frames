@@ -54,6 +54,9 @@ public:
     // A fine, fixed grain (glass): every pixel of the area a little lighter or darker (by up to `amount`/255);
     // the alpha stays as it is, so nothing shows where nothing was drawn.
     void Grain(const RECT& area, int amount);
+    // The pixels of `area` replaced by `c` (not drawn over them) - except where keep(x, y) (0..255) keeps what is
+    // there, in part at the edges: a shape cut out of a band (the tab you see in the strip of tabs).
+    void ReplaceFill(const RECT& area, uint32_t c, const std::function<int(int x, int y)>& keep);
     Image Snapshot() const;             // copy of the current pixels
 
 private:

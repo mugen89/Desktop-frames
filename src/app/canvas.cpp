@@ -281,6 +281,22 @@ void Canvas::Grain(const RECT& area, int amount) {
     }
 }
 
+void Canvas::ReplaceFill(const RECT& area, uint32_t c, const std::function<int(int x, int y)>& keep) {
+    const int x0 = std::max((int)area.left, (int)m_clip.left), y0 = std::max((int)area.top, (int)m_clip.top);
+    const int x1 = std::min((int)area.right, (int)m_clip.right), y1 = std::min((int)area.bottom, (int)m_clip.bottom);
+    for (int y = y0; y < y1; ++y) {
+        uint32_t* row = m_px + (size_t)y * m_capW;
+        for (int x = x0; x < x1; ++x) {
+            const int k = keep ? std::min(255, std::max(0, keep(x, y))) : 0;
+            if (k >= 255) continue;
+            if (k <= 0) { row[x] = c; continue; }
+            const uint32_t p = row[x];   // (premultiplied: the channels mix like the coverage)
+            auto mix = [&](int s) { return (uint32_t)((((c >> s) & 255) * (255 - k) + ((p >> s) & 255) * k + 127) / 255); };
+            row[x] = (mix(24) << 24) | (mix(16) << 16) | (mix(8) << 8) | mix(0);
+        }
+    }
+}
+
 Image Canvas::Snapshot() const {
     Image img;
     if (!m_px || m_w <= 0 || m_h <= 0) return img;

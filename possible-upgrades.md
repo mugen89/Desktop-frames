@@ -1,6 +1,6 @@
 # DeskFrames – possible upgrades (after 1.5.0)
 
-A long list of what could come next, to review and pick from. Rounds 9-11 built the ones marked *done*. Every item has an ID: put an `x` in the *Pick*
+A long list of what could come next, to review and pick from. Rounds 9-12 built the ones marked *done*. Every item has an ID: put an `x` in the *Pick*
 column, or reply with the IDs you want (for example "A2, B1, G1").
 
 - **Effort:** **S** about an evening · **M** about one round · **L** several rounds
@@ -51,7 +51,7 @@ Later: B4 desktop pages, K1 workspaces, H2 + H3 code signing and winget (mostly 
 | | A11 | Add-in status in the settings, live | Attached / not available / turned off as it changes, the reason, and a *Try again* button. | S | ★ | |
 | | A12 | Choose where the frames' folders are | Another drive, or a place outside OneDrive (today: next to the Desktop folder). | S | ★ | |
 | | A13 | Copy into a frame with Ctrl | `Ctrl`+drag from the desktop copies the file into the frame's folder instead of moving it. | S | ★ | |
-| | A14 | Live Recycle Bin link | The Recycle Bin's link in a frame shows empty / full as it changes. | S | ★ | |
+| done (round 12) | A14 | Live Recycle Bin link | The Recycle Bin's link in a frame shows empty / full as it changes. | S | ★ | |
 | | A15 | Add-in on ARM64 | An ARM64 build of the add-in (together with J5, the ARM64 build of DeskFrames) for Windows on ARM laptops; parking is used there today. | S–M | ★ | |
 
 ## B. Catching up with Stardock Fences
@@ -100,11 +100,11 @@ Later: B4 desktop pages, K1 workspaces, H2 + H3 code signing and winget (mostly 
 
 | Pick | ID | Upgrade | What it brings | Effort | Value | Fences |
 | --- | --- | --- | --- | --- | --- | --- |
-| | E1 | Tab styles | Flat, segmented, rounded or menu-only tab bars (DeskFrames has one style). | S | ★ | ✓ |
+| part (round 12) | E1 | Tab styles | Flat, segmented, rounded or menu-only tab bars (round 12: browser-like tabs in a strip under the title bar, which shows the tab you see). | S | ★ | ✓ |
 | | E2 | Color per tab | Each tab has its own accent color. | S | ★ | |
 | | E3 | Drop at a position | A frame dropped onto the tab strip lands where it is dropped, not as the last tab. | S | ★ | |
-| | E4 | Overflow menu | A ⌄ menu lists every tab when they no longer fit in the title bar. | S | ★ | |
-| | E5 | Close button on tabs | A small × on the tab under the mouse. | S | ★ | |
+| done (round 12) | E4 | Overflow menu | A ⌄ menu lists every tab when they no longer fit in the strip. | S | ★ | |
+| done (round 12) | E5 | Close button on tabs | A small × on the tab under the mouse. | S | ★ | |
 
 ## F. Look & feel
 

@@ -32,6 +32,12 @@ HRESULT Enumerate(LPCITEMIDLIST folder, bool showHidden, bool fullNames, std::ve
 PidlPtr DesktopRoot();
 // Identity of a desktop item: its full parsing name ("C:\Users\me\Desktop\a.txt", "::{CLSID}").
 inline std::wstring ParsingName(LPCITEMIDLIST abs) { return NameOf(abs, SIGDN_DESKTOPABSOLUTEPARSING); }
+// The Recycle Bin (its icon shows whether it is empty) - or, ShowsRecycleBin, also a shortcut to it.
+bool IsRecycleBin(LPCITEMIDLIST abs);
+bool ShowsRecycleBin(LPCITEMIDLIST abs);
+// What the bin's icon is right now (Windows switches it between "empty" and "full" in the user's registry).
+std::wstring RecycleBinIconValue();
+extern const wchar_t kRecycleBinIconKey[];   // (under HKEY_CURRENT_USER)
 // Case-insensitive comparison form of a parsing name.
 std::wstring FoldKey(const std::wstring& s);
 // Whether a parsing name is an item shown on the desktop (directly in the user's or the public

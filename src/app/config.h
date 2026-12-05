@@ -151,6 +151,7 @@ inline bool IsDesktopStore(const FrameSettings& s) { return s.kind == FrameKind:
 struct GlobalSettings {
     bool locked = false;          // frames cannot be moved/resized
     bool drawToCreate = true;     // right-drag on the desktop creates a frame
+    bool drawMenu = false;        // ... and a menu at the mouse asks what it shows (instead of the frame's buttons)
     bool hoverExpand = true;      // collapsed frames peek open while hovered
     bool snap = true;             // snap to screen edges and other frames
     bool pushIcons = true;        // move desktop icons out from under frames

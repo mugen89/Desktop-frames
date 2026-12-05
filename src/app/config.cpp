@@ -304,6 +304,7 @@ bool Config::LoadFrom(const std::wstring& path) {
         if (inGeneral) {
             if (key == L"Locked") global.locked = ParseBool(tv);
             else if (key == L"DrawToCreate") global.drawToCreate = ParseBool(tv);
+            else if (key == L"DrawMenu") global.drawMenu = ParseBool(tv);
             else if (key == L"HoverExpand") global.hoverExpand = ParseBool(tv);
             else if (key == L"Snap") global.snap = ParseBool(tv);
             else if (key == L"PushIcons") global.pushIcons = ParseBool(tv);
@@ -493,6 +494,7 @@ bool Config::SaveTo(const std::wstring& path) const {
     out += L"[General]\r\n";
     out += L"Locked=" + B(global.locked) + L"\r\n";
     out += L"DrawToCreate=" + B(global.drawToCreate) + L"\r\n";
+    out += L"DrawMenu=" + B(global.drawMenu) + L"\r\n";
     out += L"HoverExpand=" + B(global.hoverExpand) + L"\r\n";
     out += L"Snap=" + B(global.snap) + L"\r\n";
     out += L"PushIcons=" + B(global.pushIcons) + L"\r\n";

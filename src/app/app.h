@@ -34,7 +34,7 @@ struct FontInfo {
 };
 
 // Title bar glyphs (Segoe MDL2 Assets, with plain-text fallbacks)
-enum class Glyph { Back, Collapse, Expand, More, Close, SortUp, SortDown, Panel };
+enum class Glyph { Back, Collapse, Expand, More, Close, SortUp, SortDown, Panel, Add };
 
 struct ColorPreset { const wchar_t* name; COLORREF color; };
 extern const ColorPreset kColorPresets[];
@@ -142,7 +142,8 @@ public:
     Frame* FindFrame(int id) const;
     const std::vector<std::unique_ptr<Frame>>& Frames() const { return m_frames; }
     Frame* CreateFrame(const RECT& rc, const std::wstring& folder, FrameKind kind = FrameKind::Folder);
-    void RemoveFrame(Frame* f, bool confirm);        // one frame - or one tab of a tabbed frame
+    // One frame - or one tab of a tabbed frame. owner: the window the question belongs to (default: the frame's).
+    void RemoveFrame(Frame* f, bool confirm, HWND owner = nullptr);
     void RemoveGroup(Frame* f, bool confirm);        // a tabbed frame with all its tabs
     void CloseFromTitleBar(Frame* f);                // the × button (a tabbed frame asks: this tab or all)
     void NewFrameInteractive(HWND owner);
@@ -152,6 +153,10 @@ public:
     static const wchar_t* SmartFrameName(int which);
     static const wchar_t* SmartFrameText(int which);   // what it shows
     Frame* NewSmartFrame(int which, const RECT* where = nullptr);
+    bool MakeSmartFrame(Frame* f, int which);        // a new frame (it asks what to show) becomes a smart frame
+    // A popup menu of DeskFrames' own (not a shell menu) at a point: the chosen command, 0 = none. (Scripted tests
+    // answer it instead: m_menuAnswer.)
+    UINT TrackMenu(HMENU menu, UINT flags, POINT at, HWND owner);
     void AddFolderTo(Frame* f, const std::wstring& path);   // a folder frame shows this folder too
     // ... and no longer shows one of its folders (0 = its first folder: the next one takes its place). Nothing in
     // the folder changes.
@@ -263,6 +268,15 @@ private:
     bool IsAboveDesktop(HWND hwnd, HWND host) const;
     bool IsFrameWindow(HWND h) const;
     void RegisterDesktopNotify();
+    // The Recycle Bin's icon shows whether it is empty: Windows switches it in the user's registry, and frames load
+    // the icons that show the bin again when that value changes (no shell notification says so).
+    void WatchRecycleBin();
+    void OnRecycleBinChanged();
+    // Drawn on the desktop with "choose from a menu" on: a menu at the mouse asks what the new frame shows.
+    void AskDrawnFrame(const RECT& rect, const RECT& drawn, POINT at);
+    void CreateDrawnFrame(const RECT& rect, POINT at, const std::vector<std::wstring>& enclosed);
+    static bool SmartFolders(int which, std::vector<std::wstring>& folders);
+    static void SmartSettings(int which, const std::vector<std::wstring>& folders, FrameSettings& s);
     void SyncIconsNow();
     void SettleIcons(bool afterRelease = false);     // watch held icons for a few seconds after the desktop changed
     void HookDesktopList();                          // refresh detection: the desktop list view re-adds its icons
@@ -327,6 +341,12 @@ private:
     std::unordered_map<UINT, std::unique_ptr<FontSet>> m_fonts;
     std::unordered_map<std::wstring, FontInfo> m_fontCache;
     ULONG m_desktopNotify = 0;
+    HKEY m_binKey = nullptr;             // the Recycle Bin's DefaultIcon key (or the key above it, until it exists)
+    bool m_binKeyExact = false;
+    HANDLE m_binEvent = nullptr, m_binWait = nullptr;
+    std::wstring m_binIcon;              // its value when last looked at
+    bool m_drawMenuOpen = false;         // the menu of a drawn frame is open
+    std::function<UINT(HMENU)> m_menuAnswer;   // scripted tests: what TrackMenu's menus are answered with
     TextRenderer m_text;
     WorkerPool m_workers;
     DesktopWindows m_desk;

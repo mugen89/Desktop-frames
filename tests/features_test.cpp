@@ -101,6 +101,17 @@ static bool SaveImagePng(const Image& img, const std::wstring& file);
 class FrameTest {
 public:
     static bool Loaded(Frame* f) { return f->m_state == Frame::State::Normal && !f->m_loading; }
+    // round 12
+    static bool BinIcon(Frame* f, int i) { return i >= 0 && i < (int)f->m_items.size() && f->m_items[i]->binIcon; }
+    static bool IconReady(Frame* f, int i) { return i >= 0 && i < (int)f->m_items.size() && f->m_items[i]->iconState == Item::IconReady; }
+    static void Render(Frame* f) { f->Render(); }
+    static std::vector<std::wstring> ActionTexts(Frame* f) {
+        std::vector<std::wstring> v;
+        for (const auto& a : f->m_actions) v.push_back(a.text);
+        return v;
+    }
+    static void More(Frame* f) { f->DoAction(Frame::ActMore); }
+    static void EndTitleRename(Frame* f) { f->EndRename(false); }
     // Names (in-folder parsing names) of the items shown, in display order, joined with " | ".
     static std::wstring Shown(Frame* f) {
         std::wstring s;
@@ -253,6 +264,15 @@ public:
 class AppTest {
 public:
     static App& A() { return App::Get(); }
+    // round 12
+    static void SetMenuAnswer(std::function<UINT(HMENU)> fn) { A().m_menuAnswer = std::move(fn); }
+    static void SetBinIconValue(const std::wstring& v) { A().m_binIcon = v; }
+    static std::wstring BinIconValue() { return A().m_binIcon; }
+    static bool BinWatched() { return A().m_binKey && A().m_binWait && A().m_binEvent; }
+    static void DeskDrag(POINT a, POINT b) {
+        A().OnDeskDrag(DesktopGesture::Begin, a);
+        A().OnDeskDrag(DesktopGesture::End, b);
+    }
     static bool Crashed() { return A().m_crashed; }
     static void PruneLabels() { A().PruneLabels(); }
     static void RecordRemoval(const std::vector<Frame*>& frames) { A().RecordRemoval(frames); }
@@ -1334,6 +1354,165 @@ static uint32_t PixelAt(const Image& im, int x, int y) {
     return (x >= 0 && y >= 0 && x < im.w && y < im.h) ? im.px[(size_t)y * im.w + x] : 0;
 }
 static int Ch(uint32_t px, int shift) { return (int)((px >> shift) & 255); }   // 16 red, 8 green, 0 blue (premultiplied)
+
+// ---- round 12: the Recycle Bin's icon, the new frame's "…", the menu of a drawn frame ---------------------------
+static std::wstring MenuText(HMENU m, int pos) {
+    wchar_t buf[256] = {};
+    GetMenuStringW(m, (UINT)pos, buf, 256, MF_BYPOSITION);
+    return buf;
+}
+
+static std::wstring MenuTexts(HMENU m) {   // "a | b | Sub > (x | y)"
+    std::wstring s;
+    for (int i = 0, n = GetMenuItemCount(m); i < n; ++i) {
+        const std::wstring t = MenuText(m, i);
+        if (t.empty()) continue;   // (separators)
+        s += (s.empty() ? L"" : L" | ") + t;
+        if (HMENU sub = GetSubMenu(m, i)) s += L" > (" + MenuTexts(sub) + L")";
+    }
+    return s;
+}
+
+static UINT MenuIdOf(HMENU m, const std::wstring& text) {   // (also in its submenus; 0 = none)
+    for (int i = 0, n = GetMenuItemCount(m); i < n; ++i) {
+        if (HMENU sub = GetSubMenu(m, i)) {
+            if (const UINT id = MenuIdOf(sub, text)) return id;
+            continue;
+        }
+        if (MenuText(m, i) == text) return GetMenuItemID(m, i);
+    }
+    return 0;
+}
+
+static void TestRecycleBin(const std::wstring& data) {
+    wprintf(L"\n== the Recycle Bin's icon ==\n");
+    PidlPtr bin;
+    {
+        PIDLIST_ABSOLUTE p = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &p))) bin.reset(p);
+    }
+    const std::wstring dir = data + L"\\BinTest";
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    WriteText(dir + L"\\Readme.txt", "test\r\n");
+    const std::wstring link = bin ? fileops::CreateLink(bin.get(), dir, L"Recycle Bin") : std::wstring();   // (as DeskFrames makes them)
+    const std::wstring fileLink = dir + L"\\Readme - Shortcut.lnk";
+    {
+        ComPtr<IShellLinkW> sl;
+        ComPtr<IPersistFile> pf;
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&sl))) &&
+            SUCCEEDED(sl->SetPath((dir + L"\\Readme.txt").c_str())) && SUCCEEDED(sl.As(&pf)))
+            pf->Save(fileLink.c_str(), TRUE);
+    }
+    Check(bin && shell::IsRecycleBin(bin.get()) && shell::ShowsRecycleBin(bin.get()), L"the Recycle Bin is recognized");
+    const bool viaLink = !link.empty() && shell::ShowsRecycleBin(shell::ParseName(dir + L"\\" + link).get());
+    Check(viaLink, L"... and a shortcut to it (\"%s\")", link.c_str());
+    const bool notFiles = !shell::ShowsRecycleBin(shell::ParseName(dir + L"\\Readme.txt").get()) &&
+                          !shell::ShowsRecycleBin(shell::ParseName(fileLink).get());
+    Check(notFiles, L"a file and a shortcut to a file are not the bin");
+    Check(AppTest::BinWatched(), L"the bin's icon value is watched (now \"%s\")", AppTest::BinIconValue().c_str());
+
+    Frame* f = A().CreateFrame(RECT{340, 260, 760, 560}, dir);
+    if (!f) { Check(false, L"a frame for the bin test"); return; }
+    PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 3; }, 5000);
+    const int ib = FrameTest::IndexOfKey(f, link), it = FrameTest::IndexOfKey(f, L"Readme.txt");
+    PumpUntil([&] { FrameTest::Render(f); return FrameTest::IconReady(f, ib) && FrameTest::IconReady(f, it); }, 5000);
+    Check(FrameTest::BinIcon(f, ib) && !FrameTest::BinIcon(f, it) && !FrameTest::BinIcon(f, FrameTest::IndexOfKey(f, L"Readme - Shortcut.lnk")),
+          L"the frame knows which icon shows the bin");
+    const ImagePtr before = FrameTest::Icon(f, ib), txtBefore = FrameTest::Icon(f, it);
+    // the bin went empty or full (what the watch reports): the icons that show it are loaded again - only those
+    AppTest::SetBinIconValue(L"(test)");
+    PostMessageW(AppTest::Ctrl(), WM_DF_BINCHANGED, 0, 0);
+    const bool again = PumpUntil([&] { FrameTest::Render(f); return FrameTest::IconReady(f, ib) && FrameTest::Icon(f, ib) != before; }, 5000);
+    Check(again && FrameTest::Icon(f, ib) && FrameTest::Icon(f, it) == txtBefore,
+          L"the bin's icon changing loads the icon that shows it again, and only that one");
+    Check(AppTest::BinIconValue() != L"(test)", L"... and the watch has the value again");
+    FrameTest::Capture(f, g_work + L"\\bin_frame.png");
+    A().RemoveFrame(f, false);
+    Pump(150);
+}
+
+static void TestNewFrameChoices() {
+    wprintf(L"\n== a new frame's choices: \"...\" (smart frames) ==\n");
+    Frame* f = A().CreateFrame(RECT{340, 260, 920, 600}, std::wstring());
+    if (!f) { Check(false, L"a new frame"); return; }
+    Pump(150);
+    const auto texts = FrameTest::ActionTexts(f);
+    const bool more = texts.size() >= 2 && texts[texts.size() - 2] == L"…" && texts.back() == L"Cancel";
+    Check(f->NeedsFolder() && more, L"a new frame offers \"…\" before Cancel (%zu choices)", texts.size());
+    FrameTest::Capture(f, g_work + L"\\new_frame_choices.png");
+    std::wstring seen;
+    AppTest::SetMenuAnswer([&](HMENU m) {
+        seen = MenuTexts(m);
+        return MenuIdOf(m, L"Recent downloads");
+    });
+    FrameTest::More(f);
+    AppTest::SetMenuAnswer(nullptr);
+    Check(seen.find(L"Added this week") != std::wstring::npos && seen.find(L"Screenshots") != std::wstring::npos,
+          L"\"…\" lists the smart frames (%s)", seen.c_str());
+    const FrameSettings& s = f->Settings();
+    const bool smart = !f->NeedsFolder() && s.title == L"Recent downloads" && s.hideOlderDays == 14 && s.sort == SortKey::Date &&
+                       s.sortDesc && fileops::SamePath(s.folder, KnownFolderPath(FOLDERID_Downloads));
+    Check(smart, L"... and the new frame became the one picked, in its place");
+    A().RemoveFrame(f, false);
+    Pump(150);
+}
+
+static void TestDrawMenu() {
+    wprintf(L"\n== drawing a frame on the desktop: the menu (option) ==\n");
+    // (answered by the test - with "Desktop icons" only: icons of the real desktop never go into a test frame)
+    const POINT a{1380, 880}, b{1690, 1140};
+    const size_t before = A().Frames().size();
+    A().Global().drawMenu = true;
+    std::wstring seen;
+    bool asked = false;
+    AppTest::SetMenuAnswer([&](HMENU m) {
+        asked = true;
+        seen = MenuTexts(m);
+        return MenuIdOf(m, L"Desktop icons");
+    });
+    AppTest::DeskDrag(a, b);
+    PumpUntil([&] { return asked; }, 4000);
+    Pump(200);
+    AppTest::SetMenuAnswer(nullptr);
+    A().Global().drawMenu = false;
+    Check(asked && seen.rfind(L"Desktop icons", 0) == 0 && seen.find(L"Documents") != std::wstring::npos &&
+              seen.find(L"Smart frame > (Added this week") != std::wstring::npos,
+          L"letting go shows a menu of the kinds of frame (%s)", seen.c_str());
+    Frame* nf = A().Frames().size() > before ? A().Frames().back().get() : nullptr;
+    const RECT r = nf ? nf->Settings().rect : RECT{};
+    Check(nf && nf->IsDesktopFrame() && !nf->NeedsFolder() && r.left == a.x && r.top == a.y && r.right == b.x && r.bottom == b.y,
+          L"the frame is made where it was drawn, of the kind picked (desktop icons)");
+    if (nf) {
+        FrameTest::EndTitleRename(nf);
+        A().RemoveFrame(nf, false);
+        Pump(150);
+    }
+    // cancelled: nothing is made
+    AppTest::SetMenuAnswer([](HMENU) { return 0u; });
+    A().Global().drawMenu = true;
+    AppTest::DeskDrag(a, b);
+    Pump(600);
+    AppTest::SetMenuAnswer(nullptr);
+    A().Global().drawMenu = false;
+    Check(A().Frames().size() == before, L"the menu closed without a choice: no frame");
+    // off (the default): the new frame asks with its buttons, as before
+    AppTest::DeskDrag(a, b);
+    Pump(200);
+    Frame* plain = A().Frames().size() > before ? A().Frames().back().get() : nullptr;
+    Check(plain && plain->NeedsFolder(), L"without the option, the drawn frame asks with its buttons");
+    if (plain) {
+        A().RemoveFrame(plain, false);
+        Pump(150);
+    }
+    // the option is kept
+    A().Global().drawMenu = true;
+    AppTest::SaveNow();
+    Config c;
+    c.Load();
+    A().Global().drawMenu = false;
+    AppTest::SaveNow();
+    Check(c.global.drawMenu, L"DrawMenu=1 is saved and read back");
+}
 
 static void TestEffects(const std::wstring& data) {
     wprintf(L"\n== effects ==\n");
@@ -2607,6 +2786,9 @@ int wmain(int argc, wchar_t** argv) {
     TestTitleAndNote(data);
     TestGroupsAndPanel(data);
     TestEffects(data);
+    TestRecycleBin(data);
+    TestNewFrameChoices();
+    TestDrawMenu();
     TestMoveMenu();
     TestOwnFolders();
     TestSettingsPages();

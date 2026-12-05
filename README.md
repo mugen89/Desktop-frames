@@ -28,9 +28,10 @@ Windows 10 or 11, 64-bit; no administrator rights needed.
   Manual*, the default for new ones): icons dropped into a frame land where you drop them (a blue marker
   shows where), and dragging icons inside the frame rearranges them.
 - **Tabs** – drag a frame by its title bar onto another frame and drop it (*Drop to add as a tab*): they become
-  tabs of one frame, like Fences 6 tabs. Folder frames and desktop item frames can be mixed. Click a tab (or
-  turn the mouse wheel over the tabs, or `Ctrl+Tab`) to switch; `Shift`+drag a tab to move it along the title
-  bar, or pull it out to make it a frame of its own again.
+  tabs of one frame, shown like a browser's – a strip of tabs under the title bar, and the title bar shows the
+  tab you see. Folder frames and desktop item frames can be mixed. Click a tab (or turn the mouse wheel over the
+  tabs, or `Ctrl+Tab`) to switch; drag a tab along the strip to move it, or out of the frame to make it a frame of
+  its own again; **+** adds a tab.
 - **Sorting rules** – like Fences' rules: give a desktop item frame patterns such as `*.pdf; Invoice*` (or pick
   a group: documents, images, installers, shortcuts, folders …) and new desktop items that match go into it by
   themselves. Exceptions start with `!` (`*.pdf; !draft*`), you choose which frame's rules come first, and while
@@ -77,7 +78,8 @@ Windows 10 or 11, 64-bit; no administrator rights needed.
   the Recycle Bin, This PC, Control Panel, Network, libraries – and `.zip` files open in their own window, as
   from the desktop.
 - **Draw new frames** – right-click and drag on an empty part of the desktop, release, and pick a folder
-  — or *Desktop icons* for a desktop item frame. A plain right-click still opens the normal desktop menu.
+  — or *Desktop icons* for a desktop item frame, or **…** for a smart frame. As an option, a menu right where you
+  let go asks instead. A plain right-click still opens the normal desktop menu.
 - **Views** – icons from 16 to 256 px, Small icons, List, Details (sortable columns) and Tiles.
   Sort by name, date, type or size; folders first.
 - **Zoom** – hold `Ctrl` and turn the mouse wheel over a frame (or `Ctrl` `+` / `-`, `Ctrl+0` to reset):
@@ -169,18 +171,19 @@ Installed copies see the new release on their next check. Drafts and pre-release
 
 | Action | How |
 | --- | --- |
-| New frame | right-drag on empty desktop, or tray icon → *New frame…* |
+| New frame | right-drag on empty desktop (the new frame asks what to show – or a menu does: *Settings → Desktop & behavior → Choose what a drawn frame shows from a menu*), or tray icon → *New frame…* |
 | New desktop item frame | right-drag on empty desktop → *Desktop icons*, or tray icon / frame menu → *New desktop items frame* |
 | Put icons into a desktop item frame | drag them from the desktop onto the frame (several at once work too) – or draw a new frame around them. Own folder: the files move into the frame's folder (system icons get a shortcut) |
 | Take icons out again | drag them onto an empty spot of the desktop, or right-click → *Put back on the desktop* (frame menu: *Put all icons back on the desktop* / *Put everything back on the desktop*). Own folder: the files move back to the desktop |
 | Arrange icons in a desktop item frame | drag them inside the frame (*Sort by → Manual*) |
 | Where desktop item frames keep their files | *Settings → Desktop & behavior → Keep their files*: *In the frame's own folder* or *On the desktop* (converts every desktop item frame; it asks first) |
 | Open a frame's folder in Explorer | double-click an empty spot inside the frame (or frame menu → *Open in Explorer*); turn it off in *Settings → Desktop & behavior → Frames* |
-| Make tabs | drag a frame by its title bar (or by a tab) onto another frame and drop it |
-| Switch tabs | click a tab, mouse wheel over the tabs, `Ctrl+Tab` / `Ctrl+Shift+Tab` |
-| Reorder / pull out a tab | `Shift`+drag the tab along the title bar / away from it; or right-click the tab → *Move tab left / right*, *Move tab to its own frame* |
-| New tab | frame menu → *New tab* (it asks for a folder or desktop icons, like a new frame) |
-| Remove a tab | right-click the tab → *Remove tab*; the **×** asks whether to remove the tab or the whole frame |
+| Make tabs | drag a frame by its title bar onto another frame and drop it |
+| Switch tabs | click a tab in the strip under the title bar, mouse wheel over the tabs or the title bar, `Ctrl+Tab` / `Ctrl+Shift+Tab`; with more tabs than fit, **⌄** at the end of the strip lists them all |
+| Reorder / pull out a tab | drag the tab along the strip / out of the frame; or right-click the tab → *Move tab left / right*, *Move tab to its own frame* |
+| Move a frame with tabs | drag its title bar (or the free part of the tab strip) |
+| New tab | **+** after the tabs, or frame menu → *New tab* (it asks for a folder or desktop icons, like a new frame) |
+| Remove a tab | point at the tab and click its **×**, or right-click the tab → *Remove tab* (both ask first); the title bar's **×** asks whether to remove the tab or the whole frame |
 | Sort new desktop items into a frame | *Settings → Folder* (desktop item frame) → *Sorting rules*; *Sort now* for the icons already there (also tray → *Desktop icons*) |
 | Find an item by typing | click into the frame and type the start of its name; *Settings → Desktop & behavior → Typing in a frame* makes typing filter instead (`Backspace`, `Esc`) |
 | Show only some items | *Settings → Folder → Filters* (show only, hide, not changed for, smaller than, folders) |
@@ -191,7 +194,7 @@ Installed copies see the new release on their next check. Drafts and pre-release
 | Read all notes | `Ctrl+Alt+N` (change it in *Settings → Desktop & behavior*): every frame's note, over your windows; again, `Esc` or a click elsewhere hides them |
 | Group items by folder | the gear → *Group by folder*, or frame menu → *Folders in this frame* → *Group by folder* |
 | Fades, glow, glass, backgrounds, icon tint | *Settings → Effects* |
-| Smart frame | tray icon or frame menu → *New smart frame*, or *Settings → Folder → New frame* |
+| Smart frame | a new frame's **…** button, tray icon or frame menu → *New smart frame*, or *Settings → Folder → New frame* |
 | Label or note on an icon | right-click it → *Label* / *Add a note…* (turn off in *Settings → Desktop & behavior*) |
 | Move desktop icons into a frame from Explorer's menu | right-click them on the desktop → *Move to frame* |
 | Undo removing a frame | click the notification, or tray icon → *Undo: remove …* (for 10 minutes) |
@@ -219,7 +222,7 @@ For a desktop item frame the **Folder** page shows how many icons it holds (or i
 back, its filters, and more folders for a folder frame. **Desktop & behavior** holds the global options: lock,
 snapping, hover-to-expand, double-click to open a frame's folder, typing in a frame, labels and notes, frame notes
 (pointing shows them, their shortcut), Undo, the
-right-drag gesture, keeping icons out from under frames, *Move to frame* in Explorer's menu, icon layout backup,
+right-drag gesture (and whether a menu asks what a drawn frame shows), keeping icons out from under frames, *Move to frame* in Explorer's menu, icon layout backup,
 where desktop item frames keep their files (and whether the Explorer add-in is working), clean-up suggestions,
 quick-hide and Peek (with their shortcuts) and start with Windows. **Layouts** saves and restores arrangements and turns per-monitor-setup places on or off.
 **About** shows the version, the project page, the settings file and **Updates**.
@@ -258,8 +261,9 @@ Each folder can be turned off and on again (the gear's *Folders*, or frame menu 
 in the frame's list; the last folder that is on stays on. *Remove* takes it out of the list. *Group by folder* puts
 each folder's items under a heading with its name and count (headings in the folder's badge color).
 
-*New smart frame* (tray, frame menu, *Settings → Folder → New frame*) makes such a frame ready to use – they are
-ordinary frames, so you can change everything afterwards:
+*New smart frame* (tray, frame menu, *Settings → Folder → New frame*) makes such a frame ready to use – and a new
+frame (drawn on the desktop, or a new tab) becomes one with its **…** button. They are ordinary frames, so you can
+change everything afterwards:
 
 | Smart frame | Folders | Shows |
 | --- | --- | --- |
@@ -358,13 +362,22 @@ but the tabs of one frame share its place, size, roll-up state and look (*Appear
 settings: changing them for one tab changes them for all). Only the tab you see has a window; the others
 keep their contents loaded, so switching is instant.
 
+- The tabs look like a browser's: a strip under the title bar with a tab per frame (its icon and name), in the title
+  bar's color, and the tab you see joined to the frame's contents. The title bar shows the title of the tab you see
+  (with its item count and note button). The strip shows and hides with the title bar; a rolled-up frame shows only
+  its title bar (the mouse wheel over it still switches tabs).
 - A frame dropped onto another one becomes the tab you see, in the other frame's place and with its look. A
   tabbed frame dropped onto another frame brings all its tabs along.
 - While you drag a frame over another one, the frame you drag turns see-through, the other one gets a blue
   outline, and a tip says *Drop to add as a tab*. Drop it anywhere else and it is just moved.
-- Plain dragging on a tab moves the whole frame (as in Fences); `Shift`+drag moves only that tab.
-- Drag icons or files onto a tab header to put them into that tab; hold them over a tab header for a moment
-  and that tab opens.
+- Click a tab to show it. Drag a tab along the strip to move it between the others; drag it away from the strip (or
+  out of the frame at a side) and it becomes a frame of its own that follows the mouse – drop it onto another frame
+  to make it a tab there. The frame itself moves with its title bar or the free part of the strip.
+- **+** after the tabs adds a tab (it asks what to show). The tab under the mouse shows an **×** that removes it
+  (it asks first). When the tabs don't fit even at their narrowest, the strip shows the ones around the tab you
+  see, and **⌄** at its end lists all of them.
+- Drag icons or files onto a tab to put them into that tab; hold them over a tab for a moment and that tab
+  opens.
 - Removing the tab you see shows the one you saw before it. A frame left with one tab is a plain frame again.
 - Desktop icons in tabs you don't see stay hidden from the desktop, like the ones in the tab you see.
 
@@ -385,7 +398,8 @@ from 1.4, frames keep their files on the desktop until you switch (a note says s
   while a file is still being written. Dragging files out onto the desktop is a normal Explorer move.
 - **System icons** (This PC, the Recycle Bin, your user folder, Network …) cannot be moved: the frame gets a
   *DeskFrames link* to them instead (a shortcut without the arrow), and the desktop icon is hidden with Windows'
-  own *Desktop icon settings* – for good, without any flashing. Putting the link back on the desktop (or deleting
+  own *Desktop icon settings* – for good, without any flashing. The Recycle Bin's link shows whether the bin is
+  empty or full, as the desktop icon does (in every frame that shows the bin or a shortcut to it). Putting the link back on the desktop (or deleting
   it) shows the icon again. DeskFrames notes what it hid in `hidden-system-icons.txt` first, with the setting's
   old value, so it only ever undoes its own changes. All-users shortcuts that need administrator rights to move
   get a link too.
@@ -491,7 +505,8 @@ instead of `main.cpp`) in `build\test`; each needs an empty work folder:
   `MonitorLayouts`, `MonitorSetup`, `OpenOnDoubleClick`, `DesktopStore` (`folder` or `desktop`: where desktop item
   frames keep their files), `StoreTipShown`, `TypeInFrames` (`jump` or `filter`), `LabelsAndNotes`, `UndoRemove`,
   `CleanupSuggestions`, `CleanupDays`, `CleanupFrame`, `CleanupNotified`, `MoveToMenu`, `AnimateFade`, `AnimateRoll`,
-  `AnimationSpeed` (`fast`, `normal`, `slow`), `NoteOnHover`, `NotesHotkey` (e.g. `Ctrl+Alt+N`, empty = none), and – only when set –
+  `AnimationSpeed` (`fast`, `normal`, `slow`), `NoteOnHover`, `NotesHotkey` (e.g. `Ctrl+Alt+N`, empty = none), `DrawToCreate`,
+  `DrawMenu` (a drawn frame asks with a menu), and – only when set –
   `ExplorerAddin=0` and `ExplorerAddinLog=1`. A frame's more folders are `AlsoFolder=` lines, its filters
   `ShowOnly=`, `Hide=`, `HideOlderThan=<days>`, `MinSize=<MB>`, `FilesOnly=1`, its rule order `RuleOrder=<n>`,
   folder sizes `FolderSizes=1`, folders turned off `FolderOff=` lines, `GroupByFolder=1`. Title options: `TitleIcon=`

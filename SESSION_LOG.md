@@ -780,3 +780,76 @@ Not verified / notes:
 - A first test run failed 32 checks because the work folder was given with forward slashes (`C:/...`): the shell's
   file functions refuse such paths (0x80070057). Give the drivers a Windows path (`cygpath -w`).
 - The desktop phase was not run (nothing desktop-related changed).
+
+Published on the user's request ("commit and publish"): committed as `ec98739` on `round11`, fast-forwarded into
+`main`, pushed and released as **v1.8.0** with `tools\release.ps1` and hand-written notes (`DeskFramesSetup.exe`
+2,091,008 bytes, SHA-256 `ce7a9595…`, the same as the local build). `update_test online` 25/25 against the release.
+
+### User testing notes (round 12 input)
+
+- Merging two frames puts the tabs on the title: they should merge "like browser tabs" - beneath the title, and the
+  title shows only the active one.
+- Bug: the Recycle Bin is in a frame; deleting something or emptying the bin does not update its icon.
+- The new frame's buttons (screenshot of the *New frame* screen): add a "…" button for the smart frames.
+- "I like the current frame creation": the next option goes behind a toggle - with it on, letting go of the
+  right-drag shows a context menu with the kind of frame to create.
+
+## Session 9 – 2026-12-05 (home, round 12)
+
+### Round 12 – tabs like a browser's, the Recycle Bin's icon, "…" for smart frames, a menu for drawn frames (version 1.9.0)
+
+**Tabs** (`Frame::LayoutTabStrip`, `RenderTabStripBack`, `RenderTabs`): a strip under the title bar
+(`Metrics::tabsH`, slim / normal / tall like the title bar; `BandH()` = title bar + strip is where the contents,
+the pinned note and the Details header start). The title bar shows the shown tab's title like any frame's (count,
+note button, alignment). Tabs have one width - what the longest name needs (icon, name, room for the x), 96-180 px -
+and shrink together down to 48 px; then the strip shows the tabs around the shown one and **⌄** at its right end
+(`ShowTabList`: all tabs, the shown one checked). **+** after the tabs is `App::NewTab`. The strip is painted in the
+title bar's color *over* the body with `Canvas::ReplaceFill` (pixels replaced, not blended - both may be
+see-through), except the shown tab: rounded at the top (7 px) with feet curving into the body (6 px), so it keeps
+the body's background (color, gradient, picture) and joins the contents. Inactive tabs: dimmer title text, a hover
+shape, thin lines between plain tabs; the tab under the mouse shows an **×** (≥ 64 px wide) that removes it
+(`RemoveFrame(tab, true, owner)` - the question belongs to the shown window). Names in the title font, not bold
+(`m_fontTab`), UPPERCASE when the title is (`TabLabel` - no item count). Input like a browser's: a click shows a tab,
+a plain drag moves it along the strip (`DragTab`) or - 28 px away from the strip or out at a side - tears it off
+(`TearOffTab`, as Shift+drag did); the title bar and the free part of the strip move the frame (`HitKind::Title`,
+double-click rolls up; a double-click on a tab does nothing). Rolled up: the title bar only (the wheel still
+switches). `TabIdAt` (drops on a tab) looks in the strip. The strip shows and hides with the title bar.
+
+**The Recycle Bin's icon** (`App::WatchRecycleBin`): a probe (its own test file into the bin and out for good, the
+bin's 2 items untouched) showed no shell notification says the bin's icon changed - recycling sends only a global
+`SHCNE_EXTENDED_EVENT`, deleting from the bin a `SHCNE_DELETE` (+ `FREESPACE`) - and that the bin's icon (also through
+a `.lnk`) is read from `HKCU\...\Explorer\CLSID\{645FF040-...}\DefaultIcon` (default value = its `full` / `empty`
+value): switched to the empty value for a moment (restored at once), a fresh read gave the empty icon. So the app
+watches that key (`RegNotifyChangeKeyValue` + `RegisterWaitForSingleObject` → `WM_DF_BINCHANGED`; the key above it
+until it exists), re-arms, and when the value changed every frame's `RefreshBinIcons` loads again the icons of items
+that show the bin (`Item::binIcon`, found by the icon job: `shell::ShowsRecycleBin` - the bin, or a shortcut to it;
+only for shortcuts and non-file items) and the title icon of a frame showing the bin. The old picture stays until
+the new one is there.
+
+**"…" on a new frame** (`ActMore`, before *Cancel*): a menu of the smart frames; the frame becomes the one picked in
+place (`App::MakeSmartFrame` - also a new tab; `SmartFolders` / `SmartSettings` shared with `NewSmartFrame`).
+
+**A menu for drawn frames** (option `DrawMenu`, off by default; *Settings → Desktop & behavior → Desktop → Choose
+what a drawn frame shows from a menu*, enabled with the right-drag option): letting go keeps the drawn rectangle
+while the icons in it are looked up, then a menu at the mouse: *Keep these N icons here* (or *Desktop icons*),
+*Choose folder…*, Desktop folder, Documents, Downloads, Pictures, *Smart frame ▸*; the frame is made at the drawn
+place as picked (nothing when the menu is closed). DeskFrames' own popup menus go through `App::TrackMenu`, which
+scripted tests answer (`m_menuAnswer`).
+
+Verified: `tabs_test tabs` 56/56 (new: the strip under the title bar, the title shows only the shown tab, the
+contents under the strip, "+" after the tabs, the free strip acts as the title bar, drops find the tab in the strip,
+a plain drag reorders and tears off, a tabbed frame moves by its title bar, "+" makes a new tab, the x on the
+hovered tab, a 220 px frame shows 3 of 5 tabs with ⌄; pictures `01_group_loaded`, `05_four_tabs`,
+`06_drag_reorder`, `10_tab_close`, `11_more_tabs`, `08_collapsed_tabs`); `features_test safe` 235/235 (new: the
+bin and shortcuts to it recognized, files and file shortcuts not; the watch armed; a frame marks the bin's icon; a
+reported change reloads that icon only; "…" before Cancel listing the smart frames, the new frame becomes *Recent
+downloads*; the drawn frame's menu (answered with *Desktop icons* only - never *Keep*: no real desktop icon goes into
+a test frame) makes the frame at the drawn place, nothing when closed, the buttons without the option, `DrawMenu`
+saved); `update_test local` 48/48.
+
+Not verified / notes:
+- The bin really going empty / full was not seen: the user's bin was not emptied. Covered: Windows' value is what
+  the icon shows, the watch is armed, a reported change reloads the right icons.
+- No real mouse: the strip's hover, drags and the menus' look on screen are covered by messages and pictures. The
+  desktop and icons phases were not run (desktop code unchanged; the drawn-frame menu test reads icon positions only,
+  and the drawn rectangle shows on the screen for a moment).

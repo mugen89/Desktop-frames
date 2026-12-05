@@ -3,11 +3,11 @@
 #pragma once
 
 #define DF_VER_MAJOR 1
-#define DF_VER_MINOR 8
+#define DF_VER_MINOR 9
 #define DF_VER_PATCH 0
 #define DF_VER_BUILD 0
-#define DF_VERSION_RC      1,8,0,0
-#define DF_VERSION_STR_A   "1.8.0"
+#define DF_VERSION_RC      1,9,0,0
+#define DF_VERSION_STR_A   "1.9.0"
 #define DF_PRODUCT_NAME_A  "DeskFrames"
 #define DF_PUBLISHER_A     "DeskFrames"
 #define DF_COPYRIGHT_A     "Copyright (C) 2026"

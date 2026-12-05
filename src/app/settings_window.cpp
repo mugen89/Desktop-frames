@@ -27,7 +27,7 @@ enum CtlId : int {
     IdLabelLines, IdSort, IdSortDesc, IdFoldersFirst, IdShowHidden, IdThumbs, IdShowExt,
     IdTitleEdit = 1400, IdFolderEdit, IdBrowse, IdOpenExplorer, IdRemoveFrame, IdNewFrame, IdNewDesktopFrame, IdReturnAll,
     IdLock = 1500, IdSnap, IdHoverExpand, IdDrawToCreate, IdPushIcons, IdSaveIcons, IdRestoreIcons, IdAutostart,
-    IdOpenOnDblClick, IdDesktopStore, IdAddinStatus, IdTypeInFrames,
+    IdOpenOnDblClick, IdDesktopStore, IdAddinStatus, IdTypeInFrames, IdDrawMenu,
     IdOpenConfig = 1600, IdProjectPage, IdCheckUpdates, IdInstallUpdate, IdCancelUpdate, IdReleasePage, IdAutoUpdate,
     IdQuickHide = 1700, IdQuickHideIcons, IdQuickHideKey, IdPeekKey, IdRecoverIcons,
     IdRules = 1800, IdRuleGroup, IdSortNow,
@@ -959,6 +959,9 @@ void Impl::BuildBehavior() {
     dk.rows.push_back(MakeRow(RowKind::Control, L"Draw new frames by right-dragging on the desktop",
                               L"A normal right-click still opens the desktop menu",
                               {Add(ui::CreateToggle(panel, IdDrawToCreate, true), IdDrawToCreate)}));
+    dk.rows.push_back(MakeRow(RowKind::Control, L"Choose what a drawn frame shows from a menu",
+                              L"When you let go, a menu of the kinds of frame instead of the new frame's buttons",
+                              {Add(ui::CreateToggle(panel, IdDrawMenu, false), IdDrawMenu)}));
     dk.rows.push_back(MakeRow(RowKind::Control, L"Keep desktop icons out from under frames",
                               L"Covered icons move to the nearest free spot (turns off “Auto arrange icons”)",
                               {Add(ui::CreateToggle(panel, IdPushIcons, true), IdPushIcons)}));
@@ -1514,6 +1517,8 @@ void Impl::LoadValues() {
         }
         for (int id : {IdCleanupDays, IdCleanupFrame}) Enable(id, g.cleanup);
         SetVal(IdDrawToCreate, g.drawToCreate ? 1 : 0);
+        SetVal(IdDrawMenu, g.drawMenu ? 1 : 0);
+        Enable(IdDrawMenu, g.drawToCreate);
         SetVal(IdPushIcons, g.pushIcons ? 1 : 0);
         SetVal(IdDesktopStore, g.desktopStore == DesktopStore::Desktop ? 1 : 0);
         SetVal(IdAutostart, IsAutostartEnabled() ? 1 : 0);
@@ -2340,7 +2345,11 @@ void Impl::OnCommand(int id, int code, HWND from) {
             LoadValues();
         }
         break;
-    case IdDrawToCreate: if (changed) app.SetDrawToCreate(v != 0); break;
+    case IdDrawToCreate:
+        if (changed) app.SetDrawToCreate(v != 0);
+        Enable(IdDrawMenu, v != 0);
+        break;
+    case IdDrawMenu: if (changed) { app.Global().drawMenu = v != 0; app.SaveSoon(); } break;
     case IdDesktopStore:
         if (changed) {
             app.SetDesktopStore(v ? DesktopStore::Desktop : DesktopStore::Folder, hwnd);   // (asks first; "no" keeps it as it was)

@@ -33,8 +33,9 @@ struct IconResult final : JobResult {
     int frameId = 0;
     uint32_t gen = 0, uid = 0;
     ImagePtr img;
+    bool bin = false;
     void Apply() override {
-        if (Frame* f = App::Get().FindFrame(frameId)) f->OnIconResult(gen, uid, std::move(img));
+        if (Frame* f = App::Get().FindFrame(frameId)) f->OnIconResult(gen, uid, std::move(img), bin);
     }
 };
 
@@ -44,7 +45,7 @@ struct IconJob final : Job {
     uint32_t gen = 0, uid = 0;
     PidlPtr abs;
     int size = 0;
-    bool thumbs = false, link = false;
+    bool thumbs = false, link = false, checkBin = false;
     void Run() override {
         if (token->load() != gen) return;   // stale: the frame navigated or changed its view
         auto img = std::make_shared<Image>();
@@ -53,6 +54,7 @@ struct IconJob final : Job {
         r->frameId = frameId;
         r->gen = gen;
         r->uid = uid;
+        r->bin = checkBin && shell::ShowsRecycleBin(abs.get());
         if (ok) r->img = std::move(img);
         App::Get().Workers().PostResult(std::move(r));
     }
@@ -141,7 +143,7 @@ void PostEnumJob(int frameId, uint32_t navGen, LPCITEMIDLIST folder, bool showHi
 }
 
 void PostIconJob(int frameId, const std::shared_ptr<std::atomic<uint32_t>>& token, uint32_t gen, uint32_t uid,
-                 PidlPtr abs, int size, bool thumbnails, bool linkOverlay) {
+                 PidlPtr abs, int size, bool thumbnails, bool linkOverlay, bool checkBin) {
     auto j = std::make_unique<IconJob>();
     j->frameId = frameId;
     j->token = token;
@@ -151,6 +153,7 @@ void PostIconJob(int frameId, const std::shared_ptr<std::atomic<uint32_t>>& toke
     j->size = size;
     j->thumbs = thumbnails;
     j->link = linkOverlay;
+    j->checkBin = checkBin;
     App::Get().Workers().Post(std::move(j), false);
 }
 

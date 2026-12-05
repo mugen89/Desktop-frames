@@ -44,6 +44,8 @@ struct Item {
     // icon tint (Settings → Effects): the icon in the tint color, made from `tintSrc` with the settings in `tintKey`
     ImagePtr tinted, tintSrc;
     uint32_t tintKey = 0;
+    // its icon shows whether the Recycle Bin is empty (the bin, or a shortcut to it): loaded again when that changes
+    bool binIcon = false;
 };
 
 class Frame {
@@ -74,7 +76,8 @@ public:
     void BeginTitleRename();                         // inline edit of the title
 
     // Tabs. App manages the groups: every tab is a Frame with its own window and contents, and only the
-    // group's active tab is shown, in the group's place, with all the tabs in its title bar.
+    // group's active tab is shown, in the group's place: its title in the title bar, all the tabs in a strip under
+    // it (like a browser's tabs).
     bool IsTabbed() const { return m_s.group != 0; }
     int Group() const { return m_s.group; }
     bool IsActiveTab() const { return m_s.group == 0 || m_s.activeTab; }
@@ -87,6 +90,7 @@ public:
     void SetPrevTabId(int id) { m_prevTabId = id; }
     ImagePtr TitleIcon() const;                                 // what its title shows: the folder's icon, an emoji, none
     std::wstring TitleLine() const;                             // its title as shown: with the item count, UPPERCASE ...
+    std::wstring TabLabel() const;                              // its name on its tab (no item count)
     // The frame's note: the note button at the left of the title bar shows it in a card (note_card.h) - pointed at, or
     // clicked to write. Pinned, it is also shown under the title bar (NoteShown).
     void ShowNote(bool edit);                                   // (also the frame menu and the notes shortcut)
@@ -97,7 +101,7 @@ public:
     // Effects (Settings → Effects): the fades follow Peek, the settings and the frame panel.
     void RefreshEffects();
     std::wstring TipText() const;                               // what the title bar tooltip shows
-    int TabIdAt(POINT screenPt) const;                          // tab header under a point (frame id), 0 = none
+    int TabIdAt(POINT screenPt) const;                          // tab under a point (frame id), 0 = none
     void SetDropTab(int frameId);                               // drag & drop over a tab header (highlight)
     void SetMergeHover(bool on);                                // another frame would be dropped in as a tab
     void ContinueMoveFrom(POINT screenPt);                      // a tab pulled out of its group follows the mouse
@@ -145,7 +149,8 @@ public:
 
     // async results (UI thread)
     void OnEnumResult(uint32_t navGen, HRESULT hr, std::vector<ItemInfo>& items);
-    void OnIconResult(uint32_t gen, uint32_t uid, ImagePtr img);
+    void OnIconResult(uint32_t gen, uint32_t uid, ImagePtr img, bool bin);
+    void RefreshBinIcons();                          // the Recycle Bin went empty / full: the icons that show it
     void OnTitleIconResult(uint32_t folderGen, ImagePtr img);
     void OnInfoTipResult(uint32_t folderGen, uint32_t uid, const std::wstring& tip);
 
@@ -162,7 +167,7 @@ public:
 private:
     enum class State { Loading, Normal, NeedsFolder, Missing };
     enum class HitKind { None, Resize, Title, BtnBack, BtnCollapse, BtnMenu, BtnClose, Item, Empty, ScrollThumb, ScrollTrack, Header, Action, Tab,
-                         BtnPanel, Note, BtnNote };
+                         BtnPanel, Note, BtnNote, TabClose, TabAdd, TabMore };
     struct Hit {
         HitKind kind = HitKind::None;
         int index = -1;   // item / action / header column
@@ -174,6 +179,7 @@ private:
                       PendingTabDrag, TabDrag };
     struct Metrics {
         int titleH = 26, edge = 5, radius = 7, pad = 6;
+        int tabsH = 0, tabGap = 0;   // tabs: the strip under the title bar, and its room above the tabs
         int icon = 48, cellW = 84, cellH = 90, lines = 2, gap = 4, iconTop = 6;
         int rowH = 22, headerH = 0, colDate = 130, colSize = 76, colType = 120;
         int lineH = 16;
@@ -182,8 +188,13 @@ private:
     };
     struct Action { RECT rc{}; std::wstring text; int id = 0; bool primary = false; Mask mask; };
     enum ActionId { ActBrowse = 1, ActDesktop, ActDocuments, ActDownloads, ActPictures, ActCancel, ActRetry, ActRemove, ActDesktopItems,
-                    ActKeepEnclosed };
+                    ActKeepEnclosed, ActMore };
     struct TabSlot { int id = 0; RECT rc{}; bool active = false; Frame* frame = nullptr; };
+    struct TabStrip {
+        std::vector<TabSlot> slots;   // the tabs in the strip (all of them, unless they don't fit)
+        RECT add{};                   // "+": a new tab
+        RECT more{};                  // the tabs that don't fit: a list of all tabs (empty when they all fit)
+    };
     struct TabMask { int id = 0; std::wstring text; int width = -1; Mask mask; };
 
     static LRESULT CALLBACK WndProcThunk(HWND, UINT, WPARAM, LPARAM);
@@ -211,6 +222,7 @@ private:
     void Layout();
     void LayoutActions();
     RECT ViewRect() const;                 // scrollable item viewport (client coordinates)
+    int BandH() const { return m_m.titleH + m_m.tabsH; }   // above the contents: the title bar (+ the tab strip)
     RECT HeaderRect() const;
     bool IsCollapsedNow() const { return m_s.collapsed && !m_peek && !m_rolling; }   // (rolling: drawn open)
     RECT TargetWindowRect() const;
@@ -228,7 +240,8 @@ private:
     void Invalidate();
     void Render();
     void RenderTitle(Canvas& c);
-    void RenderTabs(Canvas& c, uint32_t fg, COLORREF ink);
+    void RenderTabStripBack(Canvas& c, uint32_t chrome);   // the strip in the title bar's color, the shown tab cut out
+    void RenderTabs(Canvas& c);                            // the tabs' names, icons and buttons
     void RenderContent(Canvas& c);
     void RenderItem(Canvas& c, Item& it, int index, int x, int y);
     void RenderHeader(Canvas& c);
@@ -250,9 +263,16 @@ private:
     void DrawGlyph(Canvas& c, Glyph g, const RECT& rc, uint32_t color, bool isSmall = false);
 
     // tabs
-    std::vector<TabSlot> TabSlots() const;           // tab headers in the title bar (client coordinates)
+    RECT TabStripRect() const;                       // the strip under the title bar (client coordinates)
+    TabStrip LayoutTabStrip() const;                 // where the tabs and the strip's buttons are
+    std::vector<TabSlot> TabSlots() const { return LayoutTabStrip().slots; }
+    RECT TabCloseRect(const RECT& tab) const;        // a tab's x (shown while the mouse is on that tab)
+    bool TabCloseFits(const RECT& tab) const;
+    RECT DraggedTabRect(const TabStrip& ts, const RECT& rc) const;   // a tab being dragged: where the mouse has it
     int TabSlotIndex(const std::vector<TabSlot>& slots, int frameId) const;
-    void DragTab(POINT pt);                          // Shift+drag: reorder, or pull the tab out of the group
+    void DragTab(POINT pt);                          // dragging a tab: along the strip, or out of the frame
+    void ShowTabList();                              // the tabs that don't fit: a menu of all tabs
+    void ShowMoreChoices();                          // the new frame's "…": smart frames
     void UpdateMergeTarget(POINT screenPt);          // moving: another frame under the mouse takes this one as tabs
     void ClearMergeTarget();
     void OnTitleChanged();                           // title text or icon changed (the group's tab strip too)
@@ -349,6 +369,7 @@ private:
     UINT m_dpi = 96;
     Metrics m_m;
     HFONT m_fontLabel = nullptr, m_fontLabelBold = nullptr, m_fontTitle = nullptr;   // owned by App's cache
+    HFONT m_fontTab = nullptr;   // the tabs' names: the title's font, not bold
     int m_titleLineH = 16;
     int m_zoomAccum = 0;
     RECT m_wr{};                 // current window rect (collapsed => title bar only)

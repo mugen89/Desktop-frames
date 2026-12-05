@@ -60,6 +60,7 @@ enum : UINT {
     WM_DF_UPDATE,                 // controller: update check / download result (see updater.h)
     WM_DF_FILEJOBS,               // controller: run the queued file moves of own-folder frames (App::QueueFileJob)
     WM_DF_MOVETOFRAME,            // controller: "Move to frame" picked in Explorer's menu (App::m_moveRequests)
+    WM_DF_BINCHANGED,             // controller: the Recycle Bin's icon may have changed (registry watch)
 };
 
 // PIDL ownership helper

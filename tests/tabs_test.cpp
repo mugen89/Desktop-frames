@@ -110,6 +110,28 @@ public:
         return r;
     }
     static int TitleH(Frame* f) { return f->m_m.titleH; }
+    static int TabsH(Frame* f) { return f->m_m.tabsH; }
+    static std::wstring TitleMaskText(Frame* f) { return f->m_titleMaskText; }
+    static RECT ToScreen(Frame* f, RECT r) {
+        if (!IsRectEmpty(&r)) MapWindowPoints(f->Hwnd(), nullptr, reinterpret_cast<POINT*>(&r), 2);
+        return r;
+    }
+    static RECT StripRect(Frame* f) { return ToScreen(f, f->TabStripRect()); }
+    static RECT AddRect(Frame* f) { return ToScreen(f, f->LayoutTabStrip().add); }
+    static RECT MoreRect(Frame* f) { return ToScreen(f, f->LayoutTabStrip().more); }
+    static RECT CloseRect(Frame* f, int i) {
+        const auto s = f->TabSlots();
+        return i >= 0 && i < (int)s.size() ? ToScreen(f, f->TabCloseRect(s[i].rc)) : RECT{};
+    }
+    static RECT ViewRectScreen(Frame* f) { return ToScreen(f, f->ViewRect()); }
+    static int HitAt(Frame* f, POINT screen) {
+        POINT c = screen;
+        ScreenToClient(f->Hwnd(), &c);
+        return (int)f->HitTest(c).kind;
+    }
+    static bool IsTabCloseAt(Frame* f, POINT screen) { return HitAt(f, screen) == (int)Frame::HitKind::TabClose; }
+    static bool IsTitleAt(Frame* f, POINT screen) { return HitAt(f, screen) == (int)Frame::HitKind::Title; }
+    static bool IsTabAt(Frame* f, POINT screen) { return HitAt(f, screen) == (int)Frame::HitKind::Tab; }
     static int InsertMark(Frame* f) { return f->m_insertMark; }
     static void EndRename(Frame* f) { f->EndRename(false); }
     static bool Renaming(Frame* f) { return f->m_renameEdit != nullptr; }
@@ -351,6 +373,28 @@ static void TestTabs() {
     Check(Visible(gamma) && !Visible(beta), L"only the active tab (Gamma) is shown");
     Check(Ids(FrameTest::TabIds(gamma)) == L"3,2", L"tab order Gamma, Beta (got %s)", Ids(FrameTest::TabIds(gamma)).c_str());
     Check(FrameTest::TabRects(gamma).size() == 2, L"tab strip has 2 tab headers");
+    {
+        const RECT wr = gamma->WindowRect();
+        const auto rects = FrameTest::TabRects(gamma);
+        const int th = FrameTest::TitleH(gamma), sh = FrameTest::TabsH(gamma);
+        Check(sh > 0 && rects.size() == 2 && rects[0].top >= wr.top + th && rects[0].bottom == wr.top + th + sh && rects[1].left >= rects[0].right,
+              L"the tabs are in a strip under the title bar, side by side (title bar %d px, strip %d px)", th, sh);
+        SendMouse(gamma, WM_MOUSEMOVE, POINT{wr.left + 60, wr.top + th / 2}, 0);
+        FrameTest::Render(gamma);
+        const std::wstring title = FrameTest::TitleMaskText(gamma);
+        Check(title == gamma->TitleLine(), L"the title bar shows the shown tab's title only (\"%s\")", title.c_str());
+        const RECT vr = FrameTest::ViewRectScreen(gamma);
+        Check(vr.top >= wr.top + th + sh, L"the contents start under the strip");
+        const RECT strip = FrameTest::StripRect(gamma), add = FrameTest::AddRect(gamma), more = FrameTest::MoreRect(gamma);
+        Check(!IsRectEmpty(&add) && add.left >= rects[1].right && IsRectEmpty(&more), L"\"+\" (new tab) after the tabs; no list of tabs (they fit)");
+        const POINT freePt{strip.right - 30, (strip.top + strip.bottom) / 2};
+        const POINT onTab = Center(rects[1]);
+        Check(FrameTest::IsTitleAt(gamma, freePt) && FrameTest::IsTabAt(gamma, onTab),
+              L"the free part of the strip acts like the title bar (it moves the frame); a tab is a tab");
+        const POINT onTitle{wr.left + 60, wr.top + th / 2};
+        Check(gamma->TabIdAt(onTab) == beta->Id() && gamma->TabIdAt(onTitle) == 0 && gamma->TabIdAt(freePt) == 0,
+              L"drag and drop finds the tab under the mouse in the strip (not in the title bar)");
+    }
     Capture(gamma, L"01_group_loaded");
 
     // 2. Click on Beta's tab header switches
@@ -391,17 +435,17 @@ static void TestTabs() {
         Capture(alpha, L"04_merged");
     }
 
-    // 4. Drag the whole Beta/Gamma group (by a tab, no Shift) onto the Alpha/Epsilon frame
+    // 4. Drag the whole Beta/Gamma group by its title bar onto the Alpha/Epsilon frame
     {
         Frame* shown = A().ActiveTab(beta->Group());
-        const RECT tr = FrameTest::TabRects(shown)[0];
-        const POINT grab = Center(tr);
+        const RECT sr = shown->WindowRect();
+        const POINT grab{sr.left + 60, sr.top + FrameTest::TitleH(shown) / 2};
         SendMouse(shown, WM_MOUSEMOVE, grab, 0);
         SendMouse(shown, WM_LBUTTONDOWN, grab, MK_LBUTTON);
         const POINT target = Center(alpha->WindowRect());
         for (int i = 1; i <= 8; ++i)
             SendMouse(shown, WM_MOUSEMOVE, POINT{grab.x + (target.x - grab.x) * i / 8, grab.y + (target.y - grab.y) * i / 8}, MK_LBUTTON);
-        Check(FrameTest::MergeTarget(shown) == alpha->Id(), L"a tabbed frame dragged by a tab header over another frame (no Shift) moves as a whole");
+        Check(FrameTest::MergeTarget(shown) == alpha->Id(), L"a tabbed frame dragged by its title bar over another frame moves as a whole");
         SendMouse(shown, WM_LBUTTONUP, target, 0);
         Pump(80);
         const auto members = A().GroupMembers(alpha->Group());
@@ -419,19 +463,19 @@ static void TestTabs() {
     Frame* shown = A().ActiveTab(alpha->Group());
     const int gid = alpha->Group();
 
-    // 5. Shift+drag reorder: move the first tab to the end
+    // 5. Dragging a tab along the strip (as in a browser) reorders: move the first tab to the end
     {
         auto rects = FrameTest::TabRects(shown);
         const POINT grab = Center(rects[0]);
-        SendMouse(shown, WM_LBUTTONDOWN, grab, MK_LBUTTON | MK_SHIFT);
+        SendMouse(shown, WM_LBUTTONDOWN, grab, MK_LBUTTON);
         const POINT end{rects.back().right - 4, grab.y};
-        for (int i = 1; i <= 10; ++i) SendMouse(shown, WM_MOUSEMOVE, POINT{grab.x + (end.x - grab.x) * i / 10, grab.y}, MK_LBUTTON | MK_SHIFT);
-        Capture(shown, L"06_shift_drag_reorder");
+        for (int i = 1; i <= 10; ++i) SendMouse(shown, WM_MOUSEMOVE, POINT{grab.x + (end.x - grab.x) * i / 10, grab.y}, MK_LBUTTON);
+        Capture(shown, L"06_drag_reorder");
         SendMouse(shown, WM_LBUTTONUP, end, 0);
         Pump(30);
         std::vector<int> ids;
         for (Frame* m : A().GroupMembers(gid)) ids.push_back(m->Id());
-        Check(Ids(ids) == L"1,3,2,5", L"Shift+drag moved Epsilon from first to last (got %s)", Ids(ids).c_str());
+        Check(Ids(ids) == L"1,3,2,5", L"dragging a tab along the strip moved Epsilon from first to last (got %s)", Ids(ids).c_str());
         Check(A().GroupMembers(gid).size() == 4 && !eps->IsActiveTab(), L"reordering did not switch or detach");
     }
 
@@ -457,7 +501,7 @@ static void TestTabs() {
         Check(A().ActiveTab(gid) == m.front() && Visible(m.front()), L"Ctrl+Tab on the last tab wraps to the first");
     }
 
-    // 7. Shift+drag a tab out of the title bar: it becomes a frame that follows the mouse
+    // 7. Drag a tab out of the strip: it becomes a frame that follows the mouse
     {
         shown = A().ActiveTab(gid);
         auto rects = FrameTest::TabRects(shown);
@@ -465,10 +509,10 @@ static void TestTabs() {
         // pull out Gamma (not necessarily the shown one)
         int gi = (int)(std::find(ids.begin(), ids.end(), 3) - ids.begin());
         const POINT grab = Center(rects[gi]);
-        SendMouse(shown, WM_LBUTTONDOWN, grab, MK_LBUTTON | MK_SHIFT);
+        SendMouse(shown, WM_LBUTTONDOWN, grab, MK_LBUTTON);
         const POINT out1{grab.x + 10, grab.y + 120};
-        SendMouse(shown, WM_MOUSEMOVE, POINT{grab.x + 5, grab.y + 10}, MK_LBUTTON | MK_SHIFT);
-        SendMouse(shown, WM_MOUSEMOVE, out1, MK_LBUTTON | MK_SHIFT);
+        SendMouse(shown, WM_MOUSEMOVE, POINT{grab.x + 5, grab.y + 10}, MK_LBUTTON);
+        SendMouse(shown, WM_MOUSEMOVE, out1, MK_LBUTTON);
         Pump(30);
         Check(!gamma->IsTabbed() && Visible(gamma) && FrameTest::Moving(gamma), L"pulled out: Gamma is a frame of its own, following the mouse");
         Check(A().GroupMembers(gid).size() == 3, L"the frame has 3 tabs left");
@@ -528,10 +572,10 @@ static void TestTabs() {
         Frame* act = A().ActiveTab(gid);
         A().UpdateFrames(act->Id(), [](FrameSettings& s) { s.view = ViewMode::Details; });
         Check(hidden->Settings().view != ViewMode::Details, L"the view stays per tab");
-        // move the frame with the mouse (plain drag on a tab header): the hidden tabs follow when it ends
+        // move the frame with the mouse (by its title bar): the hidden tabs follow when it ends
         const RECT r0 = act->WindowRect();
-        auto tabs = FrameTest::TabRects(act);
-        const POINT g2 = Center(tabs.front());
+        const POINT g2{r0.left + 60, r0.top + FrameTest::TitleH(act) / 2};
+        SendMouse(act, WM_MOUSEMOVE, g2, 0);
         SendMouse(act, WM_LBUTTONDOWN, g2, MK_LBUTTON);
         SendMouse(act, WM_MOUSEMOVE, POINT{g2.x + 30, g2.y + 40}, MK_LBUTTON);
         SendMouse(act, WM_MOUSEMOVE, POINT{g2.x + 60, g2.y + 80}, MK_LBUTTON);
@@ -551,13 +595,18 @@ static void TestTabs() {
         Check(!act->Settings().collapsed, L"expanding again expands all tabs");
     }
 
-    // 10. New tab (asks what to show), cancel it; new tab -> folder
+    // 10. "+" in the strip: a new tab (asks what to show), cancel it; new tab -> folder
     {
         Frame* host = A().ActiveTab(gid);
-        Frame* nt = A().NewTab(host);
+        const POINT plus = Center(FrameTest::AddRect(host));
+        SendMouse(host, WM_MOUSEMOVE, plus, 0);
+        SendMouse(host, WM_LBUTTONDOWN, plus, MK_LBUTTON);
+        SendMouse(host, WM_LBUTTONUP, plus, 0);
         Pump(50);
+        Frame* nt = A().ActiveTab(gid);
+        if (nt == host) nt = nullptr;
         Check(nt && nt->IsTabbed() && nt->Group() == gid && nt->IsActiveTab() && nt->NeedsFolder() && Visible(nt) && !Visible(host),
-              L"New tab: an empty tab that asks what to show, shown in the frame");
+              L"\"+\" in the strip: an empty tab that asks what to show, shown in the frame");
         Check(nt && nt->DisplayTitle() == L"New tab", L"its title is \"New tab\"");
         Capture(nt, L"09_new_tab");
         const int ntId = nt ? nt->Id() : -1;
@@ -568,6 +617,36 @@ static void TestTabs() {
         nt2->SetRootFolder(g_work + L"\\data\\Zeta");
         Pump(300);
         Check(nt2->IsTabbed() && !nt2->NeedsFolder() && nt2->DisplayTitle() == L"Zeta", L"New tab -> folder: tab \"Zeta\"");
+    }
+
+    // 10b. The x of the tab under the mouse; more tabs than fit in a narrow frame
+    {
+        Frame* host = A().ActiveTab(gid);
+        Pump(100);
+        const auto rects = FrameTest::TabRects(host);
+        const int other = host == A().GroupMembers(gid)[0] ? 1 : 0;
+        SendMouse(host, WM_MOUSEMOVE, Center(rects[other]), 0);
+        const RECT x = FrameTest::CloseRect(host, other);
+        Check(FrameTest::IsTabCloseAt(host, Center(x)), L"the tab under the mouse has its x (Remove tab)");
+        SendMouse(host, WM_MOUSEMOVE, Center(x), 0);
+        Capture(host, L"10_tab_close");
+        const RECT wide = host->Settings().rect;
+        RECT narrow = wide;
+        narrow.right = narrow.left + 220;
+        host->SetGeometry(narrow, false);
+        A().OnFrameGeometryChanged(host);
+        Pump(30);
+        const auto shownTabs = FrameTest::TabIds(host);
+        const RECT more = FrameTest::MoreRect(host);
+        const bool hasShown = std::find(shownTabs.begin(), shownTabs.end(), host->Id()) != shownTabs.end();
+        Check(!IsRectEmpty(&more) && shownTabs.size() < A().GroupMembers(gid).size() && hasShown,
+              L"too narrow for all %zu tabs: %zu in the strip (with the one you see) and the list of all tabs",
+              A().GroupMembers(gid).size(), shownTabs.size());
+        SendMouse(host, WM_MOUSEMOVE, Center(more), 0);
+        Capture(host, L"11_more_tabs");
+        host->SetGeometry(wide, false);
+        A().OnFrameGeometryChanged(host);
+        Pump(30);
     }
 
     // 11. Remove a tab, then the group falls back to a plain frame when one tab is left

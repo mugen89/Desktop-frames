@@ -334,63 +334,82 @@ int Frame::TabSlotIndex(const std::vector<TabSlot>& slots, int frameId) const {
     return -1;
 }
 
-// Tab headers: as wide as their title (within limits), shrinking evenly when they don't fit. They always
-// leave room for the title bar buttons (so nothing moves when they appear). The frame is moved by
-// dragging the free title bar or any tab (Shift+drag moves a tab).
-std::vector<Frame::TabSlot> Frame::TabSlots() const {
-    std::vector<TabSlot> out;
-    if (!IsTabbed() || m_m.titleH <= 0 || !m_hwnd) return out;
+RECT Frame::TabStripRect() const {
+    return RECT{0, m_m.titleH, RcW(m_wr), m_m.titleH + m_m.tabsH};
+}
+
+// The strip of tabs under the title bar, like a browser's: tabs of one width - as wide as the longest name needs,
+// within limits - that get narrower together when they don't fit, then "+" (a new tab). When they don't fit even
+// at their narrowest, the strip shows the ones around the tab you see and "⌄" at the right lists them all.
+Frame::TabStrip Frame::LayoutTabStrip() const {
+    TabStrip ts;
+    if (!IsTabbed() || m_m.tabsH <= 0 || !m_hwnd) return ts;
     const std::vector<Frame*> members = App::Get().GroupMembers(m_s.group);
     const int n = (int)members.size();
-    if (n == 0) return out;
+    if (n == 0) return ts;
     const auto P = [this](int v) { return Px(v, m_dpi); };
-    const int W = RcW(m_wr), th = m_m.titleH;
-    const int h = std::max(P(16), th - P(8)), y = (th - h) / 2;
-    const int left = (NoteButtonShown() ? ButtonRect(HitKind::BtnNote).right : !m_history.empty() ? ButtonRect(HitKind::BtnBack).right : 0) + P(4);
-    const int right = ButtonRect(HitKind::BtnPanel).left - P(4);
-    const int gap = P(2), pad = P(8), iconW = P(16) + P(5), minW = P(30), maxW = P(190);
-    const int avail = std::max(n * minW, right - left - gap * (n - 1));
-
-    std::vector<int> want(n), w(n);
+    const int W = RcW(m_wr);
+    const int top = m_m.titleH + m_m.tabGap, bottom = m_m.titleH + m_m.tabsH;
+    const int left = P(8), right = std::max(left, W - P(8));
+    const int btn = std::max(P(16), std::min(P(24), bottom - top - P(2)));   // "+" and "⌄"
+    const int by = top + (bottom - top - btn) / 2;
+    const int addRoom = btn + P(8);
+    const int minW = P(48), maxW = P(180);
     TextRenderer& tr = App::Get().Text();
-    for (int i = 0; i < n; ++i) {
-        const Frame* f = members[i];
-        const int text = tr.TextWidth(m_fontTitle, f->TitleLine(), TitleSpacingPx());
-        want[i] = Clamp(2 * pad + text + (f->TitleIcon() ? iconW : 0), P(48), maxW);
+    int need = P(96);   // the longest name: its icon, the name and the x
+    for (const Frame* f : members) {
+        const ImagePtr icon = f->TitleIcon();
+        need = std::max(need, P(12) + (icon ? icon->w + P(6) : 0) + tr.TextWidth(m_fontTab, f->TabLabel()) + P(8) + P(16) + P(8));
     }
-    // Share the room: narrow tabs keep their width, the others split what is left.
-    std::vector<int> order(n);
-    for (int i = 0; i < n; ++i) order[i] = i;
-    std::sort(order.begin(), order.end(), [&](int a, int b) { return want[a] < want[b]; });
-    int remaining = avail, count = n;
-    for (int i : order) {
-        const int share = remaining / std::max(1, count);
-        w[i] = std::max(minW, std::min(want[i], share));
-        remaining -= w[i];
-        --count;
+    need = std::min(need, maxW);
+    int avail = std::max(0, right - left - addRoom);
+    int first = 0, count = n;
+    if (avail < n * minW) {   // too many to fit: the ones around the tab you see, and the list of all
+        ts.more = RECT{right - btn, by, right, by + btn};
+        avail = std::max(0, avail - btn - P(4));
+        count = Clamp(avail / minW, 1, n);
+        int shown = 0;
+        for (int i = 0; i < n; ++i)
+            if (members[i] == this) shown = i;
+        first = shown < count ? 0 : shown - count + 1;
     }
-    int total = gap * (n - 1);
-    for (int v : w) total += v;
+    const int w = std::max(std::min(need, avail / count), std::min(minW, avail));
     int x = left;
-    if (m_s.titleAlign == TitleAlign::Center) x = std::max(left, std::min((W - total) / 2, right - total));
-    else if (m_s.titleAlign == TitleAlign::Right) x = std::max(left, right - total);
-    for (int i = 0; i < n; ++i) {
+    for (int i = first; i < first + count; ++i) {
         TabSlot s;
         s.id = members[i]->Id();
         s.frame = members[i];
         s.active = members[i] == this;
-        s.rc = RECT{x, y, x + w[i], y + h};
-        out.push_back(s);
-        x += w[i] + gap;
+        s.rc = RECT{x, top, x + w, bottom};
+        ts.slots.push_back(s);
+        x += w;
     }
+    ts.add = RECT{x + P(4), by, x + P(4) + btn, by + btn};
+    return ts;
+}
+
+RECT Frame::TabCloseRect(const RECT& tab) const {
+    const int s = Px(16, m_dpi), r = tab.right - Px(8, m_dpi), y = (tab.top + tab.bottom - s) / 2;
+    return RECT{r - s, y, r, y + s};
+}
+
+bool Frame::TabCloseFits(const RECT& tab) const { return RcW(tab) >= Px(64, m_dpi); }
+
+// A tab being dragged is drawn where the mouse has it, along the strip.
+RECT Frame::DraggedTabRect(const TabStrip& ts, const RECT& rc) const {
+    if (ts.slots.empty()) return rc;
+    const int l = ts.slots.front().rc.left, r = ts.slots.back().rc.right;
+    RECT out = rc;
+    OffsetRect(&out, Clamp(m_dragTabX - m_dragTabGrabX, l, std::max(l, r - (int)RcW(rc))) - rc.left, 0);
     return out;
 }
 
 int Frame::TabIdAt(POINT screenPt) const {
-    if (!IsTabbed() || !m_hwnd) return 0;
+    if (!IsTabbed() || !m_hwnd || IsCollapsedNow()) return 0;
     POINT pt = screenPt;
     ScreenToClient(m_hwnd, &pt);
-    if (pt.y < 0 || pt.y >= m_m.titleH) return 0;
+    const RECT strip = TabStripRect();
+    if (!PtInRect(&strip, pt)) return 0;
     for (const TabSlot& s : TabSlots())
         if (PtInRect(&s.rc, pt)) return s.id;
     return 0;
@@ -441,15 +460,16 @@ void Frame::ClearMergeTarget() {
     Invalidate();
 }
 
-// Shift+drag of a tab header: along the title bar it changes the tab order; pulled away from the
-// title bar it leaves the group and becomes a frame of its own that follows the mouse.
+// Dragging a tab, as in a browser: along the strip it changes the tab order; pulled away from the strip (or out of
+// the frame at a side) it leaves the group and becomes a frame of its own that follows the mouse.
 void Frame::DragTab(POINT pt) {
     m_dragTabX = pt.x;
-    const int away = Px(28, m_dpi);   // this far from the title bar, the tab leaves the frame
+    const int away = Px(28, m_dpi);   // this far from the strip, the tab leaves the frame
     const int W = RcW(m_wr);
     Frame* tab = App::Get().FindFrame(m_dragTabId);
     if (!tab || !IsTabbed() || tab->Group() != m_s.group) { CancelMode(); return; }
-    if (pt.y < -away || pt.y > m_m.titleH + away || pt.x < -away || pt.x > W + away) {
+    const RECT strip = TabStripRect();
+    if (pt.y < strip.top - away || pt.y > strip.bottom + away || pt.x < -away || pt.x > W + away) {
         POINT sp = pt;
         ClientToScreen(m_hwnd, &sp);
         const int grab = m_dragTabGrabX;
@@ -707,18 +727,22 @@ ImagePtr Frame::TitleIcon() const {
     return m_titleEmoji ? m_titleEmoji : m_titleIcon;
 }
 
+static std::wstring UpperCase(const std::wstring& t) {
+    if (t.empty()) return t;
+    std::wstring up(t.size() * 2 + 8, L'\0');
+    const int n = LCMapStringEx(LOCALE_NAME_USER_DEFAULT, LCMAP_UPPERCASE | LCMAP_LINGUISTIC_CASING, t.c_str(), (int)t.size(), up.data(),
+                                (int)up.size(), nullptr, nullptr, 0);
+    return n > 0 ? std::wstring(up.c_str(), (size_t)n) : t;
+}
+
 std::wstring Frame::TitleLine() const {
     std::wstring t = TitleText();
     // (also while a refresh runs: the count does not blink)
     if (m_s.titleCount && m_state == State::Normal) t += L"  ·  " + std::to_wstring(m_items.size());
-    if (m_s.titleUpper && !t.empty()) {
-        std::wstring up(t.size() * 2 + 8, L'\0');
-        const int n = LCMapStringEx(LOCALE_NAME_USER_DEFAULT, LCMAP_UPPERCASE | LCMAP_LINGUISTIC_CASING, t.c_str(), (int)t.size(), up.data(),
-                                    (int)up.size(), nullptr, nullptr, 0);
-        if (n > 0) t.assign(up.c_str(), (size_t)n);
-    }
-    return t;
+    return m_s.titleUpper ? UpperCase(t) : t;
 }
+
+std::wstring Frame::TabLabel() const { return m_s.titleUpper ? UpperCase(TitleText()) : TitleText(); }
 
 std::wstring Frame::SeveralTitle() const {
     const std::vector<std::wstring> all = ShownFolders();
@@ -955,6 +979,7 @@ void Frame::OnEnumResult(uint32_t navGen, HRESULT hr, std::vector<ItemInfo>& inf
                 prev.iconState == Item::IconReady) {
                 it->icon = prev.icon;
                 it->iconState = Item::IconReady;
+                it->binIcon = prev.binIcon;
             }
             if (prev.name == info.name) {
                 it->label = std::move(prev.label);
@@ -1494,14 +1519,29 @@ void Frame::ResetIcons() {
     Invalidate();
 }
 
-void Frame::OnIconResult(uint32_t gen, uint32_t uid, ImagePtr img) {
+void Frame::OnIconResult(uint32_t gen, uint32_t uid, ImagePtr img, bool bin) {
     if (!m_hwnd || gen != m_token->load()) return;
     auto f = m_byUid.find(uid);
     if (f == m_byUid.end()) return;
     Item& it = *f->second;
     it.icon = std::move(img);
     it.iconState = it.icon ? Item::IconReady : Item::IconFailed;
+    it.binIcon = bin;
     Invalidate();
+}
+
+// The Recycle Bin went empty or full: the icons that show it are loaded again (each keeps its old picture until the
+// new one is there) - also the title icon of a frame that shows the bin itself.
+void Frame::RefreshBinIcons() {
+    bool any = false;
+    for (auto* list : {&m_items, &m_typeHidden})
+        for (auto& it : *list)
+            if (it->binIcon && it->iconState != Item::IconNone) {
+                it->iconState = Item::IconNone;
+                any = true;
+            }
+    if (m_cur && shell::IsRecycleBin(m_cur.get())) PostTitleIconJob(m_s.id, m_folderGen, m_cur.get(), Px(16, m_dpi));
+    if (any) Invalidate();
 }
 
 void Frame::OnTitleIconResult(uint32_t folderGen, ImagePtr img) {
@@ -1604,7 +1644,9 @@ void Frame::RequestIcon(Item& it) {
     const bool thumbs = m_s.thumbnails && m_m.icon >= Px(32, m_dpi);
     // A DeskFrames link stands for the item itself (This PC, the Recycle Bin ...): no shortcut arrow.
     const bool arrow = (it.attrs & SFGAO_LINK) && !(IsItemsView() && IsLinkFile(it.key));
-    PostIconJob(m_s.id, m_token, m_token->load(), it.uid, std::move(abs), m_m.icon, thumbs, arrow);
+    // (only shortcuts and items that are not files can be the Recycle Bin, whose icon shows whether it is empty)
+    const bool maybeBin = (it.attrs & SFGAO_LINK) || !(it.attrs & SFGAO_FILESYSTEM);
+    PostIconJob(m_s.id, m_token, m_token->load(), it.uid, std::move(abs), m_m.icon, thumbs, arrow, maybeBin);
 }
 
 void Frame::RequestInfoTip(int index) {
@@ -1632,6 +1674,7 @@ void Frame::UpdateMetrics() {
     m_fontLabelBold = lb.font;
     m_fontTitle = tf.font;
     m_titleLineH = tf.lineH;
+    m_fontTab = (m_s.titleBold ? app.GetFont(m_s.titleFont, titleH, FW_NORMAL, m_s.titleItalic) : tf).font;
 
     Metrics& m = m_m;
     m.lineH = lf.lineH;
@@ -1641,6 +1684,11 @@ void Frame::UpdateMetrics() {
     const int barMin = m_s.titleBar == 0 ? P(22) : m_s.titleBar == 2 ? P(36) : P(28);
     const int barPad = m_s.titleBar == 0 ? P(6) : m_s.titleBar == 2 ? P(20) : P(12);
     m.titleH = titleBand ? std::max(barMin, tf.lineH + barPad) : 0;
+    // Tabs: their strip under the title bar (slim / normal / tall like it), the tabs a little below its top.
+    m.tabGap = IsTabbed() ? (m_s.titleBar == 0 ? P(3) : P(5)) : 0;
+    m.tabsH = IsTabbed() ? m.tabGap + std::max(m_s.titleBar == 0 ? P(22) : m_s.titleBar == 2 ? P(30) : P(26),
+                                               tf.lineH + (m_s.titleBar == 0 ? P(6) : m_s.titleBar == 2 ? P(14) : P(10)))
+                         : 0;
     m.edge = P(6);
     m.radius = P(Clamp(m_s.radius, 0, 20));
     const float sp = m_s.spacing == 0 ? 0.6f : (m_s.spacing == 2 ? 1.45f : 1.0f);
@@ -1687,18 +1735,18 @@ RECT Frame::TargetWindowRect() const {
 
 RECT Frame::ViewRect() const {
     const int W = RcW(m_wr), H = RcH(m_wr);
-    const int top = std::min(H, m_m.titleH + m_noteH + m_m.headerH);
+    const int top = std::min(H, BandH() + m_noteH + m_m.headerH);
     return RECT{1, top, std::max(1, W - 1), std::max(top, H - 1)};
 }
 
 RECT Frame::HeaderRect() const {
     const int W = RcW(m_wr), H = RcH(m_wr);
-    return RECT{1, std::min(H, m_m.titleH + m_noteH), std::max(1, W - 1), std::min(H, m_m.titleH + m_noteH + m_m.headerH)};
+    return RECT{1, std::min(H, BandH() + m_noteH), std::max(1, W - 1), std::min(H, BandH() + m_noteH + m_m.headerH)};
 }
 
 RECT Frame::NoteRect() const {
     const int W = RcW(m_wr), H = RcH(m_wr);
-    return RECT{1, std::min(H, m_m.titleH), std::max(1, W - 1), std::min(H, m_m.titleH + m_noteH)};
+    return RECT{1, std::min(H, BandH()), std::max(1, W - 1), std::min(H, BandH() + m_noteH)};
 }
 
 bool Frame::NoteShown() const {
@@ -1781,7 +1829,7 @@ void Frame::LayoutActions() {
         if (n) defs.push_back({ActKeepEnclosed, n == 1 ? std::wstring(L"Keep this icon here") : L"Keep these " + std::to_wstring(n) + L" icons here"});
         else defs.push_back({ActDesktopItems, L"Desktop icons"});
         defs.insert(defs.end(), {{ActBrowse, L"Choose folder…"}, {ActDesktop, L"Desktop folder"}, {ActDocuments, L"Documents"},
-                                 {ActDownloads, L"Downloads"}, {ActPictures, L"Pictures"}, {ActCancel, L"Cancel"}});
+                                 {ActDownloads, L"Downloads"}, {ActPictures, L"Pictures"}, {ActMore, L"…"}, {ActCancel, L"Cancel"}});
     } else if (HasOwnFolder()) {   // its own folder is gone: made again (empty), or the frame goes - no other folder
         defs = {{ActRetry, L"Make the folder again"}, {ActRemove, IsTabbed() ? L"Remove tab" : L"Remove frame"}};
     } else {
@@ -2449,6 +2497,7 @@ void Frame::Render() {
     } else {
         c.FillRoundRect(0, 0, W, th, r, Premul(titleColor, titleA), CornerTop);
         FillBody(c, th, H, CornerBottom, bodyA);
+        if (m_m.tabsH > 0) RenderTabStripBack(c, Premul(titleColor, titleA));   // (the tab you see keeps the body's background)
     }
     if (m_s.glass) RenderGlass(c, H);
     if (m_mergeHover) {   // a frame dragged over this one would become a tab here
@@ -2472,6 +2521,7 @@ void Frame::Render() {
 
     if (titleShown) {
         RenderTitle(c);
+        if (m_m.tabsH > 0 && !IsCollapsedNow() && H > th) RenderTabs(c);
     } else if (m_m.titleH <= 0 && m_mouseInside && !App::Get().Global().locked) {
         // No title bar: show a small grip so the frame can still be dragged around.
         const int gw = Px(36, m_dpi), gh = Px(4, m_dpi), gy = Px(4, m_dpi);
@@ -2523,12 +2573,6 @@ void Frame::RenderTitle(Canvas& c) {
         DrawGlyph(c, Glyph::More, bm, fg);
         DrawGlyph(c, Glyph::Close, bx, closeHot ? Premul(RGB(255, 255, 255), 255) : fg);
     }
-    if (IsTabbed()) {   // the tabs take the place of the title
-        RenderTabs(c, fg, ink);
-        c.ResetClip();
-        return;
-    }
-
     // Title: folder icon + text, kept clear of the buttons; aligned left / center / right.
     const int left = noteButton ? ButtonRect(HitKind::BtnNote).right + P(4) : canBack ? ButtonRect(HitKind::BtnBack).right + P(4) : P(10);
     const int right = buttons ? ButtonRect(HitKind::BtnPanel).left - P(4) : W - P(10);
@@ -2556,83 +2600,119 @@ void Frame::RenderTitle(Canvas& c) {
     c.ResetClip();
 }
 
-void Frame::RenderTabs(Canvas& c, uint32_t fg, COLORREF ink) {
-    const std::vector<TabSlot> slots = TabSlots();
-    if (slots.empty()) return;
-    const auto P = [this](int v) { return Px(v, m_dpi); };
-    const COLORREF text = TitleTextRgb();
-    const float rad = (float)P(5);
-    const int pad = P(8), iconGap = P(5);
-    const bool dragging = m_mode == Mode::TabDrag;
-    const int stripL = slots.front().rc.left, stripR = slots.back().rc.right;
-    std::vector<TabMask> masks;
-    masks.reserve(slots.size());
-    // Folder icons on all tabs only when every tab has room for its icon and whole name: crowded tabs
-    // give the room to the names (all alike).
-    bool icons = true;
-    for (const TabSlot& s : slots) {
-        const ImagePtr icon = s.frame->TitleIcon();
-        if (icon && App::Get().Text().TextWidth(m_fontTitle, s.frame->TitleLine(), TitleSpacingPx()) + icon->w + iconGap > RcW(s.rc) - 2 * pad)
-            icons = false;
-    }
+// The tab strip's background: the title bar's color - but the tab you see is cut out of it (rounded at the top, its
+// feet curving out into the body), so it keeps the body's background and joins the contents, like a browser's tab.
+void Frame::RenderTabStripBack(Canvas& c, uint32_t chrome) {
+    const TabStrip ts = LayoutTabStrip();
+    RECT a{};
+    for (const TabSlot& s : ts.slots)
+        if (s.active) a = s.rc;
+    if (m_mode == Mode::TabDrag && m_dragTabId == m_s.id && !IsRectEmpty(&a)) a = DraggedTabRect(ts, a);
+    const bool cut = !IsRectEmpty(&a);
+    const float rt = (float)Px(7, m_dpi), rf = (float)Px(6, m_dpi);
+    auto cover = [](float v) { return (int)std::lround(Clamp(v + 0.5f, 0.f, 1.f) * 255.f); };
+    c.ReplaceFill(TabStripRect(), chrome, [&](int x, int y) -> int {
+        if (!cut) return 0;
+        const float fx = x + 0.5f, fy = y + 0.5f;
+        if (fy < a.top) return 0;
+        if (fx >= a.left && fx < a.right) {   // the tab, rounded at the top
+            if (fy < a.top + rt) {
+                const float cx = fx < a.left + rt ? a.left + rt : (fx > a.right - rt ? a.right - rt : fx);
+                if (cx != fx) return cover(rt - std::hypot(fx - cx, fy - (a.top + rt)));
+            }
+            return 255;
+        }
+        if (fy >= a.bottom - rf) {   // its feet
+            if (fx >= a.left - rf && fx < a.left) return cover(std::hypot(fx - (a.left - rf), fy - (a.bottom - rf)) - rf);
+            if (fx >= a.right && fx < a.right + rf) return cover(std::hypot(fx - (a.right + rf), fy - (a.bottom - rf)) - rf);
+        }
+        return 0;
+    });
+}
 
-    auto draw = [&](const TabSlot& s, RECT rc, bool lifted) {
-        const int i = TabSlotIndex(slots, s.id);
-        const bool hot = !dragging && m_hot.kind == HitKind::Tab && m_hot.index == i;
-        const bool drop = m_dropTabId == s.id;
+// The tabs: icon and name, thin lines between the tabs in the strip, the x of the tab under the mouse; "+" (a new tab)
+// and, when not all tabs fit, the list of all tabs. The tab being dragged follows the mouse.
+void Frame::RenderTabs(Canvas& c) {
+    const TabStrip ts = LayoutTabStrip();
+    if (ts.slots.empty()) return;
+    const auto P = [this](int v) { return Px(v, m_dpi); };
+    c.SetClip(TabStripRect());
+    const COLORREF chromeText = TitleTextRgb();
+    const bool darkChrome = (GetRValue(chromeText) * 2126 + GetGValue(chromeText) * 7152 + GetBValue(chromeText) * 722) / 10000 < 128;
+    const COLORREF ink = darkChrome ? RGB(0, 0, 0) : RGB(255, 255, 255);
+    const COLORREF bodyInk = UseDarkText() ? RGB(0, 0, 0) : RGB(255, 255, 255);
+    const bool dragging = m_mode == Mode::TabDrag;
+    const int hot = !dragging && (m_hot.kind == HitKind::Tab || m_hot.kind == HitKind::TabClose) ? m_hot.index : -1;
+    const int n = (int)ts.slots.size();
+    auto plain = [&](int i) {
+        const TabSlot& s = ts.slots[i];
+        return !s.active && i != hot && !(dragging && s.id == m_dragTabId) && m_dropTabId != s.id;
+    };
+    for (int i = 0; i + 1 < n; ++i) {
+        if (!plain(i) || !plain(i + 1)) continue;
+        const RECT& r = ts.slots[i].rc;
+        const int h = RcH(r);
+        c.FillRect(r.right, r.top + h / 4, r.right + std::max(1, (int)P(1)), r.bottom - h / 4 - P(1), Premul(chromeText, 64));
+    }
+    std::vector<TabMask> masks;
+    masks.reserve(ts.slots.size());
+    auto draw = [&](const TabSlot& s, const RECT& rc, int i, bool moving) {
+        const bool isHot = i == hot, drop = m_dropTabId == s.id;
+        const float rad = (float)P(6);
         if (drop) {
-            c.FillRoundRect(rc.left, rc.top, rc.right, rc.bottom, rad, Premul(RGB(80, 150, 255), 130));
-            c.StrokeRoundRect(rc.left, rc.top, rc.right, rc.bottom, rad, Premul(RGB(160, 205, 255), 230));
-        } else if (lifted) {
-            c.FillRoundRect(rc.left, rc.top, rc.right, rc.bottom, rad, Premul(ink, 84));
-        } else if (s.active) {
-            c.FillRoundRect(rc.left, rc.top, rc.right, rc.bottom, rad, Premul(ink, hot ? 64 : 52));
-            c.FillRoundRect(rc.left + P(10), rc.bottom - P(3), rc.right - P(10), rc.bottom - P(1), (float)P(1), Premul(text, 200));
-        } else if (hot) {
-            c.FillRoundRect(rc.left, rc.top, rc.right, rc.bottom, rad, Premul(ink, 28));
+            c.FillRoundRect(rc.left + P(2), rc.top, rc.right - P(2), rc.bottom - P(2), rad, Premul(RGB(80, 150, 255), 130));
+            c.StrokeRoundRect(rc.left + P(2), rc.top, rc.right - P(2), rc.bottom - P(2), rad, Premul(RGB(160, 205, 255), 230));
+        } else if (!s.active && (isHot || moving)) {
+            c.FillRoundRect(rc.left + P(2), rc.top, rc.right - P(2), rc.bottom - P(3), rad, Premul(ink, moving ? 56 : 30));
         }
-        const bool strong = s.active || lifted || drop;
-        int x = rc.left + pad;
-        const int avail = rc.right - pad - x;
+        const bool closeShown = isHot && !moving && TabCloseFits(rc);
+        const uint32_t textColor = s.active ? TextColor(255) : Premul(chromeText, isHot || moving || drop ? 235 : 170);
+        int x = rc.left + P(12);
+        const int right = closeShown ? TabCloseRect(rc).left - P(4) : rc.right - P(10);
         const ImagePtr icon = s.frame->TitleIcon();
-        const int iconW = icon ? icon->w + iconGap : 0;
-        const std::wstring title = s.frame->TitleLine();
-        const bool showIcon = icon && (icons || (avail < P(34) && avail >= icon->w));   // (too narrow for text: icon)
-        const int textW = avail - (showIcon ? iconW : 0);
-        if (showIcon) {
-            c.DrawImage(*icon, x, (rc.top + rc.bottom - icon->h) / 2, strong ? 255 : 170);
-            x += iconW;
+        if (icon && right - x >= icon->w + P(14)) {
+            c.DrawImage(*icon, x, (rc.top + rc.bottom - icon->h) / 2, s.active || isHot || moving ? 255 : 190);
+            x += icon->w + P(6);
         }
-        if (textW > P(10)) {
+        const int textW = right - x;
+        if (textW > P(8)) {
+            const std::wstring label = s.frame->TabLabel();
             auto old = std::find_if(m_tabMasks.begin(), m_tabMasks.end(), [&](const TabMask& t) { return t.id == s.id; });
             TabMask tm;
-            if (old != m_tabMasks.end() && old->text == title && old->width == textW) {
+            if (old != m_tabMasks.end() && old->text == label && old->width == textW) {
                 tm = std::move(*old);
             } else {
                 tm.id = s.id;
-                tm.text = title;
+                tm.text = label;
                 tm.width = textW;
-                App::Get().Text().Render(m_fontTitle, title, textW, 0, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_LEFT, tm.mask,
-                                         TitleSpacingPx());
+                App::Get().Text().Render(m_fontTab, label, textW, 0, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_LEFT, tm.mask);
             }
-            const int ty = (rc.top + rc.bottom - (tm.mask.h - 2)) / 2;
-            c.DrawMask(tm.mask, x - 1, ty - 1, strong ? fg : Premul(text, 165));
+            c.DrawMask(tm.mask, x - 1, (rc.top + rc.bottom - (tm.mask.h - 2)) / 2 - 1, textColor);
             masks.push_back(std::move(tm));
         }
+        if (closeShown) {
+            const RECT b = TabCloseRect(rc);
+            if (m_hot.kind == HitKind::TabClose && m_hot.index == i)
+                c.FillRoundRect(b.left, b.top, b.right, b.bottom, RcW(b) / 2.f, Premul(s.active ? bodyInk : ink, m_mode == Mode::Button ? 72 : 44));
+            DrawGlyph(c, Glyph::Close, b, textColor, true);
+        }
     };
-    const TabSlot* lifted = nullptr;
-    for (const TabSlot& s : slots) {
-        if (dragging && s.id == m_dragTabId) { lifted = &s; continue; }
-        draw(s, s.rc, false);
+    int lifted = -1;
+    for (int i = 0; i < n; ++i) {
+        if (dragging && ts.slots[i].id == m_dragTabId) { lifted = i; continue; }
+        draw(ts.slots[i], ts.slots[i].rc, i, false);
     }
-    if (lifted) {   // the tab being moved follows the mouse along the strip
-        RECT rc = lifted->rc;
-        const int w = RcW(rc);
-        const int x = Clamp(m_dragTabX - m_dragTabGrabX, std::min(stripL, (int)rc.left), std::max(stripR - w, (int)rc.left));
-        OffsetRect(&rc, x - rc.left, 0);
-        draw(*lifted, rc, true);
-    }
+    if (lifted >= 0) draw(ts.slots[lifted], DraggedTabRect(ts, ts.slots[lifted].rc), lifted, !ts.slots[lifted].active);
+    const uint32_t glyph = Premul(chromeText, 215);
+    auto button = [&](const RECT& b, HitKind kind, Glyph g) {
+        if (IsRectEmpty(&b)) return;
+        if (m_hot.kind == kind) c.FillRoundRect(b.left, b.top, b.right, b.bottom, (float)P(4), Premul(ink, m_mode == Mode::Button ? 70 : 42));
+        DrawGlyph(c, g, b, glyph, true);
+    };
+    button(ts.add, HitKind::TabAdd, Glyph::Add);
+    button(ts.more, HitKind::TabMore, Glyph::Expand);
     m_tabMasks = std::move(masks);
+    c.ResetClip();
 }
 
 void Frame::RenderMessage(Canvas& c, const std::wstring& text, int y) {
@@ -2732,6 +2812,7 @@ void Frame::ClearTextCaches() {
     m_msgW = -1;
     for (int& w : m_headerW) w = -1;
     for (auto& a : m_actions) a.mask = Mask{};
+    m_tabMasks.clear();   // (the tabs' names, in the title font)
 }
 
 void Frame::RenderItem(Canvas& c, Item& it, int index, int x, int y) {
@@ -2992,15 +3073,26 @@ Frame::Hit Frame::HitTest(POINT pt) const {
             if (in(HitKind::BtnMenu)) { h.kind = HitKind::BtnMenu; return h; }
             if (in(HitKind::BtnPanel)) { h.kind = HitKind::BtnPanel; return h; }
         }
-        if (IsTabbed()) {
-            const std::vector<TabSlot> slots = TabSlots();
-            for (size_t i = 0; i < slots.size(); ++i)
-                if (PtInRect(&slots[i].rc, pt)) { h.kind = HitKind::Tab; h.index = (int)i; return h; }
-        }
         h.kind = HitKind::Title;
         return h;
     }
     if (IsCollapsedNow()) return h;
+    if (m_m.tabsH > 0 && pt.y < BandH()) {   // the tab strip; its free part moves the frame, like the title bar
+        if (TitleShown()) {
+            const TabStrip ts = LayoutTabStrip();
+            if (PtInRect(&ts.more, pt)) { h.kind = HitKind::TabMore; return h; }
+            if (PtInRect(&ts.add, pt)) { h.kind = HitKind::TabAdd; return h; }
+            for (size_t i = 0; i < ts.slots.size(); ++i) {
+                if (!PtInRect(&ts.slots[i].rc, pt)) continue;
+                const RECT x = TabCloseRect(ts.slots[i].rc);
+                h.kind = TabCloseFits(ts.slots[i].rc) && PtInRect(&x, pt) ? HitKind::TabClose : HitKind::Tab;
+                h.index = (int)i;
+                return h;
+            }
+        }
+        h.kind = HitKind::Title;
+        return h;
+    }
     if (m_noteH > 0) {   // the frame's note: a click edits it
         const RECT nr = NoteRect();
         if (PtInRect(&nr, pt)) { h.kind = HitKind::Note; return h; }
@@ -3044,7 +3136,9 @@ void Frame::UpdateHot(const Hit& h) {
     m_hot = h;
     if (h.kind == HitKind::Item) SetTimer(m_hwnd, TmrTip, 650, nullptr);
     else if (h.kind == HitKind::Title || h.kind == HitKind::Tab) SetTimer(m_hwnd, TmrTip, 900, nullptr);
-    else if (h.kind == HitKind::BtnPanel || h.kind == HitKind::Note) SetTimer(m_hwnd, TmrTip, 700, nullptr);
+    else if (h.kind == HitKind::BtnPanel || h.kind == HitKind::Note || h.kind == HitKind::TabAdd || h.kind == HitKind::TabMore ||
+             h.kind == HitKind::TabClose)
+        SetTimer(m_hwnd, TmrTip, 700, nullptr);
     else if (h.kind == HitKind::BtnNote) {   // pointed at: the note shows in its card (or what the button does)
         if (!m_s.note.empty() && App::Get().Global().noteHover) SetTimer(m_hwnd, TmrNoteHover, 250, nullptr);
         else SetTimer(m_hwnd, TmrTip, 600, nullptr);
@@ -3123,7 +3217,7 @@ void Frame::OnMouseMove(POINT pt) {
     case Mode::Resizing: {
         RECT r = m_downRect;
         const int e = m_resizeEdge;
-        const int minW = Px(140, m_dpi), minH = m_m.titleH + m_noteH + m_m.headerH + Px(48, m_dpi);
+        const int minW = Px(140, m_dpi), minH = BandH() + m_noteH + m_m.headerH + Px(48, m_dpi);
         if (e == WMSZ_LEFT || e == WMSZ_TOPLEFT || e == WMSZ_BOTTOMLEFT) r.left = std::min(r.left + dx, r.right - minW);
         if (e == WMSZ_RIGHT || e == WMSZ_TOPRIGHT || e == WMSZ_BOTTOMRIGHT) r.right = std::max(r.right + dx, r.left + minW);
         if (e == WMSZ_TOP || e == WMSZ_TOPLEFT || e == WMSZ_TOPRIGHT) r.top = std::min(r.top + dy, r.bottom - minH);
@@ -3202,21 +3296,18 @@ void Frame::OnLButtonDown(POINT pt, WPARAM keys) {
         m_downRect = m_wr;
         break;
     case HitKind::Tab: {
-        // Like Fences: a click shows the tab, dragging moves the whole frame, Shift+drag moves the tab
-        // (along the title bar to reorder it, away from it to make it a frame of its own).
+        // Like a browser's tabs: a click shows the tab; dragging it moves it along the strip, or out of the frame (a
+        // frame of its own). The frame moves with its title bar (or the free part of the strip).
         const std::vector<TabSlot> slots = TabSlots();
         if (h.index < 0 || h.index >= (int)slots.size()) { m_mode = Mode::None; return; }
         m_pressTabId = slots[h.index].id;
         if (App::Get().Global().locked) {
             m_mode = Mode::Button;   // locked frames still switch tabs
-        } else if (shift) {
+        } else {
             m_mode = Mode::PendingTabDrag;
             m_dragTabId = m_pressTabId;
             m_dragTabGrabX = pt.x - slots[h.index].rc.left;
             m_dragTabX = pt.x;
-        } else {
-            m_mode = Mode::PendingMove;
-            m_downRect = m_wr;
         }
         Invalidate();
         break;
@@ -3230,6 +3321,9 @@ void Frame::OnLButtonDown(POINT pt, WPARAM keys) {
     case HitKind::BtnClose:
     case HitKind::Action:
     case HitKind::Header:
+    case HitKind::TabClose:
+    case HitKind::TabAdd:
+    case HitKind::TabMore:
         m_mode = Mode::Button;
         Invalidate();
         break;
@@ -3347,7 +3441,7 @@ void Frame::OnLButtonUp(POINT pt) {
 void Frame::OnLButtonDblClk(POINT pt, WPARAM keys) {
     const Hit h = HitTest(pt);
     m_mode = Mode::None;
-    if (h.kind == HitKind::Title || h.kind == HitKind::Tab) {
+    if (h.kind == HitKind::Title) {
         ToggleCollapse();
     } else if (h.kind == HitKind::Item) {
         SelectOnly(h.index);
@@ -3420,10 +3514,10 @@ void Frame::OnRButtonUp(POINT pt) {
 }
 
 void Frame::OnMouseWheel(int delta, WPARAM keys, POINT screenPt) {
-    if (IsTabbed() && !(keys & MK_CONTROL)) {   // over the title bar: the wheel goes through the tabs
+    if (IsTabbed() && !(keys & MK_CONTROL)) {   // over the title bar or the tabs: the wheel goes through the tabs
         POINT pt = screenPt;
         ScreenToClient(m_hwnd, &pt);
-        if (pt.y >= 0 && pt.y < m_m.titleH && TitleShown()) {
+        if (pt.y >= 0 && pt.y < (IsCollapsedNow() ? m_m.titleH : BandH()) && TitleShown()) {
             HideTip();
             m_wheelAccum += delta;
             const int steps = m_wheelAccum / WHEEL_DELTA;
@@ -3633,8 +3727,14 @@ void Frame::OnTimer(UINT_PTR id) {
             const std::vector<TabSlot> slots = TabSlots();
             if (m_hot.index >= 0 && m_hot.index < (int)slots.size())
                 ShowTip(slots[m_hot.index].frame->TipText() +
-                        (slots[m_hot.index].active ? L"\nShift+drag to move this tab, or pull it out to make it a frame of its own."
-                                                   : L"\nClick to show this tab. Shift+drag to move it or pull it out."));
+                        (slots[m_hot.index].active ? L"\nDrag the tab to move it, or out of the frame to make it a frame of its own."
+                                                   : L"\nClick to show this tab. Drag it to move it, or out of the frame."));
+        } else if (m_hot.kind == HitKind::TabClose) {
+            ShowTip(L"Remove this tab");
+        } else if (m_hot.kind == HitKind::TabAdd) {
+            ShowTip(L"New tab");
+        } else if (m_hot.kind == HitKind::TabMore) {
+            ShowTip(L"All tabs");
         } else if (m_hot.kind == HitKind::Title && IsItemsView()) {
             ShowTip(TipText() + L"\nDrag icons here from the desktop, or drag them out to put them back.");
         } else if (m_hot.kind == HitKind::Title && !m_curPath.empty()) {
@@ -3726,6 +3826,13 @@ void Frame::HandleButton(const Hit& h) {
     case HitKind::Action:
         if (h.index >= 0 && h.index < (int)m_actions.size()) DoAction(m_actions[h.index].id);
         break;
+    case HitKind::TabClose: {   // asks first, as Remove tab in the frame menu does
+        const std::vector<TabSlot> slots = TabSlots();
+        if (h.index >= 0 && h.index < (int)slots.size()) App::Get().RemoveFrame(slots[h.index].frame, true, m_hwnd);
+        break;
+    }
+    case HitKind::TabAdd: App::Get().NewTab(this); break;
+    case HitKind::TabMore: ShowTabList(); break;
     case HitKind::Header: {
         const SortKey k = (SortKey)h.index;
         if (m_s.sort == k) m_s.sortDesc = !m_s.sortDesc;
@@ -3761,8 +3868,53 @@ void Frame::DoAction(int id) {
         MakeDesktopFrame(take);
         break;
     }
+    case ActMore: ShowMoreChoices(); break;
     default: break;
     }
+}
+
+// The new frame's "…": it becomes a smart frame (Added this week, Recent downloads, Large files, Screenshots).
+void Frame::ShowMoreChoices() {
+    const auto a = std::find_if(m_actions.begin(), m_actions.end(), [](const Action& x) { return x.id == ActMore; });
+    if (a == m_actions.end()) return;
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Smart frames");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    for (int i = 0; i < App::SmartCount; ++i) AppendMenuW(menu, MF_STRING, 1 + i, App::SmartFrameName(i));
+    POINT p{(a->rc.left + a->rc.right) / 2, a->rc.bottom + Px(2, m_dpi)};
+    ClientToScreen(m_hwnd, &p);
+    m_menuOpen = true;
+    Invalidate();
+    const UINT cmd = App::Get().TrackMenu(menu, TPM_CENTERALIGN | TPM_TOPALIGN, p, m_hwnd);
+    m_menuOpen = false;
+    DestroyMenu(menu);
+    if (!m_hwnd) return;
+    Invalidate();
+    if (cmd >= 1 && cmd <= (UINT)App::SmartCount) App::Get().MakeSmartFrame(this, (int)cmd - 1);
+}
+
+// "⌄" at the end of a strip with more tabs than fit: all the tabs, the one you see checked.
+void Frame::ShowTabList() {
+    std::vector<int> ids;
+    HMENU menu = CreatePopupMenu();
+    for (Frame* f : App::Get().GroupMembers(m_s.group)) {
+        std::wstring t = f->TabLabel();
+        for (size_t i = t.find(L'&'); i != std::wstring::npos; i = t.find(L'&', i + 2)) t.insert(i, 1, L'&');   // (no underlines)
+        ids.push_back(f->Id());
+        AppendMenuW(menu, MF_STRING | (f == this ? MF_CHECKED : 0), ids.size(), t.empty() ? L"(no name)" : t.c_str());
+    }
+    const RECT b = LayoutTabStrip().more;
+    POINT p{b.right, b.bottom + Px(2, m_dpi)};
+    ClientToScreen(m_hwnd, &p);
+    m_menuOpen = true;
+    Invalidate();
+    const UINT cmd = App::Get().TrackMenu(menu, TPM_RIGHTALIGN | TPM_TOPALIGN, p, m_hwnd);
+    m_menuOpen = false;
+    DestroyMenu(menu);
+    if (!m_hwnd) return;
+    Invalidate();
+    if (cmd >= 1 && cmd <= ids.size())
+        if (Frame* f = App::Get().FindFrame(ids[cmd - 1])) App::Get().SwitchTab(f);
 }
 
 void Frame::OnViewChanged() {

@@ -167,6 +167,39 @@ bool LoadItemImage(LPCITEMIDLIST abs, int size, bool thumbnails, bool linkOverla
     return true;
 }
 
+const wchar_t kRecycleBinIconKey[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CLSID\\{645FF040-5081-101B-9F08-00AA002F954E}\\DefaultIcon";
+
+bool IsRecycleBin(LPCITEMIDLIST abs) {
+    return abs && _wcsicmp(ParsingName(abs).c_str(), L"::{645FF040-5081-101B-9F08-00AA002F954E}") == 0;
+}
+
+bool ShowsRecycleBin(LPCITEMIDLIST abs) {
+    if (!abs) return false;
+    if (IsRecycleBin(abs)) return true;
+    ComPtr<IShellFolder> parent;
+    LPCITEMIDLIST last = nullptr;
+    if (FAILED(SHBindToParent(abs, IID_PPV_ARGS(&parent), &last))) return false;
+    SFGAOF a = SFGAO_LINK;
+    if (FAILED(parent->GetAttributesOf(1, &last, &a)) || !(a & SFGAO_LINK)) return false;
+    ComPtr<IShellLinkW> link;   // (a shortcut: where it points - .url and other links have no IShellLink)
+    if (FAILED(parent->GetUIObjectOf(nullptr, 1, &last, IID_IShellLinkW, nullptr, reinterpret_cast<void**>(link.GetAddressOf()))))
+        return false;
+    LPITEMIDLIST target = nullptr;
+    if (FAILED(link->GetIDList(&target)) || !target) return false;
+    PidlPtr t(target);
+    return IsRecycleBin(t.get());
+}
+
+std::wstring RecycleBinIconValue() {
+    wchar_t buf[MAX_PATH * 2] = {};
+    DWORD cb = sizeof(buf) - sizeof(wchar_t);
+    if (RegGetValueW(HKEY_CURRENT_USER, kRecycleBinIconKey, nullptr, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr, buf, &cb) !=
+        ERROR_SUCCESS)
+        return std::wstring();
+    return buf;
+}
+
 PidlPtr LinkTarget(IShellFolder* parent, LPCITEMIDLIST child, HWND hwnd, SFGAOF& attrs) {
     attrs = 0;
     if (!parent || !child) return nullptr;

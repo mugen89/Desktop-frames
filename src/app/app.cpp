@@ -217,6 +217,7 @@ bool App::Init(HINSTANCE inst) {
     SetTimer(m_ctrl, TmrZCheck, 2000, nullptr);
     EnsureZOrder();
     RegisterDesktopNotify();
+    WatchRecycleBin();
     HookDesktopList();
     RequestIconSync(300);   // hide the icons that desktop item frames hold
     return true;
@@ -244,6 +245,9 @@ void App::Shutdown() {
     if (m_fgHook) { UnhookWinEvent(m_fgHook); m_fgHook = nullptr; }
     if (m_listHook) { UnhookWinEvent(m_listHook); m_listHook = nullptr; }
     if (m_desktopNotify) { SHChangeNotifyDeregister(m_desktopNotify); m_desktopNotify = 0; }
+    if (m_binWait) { UnregisterWaitEx(m_binWait, INVALID_HANDLE_VALUE); m_binWait = nullptr; }
+    if (m_binKey) { RegCloseKey(m_binKey); m_binKey = nullptr; }   // (ends its notification)
+    if (m_binEvent) { CloseHandle(m_binEvent); m_binEvent = nullptr; }
     m_gesture.Stop();
     m_overlay.Hide();
     if (m_ctrl) {
@@ -382,6 +386,7 @@ wchar_t App::GlyphChar(Glyph g) const {
         case Glyph::SortUp: return 0xE70E;
         case Glyph::SortDown: return 0xE70D;
         case Glyph::Panel: return 0xE713;      // Settings (gear)
+        case Glyph::Add: return 0xE710;        // Add (a new tab)
         }
     }
     switch (g) {
@@ -393,6 +398,7 @@ wchar_t App::GlyphChar(Glyph g) const {
     case Glyph::SortUp: return 0x25B4;
     case Glyph::SortDown: return 0x25BE;
     case Glyph::Panel: return 0x2699;
+    case Glyph::Add: return L'+';
     }
     return L'?';
 }
@@ -578,6 +584,7 @@ void App::OnDeskDrag(WPARAM phase, POINT pt) {
     auto norm = [](POINT a, POINT b) {
         return RECT{std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)};
     };
+    if (m_drawMenuOpen) return;   // (the menu of the frame drawn before is still open)
     switch (phase) {
     case DesktopGesture::Begin:
         m_dragStart = pt;
@@ -587,13 +594,17 @@ void App::OnDeskDrag(WPARAM phase, POINT pt) {
         m_overlay.Show(norm(m_dragStart, DesktopGestureTakeLatestPoint()));
         break;
     case DesktopGesture::End: {
-        m_overlay.Hide();
         const RECT drawn = norm(m_dragStart, pt);
         RECT r = drawn;
         const UINT dpi = MonitorDpi(pt);
-        if (RcW(r) < Px(48, dpi) || RcH(r) < Px(32, dpi)) break;   // tiny drag: probably accidental
+        if (RcW(r) < Px(48, dpi) || RcH(r) < Px(32, dpi)) { m_overlay.Hide(); break; }   // tiny drag: probably accidental
         r.right = std::max((int)r.right, (int)r.left + Px(180, dpi));
         r.bottom = std::max((int)r.bottom, (int)r.top + Px(120, dpi));
+        if (m_cfg.global.drawMenu) {   // a menu at the mouse asks what it shows (the drawn rectangle stays until then)
+            AskDrawnFrame(r, drawn, pt);
+            break;
+        }
+        m_overlay.Hide();
         // The new frame asks what to show. Drawn around desktop icons, it offers to keep them (like a fence).
         if (Frame* f = CreateFrame(r, std::wstring())) FindEnclosedIcons(f->Id(), drawn);
         break;
@@ -694,11 +705,12 @@ App::FolderChoice App::AskAboutFolders(const std::vector<Frame*>& frames, HWND o
     return pressed == 101 ? FolderChoice::PutBack : pressed == 102 ? FolderChoice::Keep : FolderChoice::Cancel;
 }
 
-void App::RemoveFrame(Frame* f, bool confirm) {
+void App::RemoveFrame(Frame* f, bool confirm, HWND owner) {
     if (!f) return;
+    if (!owner) owner = f->Hwnd();
     bool putBack = false;   // without asking, a frame's own folder keeps what is in it
     if (confirm) {
-        const FolderChoice c = AskAboutFolders({f}, f->Hwnd());
+        const FolderChoice c = AskAboutFolders({f}, owner);
         if (c == FolderChoice::Cancel) return;
         putBack = c == FolderChoice::PutBack;
         if (c == FolderChoice::Nothing) {
@@ -713,7 +725,7 @@ void App::RemoveFrame(Frame* f, bool confirm) {
                     : n == 1 ? ask + L"\n\nThe icon in it goes back to the desktop. No files are deleted."
                              : ask + L"\n\nThe " + std::to_wstring(n) + L" icons in it go back to the desktop. No files are deleted.";
             }
-            if (MessageBoxW(f->Hwnd(), msg.c_str(), DF_PRODUCT_NAME, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+            if (MessageBoxW(owner, msg.c_str(), DF_PRODUCT_NAME, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
         }
         if (!f->NeedsFolder()) RecordRemoval({f});   // (asked: the user removes it - it can come back)
     }
@@ -819,8 +831,9 @@ const wchar_t* App::SmartFrameText(int which) {
     }
 }
 
-Frame* App::NewSmartFrame(int which, const RECT* where) {
-    if (which < 0 || which >= SmartCount) return nullptr;
+bool App::SmartFolders(int which, std::vector<std::wstring>& folders) {
+    folders.clear();
+    if (which < 0 || which >= SmartCount) return false;
     std::vector<KNOWNFOLDERID> ids;
     switch (which) {
     case SmartAddedThisWeek: ids = {FOLDERID_Downloads, FOLDERID_Desktop}; break;
@@ -828,7 +841,6 @@ Frame* App::NewSmartFrame(int which, const RECT* where) {
     case SmartLargeFiles: ids = {FOLDERID_Downloads, FOLDERID_Documents, FOLDERID_Videos, FOLDERID_Desktop}; break;
     default: ids = {FOLDERID_Screenshots}; break;
     }
-    std::vector<std::wstring> folders;
     for (const auto& id : ids) {
         PWSTR p = nullptr;   // (Screenshots is made if it is not there yet)
         if (SUCCEEDED(SHGetKnownFolderPath(id, which == SmartScreenshots ? KF_FLAG_CREATE : 0, nullptr, &p)) && p) {
@@ -836,27 +848,48 @@ Frame* App::NewSmartFrame(int which, const RECT* where) {
         }
         CoTaskMemFree(p);
     }
-    if (folders.empty()) return nullptr;
+    return !folders.empty();
+}
+
+void App::SmartSettings(int which, const std::vector<std::wstring>& folders, FrameSettings& s) {
+    s.kind = FrameKind::Folder;
+    s.folder = folders.front();
+    s.title = SmartFrameName(which);
+    s.moreFolders.assign(folders.begin() + 1, folders.end());
+    s.sort = which == SmartLargeFiles ? SortKey::Size : SortKey::Date;
+    s.sortDesc = true;
+    s.foldersFirst = false;
+    s.filesOnly = which != SmartRecentDownloads;
+    s.hideOlderDays = which == SmartAddedThisWeek ? 7 : which == SmartRecentDownloads ? 14 : 0;
+    s.minSizeMB = which == SmartLargeFiles ? 100 : 0;
+    if (which == SmartLargeFiles) s.view = ViewMode::Details;
+    if (which == SmartScreenshots) { s.view = ViewMode::Large; s.thumbnails = true; }
+    s.iconSize = 0;
+}
+
+Frame* App::NewSmartFrame(int which, const RECT* where) {
+    std::vector<std::wstring> folders;
+    if (!SmartFolders(which, folders)) return nullptr;
     Frame* f = CreateFrame(where ? *where : DefaultFrameRect(), folders.front());
     if (!f) return nullptr;
     const int id = f->Id();
-    UpdateFrames(id, [&](FrameSettings& s) {
-        s.title = SmartFrameName(which);
-        s.moreFolders.assign(folders.begin() + 1, folders.end());
-        s.sort = which == SmartLargeFiles ? SortKey::Size : SortKey::Date;
-        s.sortDesc = true;
-        s.foldersFirst = false;
-        s.filesOnly = which != SmartRecentDownloads;
-        s.hideOlderDays = which == SmartAddedThisWeek ? 7 : which == SmartRecentDownloads ? 14 : 0;
-        s.minSizeMB = which == SmartLargeFiles ? 100 : 0;
-        if (which == SmartLargeFiles) s.view = ViewMode::Details;
-        if (which == SmartScreenshots) { s.view = ViewMode::Large; s.thumbnails = true; }
-        s.iconSize = 0;
-    });
+    UpdateFrames(id, [&](FrameSettings& s) { SmartSettings(which, folders, s); });
     Log(L"frame %d: smart frame \"%s\" (%zu folder(s))", id, SmartFrameName(which), folders.size());
     SaveSoon();
     OnFramesChanged();
     return FindFrame(id);
+}
+
+bool App::MakeSmartFrame(Frame* f, int which) {
+    std::vector<std::wstring> folders;
+    if (!f || !f->NeedsFolder() || !SmartFolders(which, folders)) return false;
+    const int id = f->Id();
+    UpdateFrames(id, [&](FrameSettings& s) { SmartSettings(which, folders, s); });
+    Log(L"frame %d: made the smart frame \"%s\" (%zu folder(s))", id, SmartFrameName(which), folders.size());
+    SaveSoon();
+    OnFramesChanged();
+    RequestIconSync();   // (a new folder frame keeps the desktop icons out from under it)
+    return true;
 }
 
 void App::AddFolderTo(Frame* f, const std::wstring& path) {
@@ -2058,6 +2091,115 @@ void App::RestoreIconLayout(HWND owner) {
     });
 }
 
+// Windows keeps the Recycle Bin's icon in the user's registry: DefaultIcon's default value is its "empty" or "full"
+// icon, switched when the bin empties or fills. (No shell notification says so: recycling a file sends an "extended
+// event", deleting from the bin a delete in its folder.) A registry notification on that key wakes the controller.
+void App::WatchRecycleBin() {
+    if (!m_ctrl) return;
+    if (!m_binEvent) {
+        m_binEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!m_binEvent) return;
+        m_binIcon = shell::RecycleBinIconValue();
+    }
+    if (!m_binKey) {   // the key - or, until Windows makes it (the first time something is deleted), the one above it
+        HKEY k = nullptr;
+        m_binKeyExact = RegOpenKeyExW(HKEY_CURRENT_USER, shell::kRecycleBinIconKey, 0, KEY_NOTIFY | KEY_QUERY_VALUE, &k) == ERROR_SUCCESS;
+        if (!m_binKeyExact &&
+            RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CLSID", 0, KEY_NOTIFY, &k) != ERROR_SUCCESS)
+            return;
+        m_binKey = k;
+    }
+    if (RegNotifyChangeKeyValue(m_binKey, m_binKeyExact ? FALSE : TRUE, REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_NAME, m_binEvent, TRUE) !=
+        ERROR_SUCCESS)
+        return;
+    if (!m_binWait)
+        RegisterWaitForSingleObject(&m_binWait, m_binEvent, [](PVOID ctrl, BOOLEAN) { PostMessageW((HWND)ctrl, WM_DF_BINCHANGED, 0, 0); }, m_ctrl,
+                                    INFINITE, WT_EXECUTEDEFAULT);
+}
+
+void App::OnRecycleBinChanged() {
+    if (m_shuttingDown) return;
+    if (m_binKey && !m_binKeyExact) {   // something changed above it: maybe its key is there now
+        HKEY k = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, shell::kRecycleBinIconKey, 0, KEY_NOTIFY | KEY_QUERY_VALUE, &k) == ERROR_SUCCESS) {
+            RegCloseKey(m_binKey);
+            m_binKey = k;
+            m_binKeyExact = true;
+        }
+    }
+    WatchRecycleBin();   // (one notification per change: armed again before the value is read)
+    const std::wstring now = shell::RecycleBinIconValue();
+    if (now == m_binIcon) return;
+    m_binIcon = now;
+    Log(L"recycle bin: its icon is now %s", now.c_str());
+    for (const auto& f : m_frames) f->RefreshBinIcons();
+}
+
+UINT App::TrackMenu(HMENU menu, UINT flags, POINT at, HWND owner) {
+    if (m_menuAnswer) return m_menuAnswer(menu);
+    return (UINT)TrackPopupMenuEx(menu, flags | TPM_RETURNCMD, at.x, at.y, owner, nullptr);
+}
+
+void App::AskDrawnFrame(const RECT& rect, const RECT& drawn, POINT at) {
+    m_drawMenuOpen = true;   // (the drawn rectangle stays while the icons in it are looked up and the menu is open)
+    RunOnWorker([rect, drawn, at]() {
+        std::vector<std::wstring> names = deskicons::ItemsInRect(drawn);
+        RunOnUi([rect, at, names]() { App::Get().CreateDrawnFrame(rect, at, names); });
+    }, true);
+}
+
+// The kinds of frame, as on a new frame's buttons: the icons it was drawn around (or an empty frame for desktop icons),
+// a folder, the usual folders, a smart frame.
+void App::CreateDrawnFrame(const RECT& rect, POINT at, const std::vector<std::wstring>& enclosed) {
+    enum : UINT { MKeep = 1, MDesktopIcons, MBrowse, MDesktop, MDocuments, MDownloads, MPictures, MSmartFirst = 100 };
+    HMENU m = CreatePopupMenu();
+    HMENU smart = CreatePopupMenu();
+    const size_t n = enclosed.size();
+    const std::wstring keep = n == 1 ? std::wstring(L"Keep this icon here") : L"Keep these " + std::to_wstring(n) + L" icons here";
+    AppendMenuW(m, MF_STRING, n ? MKeep : MDesktopIcons, n ? keep.c_str() : L"Desktop icons");
+    AppendMenuW(m, MF_STRING, MBrowse, L"Choose folder…");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, MDesktop, L"Desktop folder");
+    AppendMenuW(m, MF_STRING, MDocuments, L"Documents");
+    AppendMenuW(m, MF_STRING, MDownloads, L"Downloads");
+    AppendMenuW(m, MF_STRING, MPictures, L"Pictures");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    for (int i = 0; i < SmartCount; ++i) AppendMenuW(smart, MF_STRING, MSmartFirst + i, SmartFrameName(i));
+    AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(smart), L"Smart frame");
+    SetMenuDefaultItem(m, n ? MKeep : MDesktopIcons, FALSE);
+    ForceForeground(m_ctrl);
+    const UINT cmd = TrackMenu(m, TPM_RIGHTBUTTON | TPM_NONOTIFY, at, m_ctrl);
+    PostMessageW(m_ctrl, WM_NULL, 0, 0);
+    DestroyMenu(m);   // (and the submenu)
+    m_overlay.Hide();
+    m_drawMenuOpen = false;
+    Log(L"drawn frame: menu choice %u (%zu icon(s) in it)", cmd, n);
+    auto folder = [&](const KNOWNFOLDERID& id) { CreateFrame(rect, KnownFolderPath(id)); };
+    switch (cmd) {
+    case MKeep:
+        if (Frame* f = CreateFrame(rect, std::wstring())) f->MakeDesktopFrame(enclosed);
+        break;
+    case MDesktopIcons:
+        if (Frame* f = CreateFrame(rect, std::wstring(), FrameKind::DesktopItems)) {
+            ForceForeground(f->Hwnd());
+            f->BeginTitleRename();
+        }
+        break;
+    case MBrowse: {
+        std::wstring path;
+        if (PickFolder(nullptr, KnownFolderPath(FOLDERID_Desktop), L"Choose a folder for the new frame", path)) CreateFrame(rect, path);
+        break;
+    }
+    case MDesktop: folder(FOLDERID_Desktop); break;
+    case MDocuments: folder(FOLDERID_Documents); break;
+    case MDownloads: folder(FOLDERID_Downloads); break;
+    case MPictures: folder(FOLDERID_Pictures); break;
+    default:
+        if (cmd >= MSmartFirst && cmd < MSmartFirst + (UINT)SmartCount) NewSmartFrame((int)(cmd - MSmartFirst), &rect);
+        break;
+    }
+}
+
 void App::RegisterDesktopNotify() {
     if (m_desktopNotify) {
         SHChangeNotifyDeregister(m_desktopNotify);
@@ -3162,6 +3304,9 @@ LRESULT App::OnCtrlMessage(UINT msg, WPARAM wp, LPARAM lp) {
         PostMessageW(m_ctrl, WM_DF_MOVETOFRAME, 0, 0);
         return TRUE;
     }
+    case WM_DF_BINCHANGED:
+        OnRecycleBinChanged();
+        return 0;
     case WM_DF_MOVETOFRAME: {
         auto requests = std::move(m_moveRequests);
         m_moveRequests.clear();

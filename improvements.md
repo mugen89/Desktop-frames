@@ -5,6 +5,15 @@
 
 Effort is a rough guess: **S** = an evening, **M** = a round, **L** = several rounds.
 
+## Done in round 12
+
+- **Tabs like a browser's**: a strip of tabs under the title bar (the tab you see joined to the contents), the title
+  bar showing the tab you see; a plain drag moves a tab along the strip or out of the frame; **+** (new tab), **×**
+  on the tab under the mouse, **⌄** with all tabs when they don't fit.
+- The **Recycle Bin's** link (or icon) in a frame follows the bin going empty or full.
+- A new frame's **…** button: it becomes a smart frame. An option: drawing a frame on the desktop asks with a
+  **menu** at the mouse instead of the frame's buttons.
+
 ## Done in round 11
 
 - **Frame notes** with a button of their own at the left of the title bar: pointed at, the note shows in a card
