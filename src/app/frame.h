@@ -41,6 +41,9 @@ struct Item {
     uint32_t tagGen = 0;
     int tagColor = 0;
     bool tagNote = false;
+    // icon tint (Settings → Effects): the icon in the tint color, made from `tintSrc` with the settings in `tintKey`
+    ImagePtr tinted, tintSrc;
+    uint32_t tintKey = 0;
 };
 
 class Frame {
@@ -84,8 +87,15 @@ public:
     void SetPrevTabId(int id) { m_prevTabId = id; }
     ImagePtr TitleIcon() const;                                 // what its title shows: the folder's icon, an emoji, none
     std::wstring TitleLine() const;                             // its title as shown: with the item count, UPPERCASE ...
-    void BeginNoteEdit();                                       // edit the frame's note in place
-    bool NoteShown() const;
+    // The frame's note: the note button at the left of the title bar shows it in a card (note_card.h) - pointed at, or
+    // clicked to write. Pinned, it is also shown under the title bar (NoteShown).
+    void ShowNote(bool edit);                                   // (also the frame menu and the notes shortcut)
+    void SetNoteText(const std::wstring& text);                 // what was typed in the card ("" = no note)
+    void SetNoteLook(int color, bool pinned);                   // the card's color; also under the title bar
+    RECT NoteButtonScreenRect() const;                          // where the card goes
+    bool NoteShown() const;                                     // pinned: the strip under the title bar
+    // Effects (Settings → Effects): the fades follow Peek, the settings and the frame panel.
+    void RefreshEffects();
     std::wstring TipText() const;                               // what the title bar tooltip shows
     int TabIdAt(POINT screenPt) const;                          // tab header under a point (frame id), 0 = none
     void SetDropTab(int frameId);                               // drag & drop over a tab header (highlight)
@@ -152,7 +162,7 @@ public:
 private:
     enum class State { Loading, Normal, NeedsFolder, Missing };
     enum class HitKind { None, Resize, Title, BtnBack, BtnCollapse, BtnMenu, BtnClose, Item, Empty, ScrollThumb, ScrollTrack, Header, Action, Tab,
-                         BtnPanel, Note };
+                         BtnPanel, Note, BtnNote };
     struct Hit {
         HitKind kind = HitKind::None;
         int index = -1;   // item / action / header column
@@ -202,7 +212,7 @@ private:
     void LayoutActions();
     RECT ViewRect() const;                 // scrollable item viewport (client coordinates)
     RECT HeaderRect() const;
-    bool IsCollapsedNow() const { return m_s.collapsed && !m_peek; }
+    bool IsCollapsedNow() const { return m_s.collapsed && !m_peek && !m_rolling; }   // (rolling: drawn open)
     RECT TargetWindowRect() const;
     void ApplyGeometry();
     void ToggleCollapse();
@@ -462,7 +472,9 @@ private:
     void UpdateNoteHeight();
     RECT NoteRect() const;
     void RenderNote(Canvas& c);
-    bool m_renameFrameNote = false;      // the edit is the frame's note (several lines)
+    bool NoteButtonShown() const;        // the note button: with a note, or under the mouse
+    void RenderNoteButton(Canvas& c, uint32_t fg, COLORREF ink);
+    bool m_noteWasOpen = false;          // the card was open for writing when the note button was pressed: it closes
     // An emoji as the title's icon (drawn in color with DirectWrite), made when needed.
     mutable ImagePtr m_titleEmoji;
     mutable std::wstring m_titleEmojiKey;
@@ -471,4 +483,48 @@ private:
     int m_filterMaskW = -1;
     Mask m_headerMasks[4];
     int m_headerW[4] = {-1, -1, -1, -1};
+
+    // Effects (Settings → Effects): fading in and out, rolling, fading while not used, the hover glow.
+    struct Anim {
+        float from = 1.f, to = 1.f, value = 1.f;
+        ULONGLONG start = 0;
+        int ms = 0;
+        bool Running() const { return ms > 0; }
+        void Set(float v) { from = to = value = v; ms = 0; }
+        void Start(float target, int durationMs);
+        void Step(ULONGLONG now);
+    };
+    Anim m_show;                         // 0 hidden .. 1 shown
+    Anim m_idle;                         // 1 in use .. the "not used" opacity
+    Anim m_glow{0.f, 0.f, 0.f};          // 0 .. 1
+    Anim m_roll{0.f, 0.f, 0.f};          // a roll's progress 0 .. 1
+    int m_rollFromH = 0, m_rollToH = 0;
+    bool m_rolling = false;              // rolling up or open: drawn open, as tall as m_wr
+    bool m_hideAfterFade = false;        // fading out: hidden at the end
+    bool m_blurOn = false;
+    ULONGLONG m_idleSince = 0;           // not in use since (fade while not used)
+    bool FadeOn() const;
+    bool RollOn() const;
+    int AnimMs(int fast, int normal, int slow) const;   // by the speed setting
+    void StartAnim();                    // the animation timer runs while something moves
+    void OnAnimTick();
+    int EffectiveAlpha() const;          // the window's alpha: shown, not used, see-through while dragged onto a frame
+    void PushAlpha();                    // only the window's alpha changes (no new picture)
+    void UpdateBlur();                   // blur behind only while the frame is fully there
+    void FadeInWindow();                 // shown: fades in from where it is
+    void HideWindow();                   // fades out, then hidden
+    void StartRoll(const RECT& from, int oldTitleH);   // rolled up / opened: slides from `from` to its new size
+    void FinishRoll();
+    bool InUse() const;                  // the mouse, the keyboard, a menu, a card, the panel, Peek ...
+    void UpdateIdle();
+    void StartIdle(float target);
+    void UpdateGlow();
+    COLORREF GlowRgb() const;
+    COLORREF Color2() const;             // the gradient's second color
+    void FillBody(Canvas& c, int top, int bottom, unsigned corners, int bodyA);   // color, gradient or picture
+    void RenderGlass(Canvas& c, int H);
+    ImagePtr m_picture;                  // the background picture as read, and fitted to the body
+    std::wstring m_pictureFile;
+    Image m_pictureFit;
+    bool EnsurePicture(int w, int h);
 };

@@ -32,6 +32,7 @@
 #include "foldersize.h"
 #include "move_menu.h"
 #include "movemenu.h"
+#include "note_card.h"
 #include <wincodec.h>
 #include <exdisp.h>
 #include <shlguid.h>
@@ -138,11 +139,41 @@ public:
         f->HandleButton(h);
         return true;
     }
-    static void FrameNoteEdit(Frame* f, const std::wstring& text, bool commit) {
-        f->BeginNoteEdit();
-        if (f->m_renameEdit) SetWindowTextW(f->m_renameEdit, text.c_str());
-        f->EndRename(commit);
+    // The note button at the left of the title bar: there (a hit) without the mouse over the frame?
+    static bool NoteButtonHit(Frame* f) {
+        const RECT b = f->ButtonRect(Frame::HitKind::BtnNote);
+        return f->HitTest(POINT{(b.left + b.right) / 2, (b.top + b.bottom) / 2}).kind == Frame::HitKind::BtnNote;
     }
+    static void HoverNoteButton(Frame* f) {   // the mouse on the note button (as WM_MOUSEMOVE would find it)
+        f->m_mouseInside = true;
+        Frame::Hit h;
+        h.kind = Frame::HitKind::BtnNote;
+        f->UpdateHot(h);
+    }
+    static void ClickNoteButton(Frame* f) {   // pressed and released on it
+        f->m_noteWasOpen = notecard::Editing(f->Id());
+        Frame::Hit h;
+        h.kind = Frame::HitKind::BtnNote;
+        f->HandleButton(h);
+    }
+    static void SetHover(Frame* f, bool inside) {   // the mouse over the frame or away (effects)
+        f->m_mouseInside = inside;
+        f->m_hot = Frame::Hit{};
+        f->UpdateGlow();
+        f->UpdateIdle();
+        f->Invalidate();
+    }
+    static int Alpha(Frame* f) { return f->EffectiveAlpha(); }
+    static bool BlurOn(Frame* f) { return f->m_blurOn; }
+    static bool Rolling(Frame* f) { return f->m_rolling; }
+    static float Glow(Frame* f) { return f->m_glow.value; }
+    static void ToggleCollapse(Frame* f) { f->ToggleCollapse(); }
+    static Image Pixels(Frame* f) {
+        f->Render();
+        return f->m_canvas.Snapshot();
+    }
+    static ImagePtr Tinted(Frame* f, int i) { return i < (int)f->m_items.size() ? f->m_items[i]->tinted : nullptr; }
+    static ImagePtr Icon(Frame* f, int i) { return i < (int)f->m_items.size() ? f->m_items[i]->icon : nullptr; }
     static int Source(Frame* f, int i) { return f->SourceOf(*f->m_items[i]); }
     static bool Capture(Frame* f, const std::wstring& file) {
         f->Render();
@@ -479,7 +510,7 @@ static void WriteConfig(const std::wstring& cfg, const std::wstring& data) {
     // suggestion ever offers to move real desktop files into a test frame.)
     std::wstring t = L"[General]\r\nDrawToCreate=0\r\nPushIcons=0\r\nWelcomed=1\r\nNextId=20\r\nCheckForUpdates=0\r\nLastVersion=" DF_VERSION_STR
                      L"\r\nQuickHide=1\r\nQuickHideIcons=1\r\nQuickHideTipShown=1\r\nPeekHotkey=Ctrl+Alt+Shift+F11\r\nMonitorLayouts=1\r\n"
-                     L"ExplorerAddin=0\r\nCleanupSuggestions=0\r\n";
+                     L"ExplorerAddin=0\r\nCleanupSuggestions=0\r\nAnimateFade=0\r\nAnimateRoll=0\r\nNotesHotkey=Ctrl+Alt+Shift+F9\r\n";
     // (QuickHideIcons=1 is how 1.4.0 saved its default: 1.4.1 no longer reads it - quick-hide hides frames only)
     t += frame(1, L"folder", data + L"\\Alpha", L"Alpha", 200, 300, L"");
     t += frame(2, L"folder", data + L"\\Beta", L"Beta", 700, 300, L"");
@@ -740,6 +771,8 @@ static void TestSettingsPages() {
     shot(3, SettingsWindow::PageFolder, L"settings_rules", true);
     shot(3, SettingsWindow::PageFolder, L"settings_rules_top", false);
     shot(3, SettingsWindow::PageIcons, L"settings_icons", true);
+    shot(1, SettingsWindow::PageEffects, L"settings_effects", false);
+    shot(1, SettingsWindow::PageEffects, L"settings_effects_bottom", true);
     SettingsWindow::Close();
     Pump(100);
 }
@@ -1123,30 +1156,83 @@ static void TestTitleAndNote(const std::wstring& data) {
     const int tall = FrameTest::TitleH(f);
     Check(slim < normalH && tall > normalH, L"title bar height: slim %d < normal %d < tall %d px", slim, normalH, tall);
 
-    // The frame's note: a strip under the title bar (the items move down), edited in place.
+    // The frame's note: a button at the left of the title bar; its card shows the note (pointed at) or writes it (clicked).
     const int topBefore = FrameTest::ViewTop(f);
+    const bool noButton = !FrameTest::NoteButtonHit(f);   // (no note, the mouse elsewhere: no button)
     A().UpdateFrames(id, [](FrameSettings& s) { s.note = L"Bills to pay\nby Friday"; });
     Pump(100);
-    const int noteH = FrameTest::NoteH(f), topAfter = FrameTest::ViewTop(f);
-    Check(f->NoteShown() && noteH > 0 && topAfter == topBefore + noteH, L"the note shows under the title bar (%d px; the items start %d px lower)",
-          noteH, topAfter - topBefore);
-    Check(FrameTest::Capture(f, g_work + L"\\title_note.png"), L"title_note.png");
-    FrameTest::FrameNoteEdit(f, L"Edited\r\nnote with C:\\path", true);
-    const bool edited = f->Settings().note == L"Edited\nnote with C:\\path";
-    FrameTest::FrameNoteEdit(f, L"not kept", false);
-    Check(edited && f->Settings().note == L"Edited\nnote with C:\\path", L"edited in place (Esc keeps the old text)");
-    A().SaveNow();
-    Config saved;
-    bool round = saved.LoadFrom(Config::FilePath());
-    const FrameSettings* fs = nullptr;
-    for (const auto& x : saved.frames)
-        if (x.id == id) fs = &x;
-    round = round && fs && fs->note == L"Edited\nnote with C:\\path" && fs->titleCount && fs->titleUpper && fs->titleIcon == L"⭐" &&
-            fs->titleBar == 2 && fs->titleItalic && fs->titleSpacing == 2;
-    Check(round, L"kept in the settings: Note= (one line, escaped), TitleCount, TitleUpper, TitleIcon, TitleBar, TitleItalic, TitleSpacing");
-    A().UpdateFrames(id, [](FrameSettings& s) { s.showNote = false; });
+    const bool button = FrameTest::NoteButtonHit(f);
+    Check(noButton && button && !f->NoteShown() && FrameTest::ViewTop(f) == topBefore,
+          L"with a note, its button is in the title bar (the items stay where they are)");
+    FrameTest::HoverNoteButton(f);
+    const bool hoverCard = PumpUntil([&] { return notecard::Shown(id); }, 1500);
+    Pump(120);   // (painted)
+    HWND card = notecard::Window(id);
+    std::wstring shownText;
+    if (HWND e = notecard::Edit(id)) {
+        wchar_t buf[256] = {};
+        GetWindowTextW(e, buf, ARRAYSIZE(buf));
+        shownText = buf;
+    }
+    const bool reading = hoverCard && card && IsWindowVisible(card) && !notecard::Editing(id);
+    Check(reading && shownText == L"Bills to pay\r\nby Friday", L"pointing at the button shows the note in its card, for reading");
+    Check(card && SaveWindowPng(card, g_work + L"\\note_card.png"), L"note_card.png");
+    FrameTest::SetHover(f, false);   // (the real mouse is somewhere else: the card goes again)
+    const bool gone = PumpUntil([&] { return !notecard::Window(id); }, 3000);
+    Check(gone, L"... and goes again when the mouse is elsewhere");
+    FrameTest::ClickNoteButton(f);
+    Pump(150);
+    HWND edit = notecard::Edit(id);
+    const bool editing = notecard::Editing(id) && edit;
+    if (edit) {   // (typing sends EN_CHANGE; a several-line edit does not for text set by a program)
+        SetWindowTextW(edit, L"Typed in the card\r\nwith C:\\path");
+        SendMessageW(GetParent(edit), WM_COMMAND, MAKEWPARAM(1, EN_CHANGE), reinterpret_cast<LPARAM>(edit));
+    }
+    const bool saved = PumpUntil([&] { return f->Settings().note == L"Typed in the card\nwith C:\\path"; }, 2000);
+    Check(editing && saved, L"a click on the button: the card takes the keyboard, and what is typed is saved as you type");
+    notecard::Click(id, notecard::PartColorFirst + 3);
+    notecard::Click(id, notecard::PartPin);
     Pump(100);
-    Check(FrameTest::NoteH(f) == 0 && FrameTest::ViewTop(f) == topBefore, L"Show the note: off - the strip goes, the note stays");
+    const int noteH = FrameTest::NoteH(f), topPinned = FrameTest::ViewTop(f);
+    Check(f->Settings().noteColor == 3 && f->Settings().notePinned && f->NoteShown() && noteH > 0 && topPinned == topBefore + noteH,
+          L"the card's color and pin: pinned, the note is also under the title bar (%d px; the items %d px lower)", noteH, topPinned - topBefore);
+    if (HWND c2 = notecard::Window(id)) SaveWindowPng(c2, g_work + L"\\note_card_writing.png");
+    Check(FrameTest::Capture(f, g_work + L"\\title_note.png"), L"title_note.png");
+    if (edit) SendMessageW(edit, WM_KEYDOWN, VK_ESCAPE, 0);
+    const bool closed = PumpUntil([&] { return !notecard::Window(id); }, 1500);
+    Check(closed && f->Settings().note == L"Typed in the card\nwith C:\\path", L"Esc closes the card; the note stays");
+    FrameTest::MenuCommand(f, 0x7461);   // the frame menu: Edit the frame's note… (IdFrameNote)
+    Pump(100);
+    const bool fromMenu = notecard::Editing(id);
+    notecard::Click(id, notecard::PartDelete);
+    Pump(100);
+    const bool deleted = f->Settings().note.empty();
+    notecard::Hide(id, false);
+    Pump(100);
+    Check(fromMenu && deleted && !f->NoteShown() && !FrameTest::NoteButtonHit(f) && FrameTest::ViewTop(f) == topBefore,
+          L"from the frame menu; Delete empties it: no note, no strip, no button");
+    A().UpdateFrames(id, [](FrameSettings& s) { s.note = L"Kept\\one"; s.noteColor = 5; s.notePinned = true; });
+    A().SaveNow();
+    Config saved2;
+    bool round = saved2.LoadFrom(Config::FilePath());
+    const FrameSettings* fs = nullptr;
+    for (const auto& x : saved2.frames)
+        if (x.id == id) fs = &x;
+    round = round && fs && fs->note == L"Kept\\one" && fs->noteColor == 5 && fs->notePinned && fs->titleCount && fs->titleUpper &&
+            fs->titleIcon == L"⭐" && fs->titleBar == 2 && fs->titleItalic && fs->titleSpacing == 2 && saved2.global.notesKey == L"Ctrl+Alt+Shift+F9";
+    Check(round, L"kept in the settings: Note=, NoteColor, NotePinned, TitleCount, TitleUpper, TitleIcon, TitleBar, TitleItalic, TitleSpacing, NotesHotkey");
+    // The notes shortcut: the notes of all frames, over the windows; pressed again, they go.
+    A().UpdateFrames(id, [](FrameSettings& s) { s.note = L"Shortcut note"; s.notePinned = false; });
+    Check(!A().HotkeyTaken(App::HotkeyNotes), L"notes shortcut from the config (Ctrl+Alt+Shift+F9) registered");
+    SendMessageW(AppTest::Ctrl(), WM_HOTKEY, 0x4446 + App::HotkeyNotes, 0);
+    Pump(200);
+    const bool all = notecard::Shown(id) && notecard::AnySticky();
+    const bool peeked = A().Peeking();
+    SendMessageW(AppTest::Ctrl(), WM_HOTKEY, 0x4446 + App::HotkeyNotes, 0);
+    Pump(200);
+    Check(all && !notecard::Window(id) && !A().Peeking(), L"the notes shortcut shows every frame's note (over the windows: %s), and again hides them",
+          peeked ? L"yes" : L"no - another program kept the foreground");
+    A().UpdateFrames(id, [](FrameSettings& s) { s.note.clear(); });
 
     // The gear: this frame's panel.
     const bool clicked = FrameTest::ClickGear(f);
@@ -1189,7 +1275,7 @@ static void TestGroupsAndPanel(const std::wstring& data) {
     Check(hit == 6 && down >= 5 && FrameTest::SourceAt(f, down) == 1, L"clicks and arrow keys find the items across the headings (%d, %d)", hit, down);
     Check(FrameTest::Capture(f, g_work + L"\\grouped.png"), L"grouped.png");
 
-    // The frame panel (the gear): its title, its folders, its note.
+    // The frame panel (the gear): its folders, its layout and sort, and the way to its settings.
     const RECT wr = f->WindowRect();
     SettingsWindow::ShowPanel(id, POINT{wr.right - 40, wr.top + 30});
     Pump(500);
@@ -1203,17 +1289,15 @@ static void TestGroupsAndPanel(const std::wstring& data) {
         SendMessageW(panel, WM_COMMAND, MAKEWPARAM(cid, ui::CN_CHANGED), reinterpret_cast<LPARAM>(c));
         return true;
     };
-    const bool built = win && ctl(2300) && ctl(2400) && ctl(2401) && ctl(2441) && ctl(2307) && ctl(2308) && ctl(2310);
-    Check(built && SaveWindowPng(win, g_work + L"\\frame_panel.png"), L"the frame panel: title options, both folders, grouping, the note (frame_panel.png)");
+    // (2400.. folders on / off, 2441 Remove, 2307 group by folder, 1300 layout, 1309 sort, 2314 Title and look…, 2310 All settings…)
+    const bool built = win && ctl(2400) && ctl(2401) && ctl(2441) && ctl(2307) && ctl(1300) && ctl(1309) && ctl(2314) && ctl(2310);
+    const bool noTitle = !ctl(2300) && !ctl(1202) && !ctl(2308);   // (the title options and the note are elsewhere now)
+    Check(built && noTitle && SaveWindowPng(win, g_work + L"\\frame_panel.png"),
+          L"the frame panel: both folders, grouping, layout and sort, buttons to the settings - no title options (frame_panel.png)");
     RECT pr{};
     if (win) GetWindowRect(win, &pr);
-    MONITORINFO mi{sizeof(mi)};
-    GetMonitorInfoW(MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST), &mi);
-    const bool fits = pr.bottom <= mi.rcWork.bottom && pr.top >= mi.rcWork.top;   // (taller than the room below: moved up)
-    Check(win && pr.right <= wr.right && pr.right >= wr.right - 120 && fits && (pr.top >= wr.top || pr.bottom >= mi.rcWork.bottom - 40),
-          L"... at the gear, its right edge at the frame's, on the screen (%d x %d)", RcW(pr), RcH(pr));
-    set(2300, 1);   // Item count
-    const bool count = PumpUntil([&] { return f->TitleLine().find(L"·  7") != std::wstring::npos; }, 2000);
+    Check(win && pr.right <= wr.right && pr.right >= wr.right - 120 && pr.top >= wr.top && RcH(pr) < 600,
+          L"... at the gear, its right edge at the frame's, small (%d x %d)", RcW(pr), RcH(pr));
     set(2401, 0);   // the second folder: off
     const bool off = PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 5 && f->Settings().offFolders.size() == 1; }, 5000);
     set(2400, 0);   // the first one too: refused (the toggle goes back on)
@@ -1221,25 +1305,233 @@ static void TestGroupsAndPanel(const std::wstring& data) {
     const bool refused = ctl(2400) && ui::GetValue(ctl(2400)) == 1 && f->Settings().offFolders.size() == 1;
     set(2401, 1);
     const bool on = PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 7 && f->Settings().offFolders.empty(); }, 5000);
-    if (HWND memo = ctl(2308)) {   // (typing sends EN_CHANGE; a several-line edit does not for text set by a program)
-        SetWindowTextW(memo, L"From the panel\r\nsecond line");
-        SendMessageW(panel, WM_COMMAND, MAKEWPARAM(2308, EN_CHANGE), reinterpret_cast<LPARAM>(memo));
+    if (HWND cb = ctl(1300)) {
+        SendMessageW(cb, CB_SETCURSEL, (WPARAM)ViewMode::List, 0);
+        SendMessageW(panel, WM_COMMAND, MAKEWPARAM(1300, CBN_SELCHANGE), reinterpret_cast<LPARAM>(cb));
     }
     Pump(200);
-    const bool noted = f->Settings().note == L"From the panel\nsecond line" && f->NoteShown();
-    Check(count && off && refused && on && noted, L"in the panel: item count, a folder off and on (the last one stays on), the note (%d %d %d %d %d: %s)",
-          count, off, refused, on, noted, f->TitleLine().c_str());
-    if (HWND all = ctl(2310)) SendMessageW(panel, WM_COMMAND, MAKEWPARAM(2310, BN_CLICKED), reinterpret_cast<LPARAM>(all));
+    const bool list = f->Settings().view == ViewMode::List;
+    Check(off && refused && on && list, L"in the panel: a folder off and on (the last one stays on), the layout (%d %d %d %d)", off, refused, on, list);
+    if (HWND b = ctl(2314)) SendMessageW(panel, WM_COMMAND, MAKEWPARAM(2314, BN_CLICKED), reinterpret_cast<LPARAM>(b));
     Pump(500);
-    const bool full = !FindWindowW(L"DeskFrames.SettingsPopup", nullptr) && FindWindowW(L"DeskFrames.Settings", nullptr);
+    HWND sw = FindWindowW(L"DeskFrames.Settings", nullptr);
+    HWND sp = sw ? FindWindowExW(sw, nullptr, L"DeskFrames.SettingsPage", nullptr) : nullptr;
+    const bool titlePage = !FindWindowW(L"DeskFrames.SettingsPopup", nullptr) && sp && GetDlgItem(sp, 1400) && GetDlgItem(sp, 2300) &&
+                           GetDlgItem(sp, 2301) && IsWindowEnabled(GetDlgItem(sp, 1400));
+    if (sw) SaveWindowPng(sw, g_work + L"\\settings_title.png");
     SettingsWindow::Close();
     Pump(200);
-    Check(full, L"\"All settings…\": the settings window instead of the panel");
+    Check(titlePage, L"\"Title and look…\": the settings window, on the Title bar page - the title's text, icon and count first (settings_title.png)");
+    A().UpdateFrames(id, [](FrameSettings& s) { s.view = ViewMode::Medium; });
     A().UpdateFrames(id, [](FrameSettings& s) { s.groupByFolder = false; });
     Pump(100);
     Check(FrameTest::Groups(f) == 0, L"Group by folder off: no headings");
     A().RemoveFrame(f, false);
     Pump(300);
+}
+
+static uint32_t PixelAt(const Image& im, int x, int y) {
+    return (x >= 0 && y >= 0 && x < im.w && y < im.h) ? im.px[(size_t)y * im.w + x] : 0;
+}
+static int Ch(uint32_t px, int shift) { return (int)((px >> shift) & 255); }   // 16 red, 8 green, 0 blue (premultiplied)
+
+static void TestEffects(const std::wstring& data) {
+    wprintf(L"\n== effects ==\n");
+    GlobalSettings& g = A().Global();
+    g.animFade = true;
+    g.animRoll = true;
+    g.animSpeed = 0;   // (fast)
+    const std::wstring dir = data + L"\\EffectsTest";
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    for (const wchar_t* n : {L"one.txt", L"two.txt", L"three.txt"}) WriteText(dir + L"\\" + n, "e");
+    Frame* f = A().CreateFrame(RECT{300, 640, 720, 940}, dir);
+    const int a0 = f ? FrameTest::Alpha(f) : -1;
+    const bool loaded = f && PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 3; }, 4000);
+    const bool full = f && PumpUntil([&] { return FrameTest::Alpha(f) == 255; }, 1500);
+    Check(f && loaded && a0 < 255 && full, L"a new frame fades in (alpha %d at first, then 255)", a0);
+    if (!f || !loaded) {
+        g.animFade = g.animRoll = false;
+        return;
+    }
+    const int id = f->Id();
+    A().UpdateFrames(id, [](FrameSettings& s) { s.opacity = 100; s.blur = true; s.color = RGB(20, 40, 80); s.border = false; });
+    Pump(100);
+    const bool blurFull = FrameTest::BlurOn(f);
+    A().SetQuickHidden(true);
+    Pump(40);
+    const bool stillThere = Visible(f), blurOff = !FrameTest::BlurOn(f);
+    const bool hidden = PumpUntil([&] { return !Visible(f); }, 1500);
+    A().SetQuickHidden(false);
+    const bool backVisible = Visible(f);
+    const int aBack = FrameTest::Alpha(f);
+    const bool backFull = PumpUntil([&] { return FrameTest::Alpha(f) == 255 && FrameTest::BlurOn(f); }, 1500);
+    Check(blurFull && stillThere && blurOff && hidden && backVisible && aBack < 255 && backFull,
+          L"quick-hide: fades out, then hidden; back: fades in - Windows' blur only while it is fully there (%d %d %d %d %d %d %d)", blurFull,
+          stillThere, blurOff, hidden, backVisible, aBack, backFull);
+    A().UpdateFrames(id, [](FrameSettings& s) { s.blur = false; });
+
+    // Rolling up and open slides.
+    const int fullH = RcH(f->WindowRect());
+    FrameTest::ToggleCollapse(f);
+    Pump(40);
+    const int midH = RcH(f->WindowRect());
+    const bool rolling = FrameTest::Rolling(f);
+    const bool up = PumpUntil([&] { return !FrameTest::Rolling(f) && RcH(f->WindowRect()) == FrameTest::TitleH(f); }, 1500);
+    FrameTest::ToggleCollapse(f);
+    const bool down = PumpUntil([&] { return !FrameTest::Rolling(f) && RcH(f->WindowRect()) == fullH; }, 1500);
+    Check(rolling && midH < fullH && midH > FrameTest::TitleH(f) && up && down, L"rolling up and open slides (%d px on the way from %d to %d, and back)",
+          midH, fullH, FrameTest::TitleH(f));
+
+    // Fade while not used.
+    FrameTest::SetHover(f, false);
+    A().UpdateFrames(id, [](FrameSettings& s) { s.idleFade = true; s.idleOpacity = 30; });
+    const bool faded = PumpUntil([&] { return FrameTest::Alpha(f) <= 80; }, 4000);
+    const int fadedA = FrameTest::Alpha(f);
+    SendMessageW(f->Hwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(40, 80));   // the mouse comes
+    const bool woke = PumpUntil([&] { return FrameTest::Alpha(f) == 255; }, 1000);
+    Check(faded && woke, L"fade while not used: down to %d (30%%) with the mouse away, back to full when it comes", fadedA);
+    A().UpdateFrames(id, [](FrameSettings& s) { s.idleFade = false; });
+    PumpUntil([&] { return FrameTest::Alpha(f) == 255; }, 1000);
+
+    // Hover glow.
+    A().UpdateFrames(id, [](FrameSettings& s) { s.glow = true; s.glowAuto = false; s.glowColor = RGB(255, 0, 0); });
+    const Image before = FrameTest::Pixels(f);
+    FrameTest::SetHover(f, true);
+    const bool lit = PumpUntil([&] { return FrameTest::Glow(f) >= 0.999f; }, 1000);
+    const Image lighted = FrameTest::Pixels(f);
+    const uint32_t e0 = PixelAt(before, 0, before.h / 2), e1 = PixelAt(lighted, 0, lighted.h / 2);
+    Check(lit && Ch(e1, 16) > Ch(e1, 8) + 80 && Ch(e1, 16) > Ch(e0, 16) + 80, L"hover glow: the edge lights up in the glow color (red %d -> %d)",
+          Ch(e0, 16), Ch(e1, 16));
+    Check(FrameTest::Capture(f, g_work + L"\\effects_glow.png"), L"effects_glow.png");
+    FrameTest::SetHover(f, false);
+    const bool dark = PumpUntil([&] { return FrameTest::Glow(f) <= 0.001f; }, 1000);
+    A().UpdateFrames(id, [](FrameSettings& s) { s.glow = false; });
+    Check(dark, L"... and goes out when the mouse leaves");
+
+    // Glass shine: lighter at the top, a fine grain.
+    const Image plain = FrameTest::Pixels(f);
+    A().UpdateFrames(id, [](FrameSettings& s) { s.glass = true; });
+    const Image glass = FrameTest::Pixels(f);
+    const int gx = plain.w - 30, gyTop = FrameTest::TitleH(f) + 4, gyLow = plain.h - 10;
+    auto lum = [](uint32_t px) { return Ch(px, 16) + Ch(px, 8) + Ch(px, 0); };
+    const bool shine = lum(PixelAt(glass, gx, gyTop)) > lum(PixelAt(plain, gx, gyTop)) + 20;
+    int grain = 0, flat = 0;
+    for (int i = 0; i < 60; ++i) {
+        grain += PixelAt(glass, plain.w - 80 + i, gyLow) != PixelAt(glass, plain.w - 79 + i, gyLow);
+        flat += PixelAt(plain, plain.w - 80 + i, gyLow) != PixelAt(plain, plain.w - 79 + i, gyLow);
+    }
+    Check(shine && grain > 20 && flat == 0, L"glass shine: lighter at the top, a fine grain (%d of 60 neighbours differ, %d without it)", grain, flat);
+    Check(FrameTest::Capture(f, g_work + L"\\effects_glass.png"), L"effects_glass.png");
+    A().UpdateFrames(id, [](FrameSettings& s) { s.glass = false; });
+
+    // Gradient and picture backgrounds.
+    A().UpdateFrames(id, [](FrameSettings& s) {
+        s.background = FrameBackground::Gradient;
+        s.color = RGB(0, 0, 255);
+        s.color2Auto = false;
+        s.color2 = RGB(255, 0, 0);
+    });
+    const Image grad = FrameTest::Pixels(f);
+    const uint32_t gt = PixelAt(grad, grad.w - 30, FrameTest::TitleH(f) + 3), gb = PixelAt(grad, grad.w - 30, grad.h - 4);
+    Check(Ch(gt, 0) > Ch(gt, 16) + 100 && Ch(gb, 16) > Ch(gb, 0) + 100, L"gradient: the frame color at the top, the second color at the bottom");
+    Check(FrameTest::Capture(f, g_work + L"\\effects_gradient.png"), L"effects_gradient.png");
+    Image pic;   // green on the left, red on the right
+    pic.w = 64;
+    pic.h = 48;
+    pic.px.resize((size_t)pic.w * pic.h);
+    for (int y = 0; y < pic.h; ++y)
+        for (int x = 0; x < pic.w; ++x) pic.px[(size_t)y * pic.w + x] = x < pic.w / 2 ? 0xFF00C000u : 0xFFC00000u;
+    const std::wstring picFile = g_work + L"\\picture.png";
+    const bool picSaved = SaveImagePng(pic, picFile);
+    A().UpdateFrames(id, [&](FrameSettings& s) { s.background = FrameBackground::Picture; s.picture = picFile; });
+    const Image withPic = FrameTest::Pixels(f);
+    const uint32_t pl = PixelAt(withPic, 20, withPic.h - 20), pr = PixelAt(withPic, withPic.w - 20, withPic.h - 20);
+    Check(picSaved && Ch(pl, 8) > Ch(pl, 16) + 60 && Ch(pr, 16) > Ch(pr, 8) + 60, L"picture background: the picture fills the frame (cut to fit)");
+    Check(FrameTest::Capture(f, g_work + L"\\effects_picture.png"), L"effects_picture.png");
+    A().UpdateFrames(id, [](FrameSettings& s) { s.picture = L"C:\\no such picture.png"; });
+    const Image missing = FrameTest::Pixels(f);
+    const uint32_t pm = PixelAt(missing, missing.w - 30, missing.h - 20);
+    Check(Ch(pm, 0) > Ch(pm, 8) + 100, L"a picture that cannot be read: the frame color instead");
+
+    // Icon tint.
+    A().UpdateFrames(id, [](FrameSettings& s) {
+        s.background = FrameBackground::Color;
+        s.tint = true;
+        s.tintColor = RGB(255, 40, 40);
+        s.tintStrength = 100;
+    });
+    const bool tinted = PumpUntil([&] {
+        FrameTest::Pixels(f);   // (draws the icons: their tinted copies are made)
+        return FrameTest::Tinted(f, 0) != nullptr;
+    }, 4000);
+    double dOrig = 0, dTint = 0;
+    int n = 0;
+    if (tinted) {
+        const ImagePtr t = FrameTest::Tinted(f, 0), o = FrameTest::Icon(f, 0);
+        for (size_t i = 0; o && t && i < t->px.size() && i < o->px.size(); ++i) {
+            if ((t->px[i] >> 24) < 128) continue;
+            dTint += Ch(t->px[i], 16) - Ch(t->px[i], 8);
+            dOrig += Ch(o->px[i], 16) - Ch(o->px[i], 8);
+            ++n;
+        }
+    }
+    Check(tinted && n > 0 && dTint / n > dOrig / std::max(1, n) + 30, L"icon tint: the icons in the tint color (red - green: %.0f before, %.0f after)",
+          n ? dOrig / n : 0.0, n ? dTint / n : 0.0);
+    Check(FrameTest::Capture(f, g_work + L"\\effects_tint.png"), L"effects_tint.png");
+
+    // Kept in the settings.
+    A().UpdateFrames(id, [&](FrameSettings& s) {
+        s.idleFade = true;
+        s.idleOpacity = 45;
+        s.glow = true;
+        s.glowAuto = false;
+        s.glowColor = RGB(1, 2, 3);
+        s.glass = true;
+        s.background = FrameBackground::Gradient;
+        s.color2 = RGB(4, 5, 6);
+        s.picture = picFile;
+        s.tintColor = RGB(7, 8, 9);
+        s.tintStrength = 60;
+    });
+    g.animSpeed = 2;
+    g.noteHover = false;
+    A().SaveNow();
+    Config saved;
+    bool round = saved.LoadFrom(Config::FilePath());
+    const FrameSettings* fs = nullptr;
+    for (const auto& x : saved.frames)
+        if (x.id == id) fs = &x;
+    round = round && fs && fs->idleFade && fs->idleOpacity == 45 && fs->glow && !fs->glowAuto && fs->glowColor == RGB(1, 2, 3) && fs->glass &&
+            fs->background == FrameBackground::Gradient && !fs->color2Auto && fs->color2 == RGB(4, 5, 6) && fs->picture == picFile && fs->tint &&
+            fs->tintColor == RGB(7, 8, 9) && fs->tintStrength == 60 && saved.global.animFade && saved.global.animRoll &&
+            saved.global.animSpeed == 2 && !saved.global.noteHover;
+    Check(round, L"kept in the settings: FadeWhenIdle, IdleOpacity, Glow, GlowColor, Glass, Background, GradientColor, Picture, IconTint, TintColor, "
+                 L"TintStrength, AnimateFade, AnimateRoll, AnimationSpeed, NoteOnHover");
+    g.animSpeed = 0;
+    g.noteHover = true;
+    A().UpdateFrames(id, [](FrameSettings& s) { s.idleFade = false; s.glow = false; s.glass = false; s.background = FrameBackground::Color; s.tint = false; });
+
+    // Tabs: the tab shown before fades out above the new one.
+    Frame* other = A().CreateFrame(RECT{780, 640, 1140, 900}, dir);
+    PumpUntil([&] { return other && FrameTest::Loaded(other) && FrameTest::Alpha(other) == 255; }, 4000);
+    if (other) {
+        A().MergeInto(other, f);
+        Pump(300);
+        Frame* shown = f->IsActiveTab() ? f : other;
+        Frame* next = shown == f ? other : f;
+        A().SwitchTab(next);
+        Pump(20);
+        const bool both = Visible(shown) && Visible(next);
+        const bool swapped = PumpUntil([&] { return !Visible(shown); }, 1500) && Visible(next);
+        Check(both && swapped, L"switching tabs: the tab shown before fades out above the new one");
+        A().RemoveGroup(next, false);
+    } else {
+        A().RemoveFrame(f, false);
+    }
+    Pump(300);
+    g.animFade = false;
+    g.animRoll = false;
+    g.animSpeed = 1;
 }
 
 // Clean-up suggestions, with a stand-in desktop folder: old loose files go into an "Old files" frame.
@@ -2177,7 +2469,7 @@ static void TestWatchdog() {
     Pump(1500);
     const std::wstring cfg = dir + L"\\config.ini";
     WriteText(cfg, Utf8(L"[General]\r\nDrawToCreate=0\r\nPushIcons=0\r\nWelcomed=1\r\nCheckForUpdates=0\r\nLastVersion=" DF_VERSION_STR
-                        L"\r\nDesktopStore=desktop\r\nStoreTipShown=1\r\nMonitorLayouts=0\r\nExplorerAddinLog=1\r\n\r\n[Frame1]\r\nKind=desktop\r\n"
+                        L"\r\nDesktopStore=desktop\r\nStoreTipShown=1\r\nMonitorLayouts=0\r\nExplorerAddinLog=1\r\nNotesHotkey=\r\n\r\n[Frame1]\r\nKind=desktop\r\n"
                         L"Store=desktop\r\nFolder=\r\nItem=" + w + L"\r\nTitle=DFTEST watchdog\r\nRect=320,660,720,900\r\n"));
     std::wstring cmd = L"\"" + exe + L"\" /config \"" + cfg + L"\" /log";
     STARTUPINFOW si{sizeof(si)};
@@ -2314,6 +2606,7 @@ int wmain(int argc, wchar_t** argv) {
     TestSeveralFolders(data);
     TestTitleAndNote(data);
     TestGroupsAndPanel(data);
+    TestEffects(data);
     TestMoveMenu();
     TestOwnFolders();
     TestSettingsPages();

@@ -5,6 +5,16 @@
 
 Effort is a rough guess: **S** = an evening, **M** = a round, **L** = several rounds.
 
+## Done in round 11
+
+- **Frame notes** with a button of their own at the left of the title bar: pointed at, the note shows in a card
+  like a sticky note; clicked, it is written there (saved as you type, seven colors, a pin, Delete); a shortcut
+  shows every frame's note over the windows.
+- **Effects** (a settings page): fade in and out, smooth roll-up, fade while not used, hover glow, glass shine,
+  gradient or picture backgrounds, icon tint.
+- The title options moved to *Settings → Title bar* (with the title's text); the gear's panel became small: the
+  frame's folders, layout and sort, buttons to its settings.
+
 ## Done in round 10
 
 - **The frame panel** (a gear in the title bar): title options (item count, emoji / no icon, style, letter spacing,

@@ -17,6 +17,8 @@ enum class FrameKind : int { Folder = 0, DesktopItems, Count };
 //           frame really moves the file there, and the frame shows that folder - nothing is hidden on the desktop.
 //  Desktop  on the desktop: the frame shows the desktop items it holds, and their desktop icons are hidden.
 enum class DesktopStore : int { Folder = 0, Desktop, Count };
+// What fills a frame's body: its color, a gradient (color -> color2) or a picture (Settings → Effects).
+enum class FrameBackground : int { Color = 0, Gradient, Picture, Count };
 
 // A DeskFrames link (folder store): a shortcut in the frame's folder that stands for a desktop item that cannot be
 // moved there - This PC, the Recycle Bin, a shortcut on the all-users desktop without administrator rights. The
@@ -42,8 +44,11 @@ struct FrameSettings {
     int ruleOrder = 0;                   // which frame's rules are checked first (1, 2, ...); 0 = after those, in frame order
     std::wstring title;                  // custom title; empty = folder name
     std::wstring titleIcon;              // "" = the folder's own icon, "-" = no icon, else an emoji / symbol ("⭐")
-    std::wstring note;                   // the frame's note (lines separated by \n); shown under the title bar
-    bool showNote = true;
+    // The frame's note (lines separated by \n): a button in the title bar shows it in a card (pointed at, or clicked
+    // to write); pinned, it is also shown under the title bar all the time.
+    std::wstring note;
+    bool notePinned = false;
+    int noteColor = 0;                   // the card's color: kNoteColors
     std::vector<std::wstring> offFolders;   // Folder frames: folders that are turned off (still listed, not shown)
     RECT rect{};                         // expanded window rect, physical screen pixels
 
@@ -69,6 +74,21 @@ struct FrameSettings {
     bool titleUpper = false;             // UPPERCASE
     int titleSpacing = 0;                // letter spacing: 0 normal, 1 wide, 2 wider
     int titleBar = 1;                    // title bar height: 0 slim, 1 normal, 2 tall
+
+    // Effects (Settings → Effects; shared by the tabs of a frame, like the rest of its look)
+    bool idleFade = false;               // see-through while the mouse is away from the frame
+    int idleOpacity = 35;                // ... how much of it stays visible then: 10..90 %
+    bool glow = false;                   // the frame's edge lights up while the mouse is over it
+    bool glowAuto = true;                // ... in the Windows accent color (else glowColor)
+    COLORREF glowColor = RGB(90, 170, 255);
+    bool glass = false;                  // glass shine: a soft shine at the top, a light edge, a fine grain
+    FrameBackground background = FrameBackground::Color;
+    bool color2Auto = true;              // gradient: from the frame color to a darker shade of it (else color2)
+    COLORREF color2 = RGB(40, 20, 70);
+    std::wstring picture;                // picture background: an image file
+    bool tint = false;                   // icon tint: the icons in one color
+    COLORREF tintColor = RGB(110, 180, 255);
+    int tintStrength = 100;              // 10..100 %
 
     // Icons & labels
     ViewMode view = ViewMode::Large;
@@ -103,7 +123,7 @@ struct FrameSettings {
 
     // Tabs: frames dropped onto each other share one place on the desktop and show as tabs of one frame.
     // Every tab keeps its own contents, title and view; position, size, collapse state and the look
-    // (Appearance and Title bar settings) are shared by the group.
+    // (Appearance, Title bar and Effects settings) are shared by the group.
     int group = 0;                       // tab group id, 0 = a frame on its own
     int tab = 0;                         // position in the group
     bool activeTab = false;              // the tab that is shown
@@ -173,6 +193,14 @@ struct GlobalSettings {
     int cleanupFrame = 0;               // the frame they go into; 0 / gone = a new "Old files" frame
     int64_t cleanupNotified = 0;        // when the last suggestion was shown (time_t)
     bool moveToMenu = true;             // "Move to frame" in the desktop's right-click menu (movemenu.h)
+
+    // Effects (Settings → Effects; all frames)
+    bool animFade = true;               // frames fade in and out (shown, hidden, quick-hide, switching tabs)
+    bool animRoll = true;               // rolling a frame up or opening it slides (also the hover peek)
+    int animSpeed = 1;                  // 0 fast, 1 normal, 2 slow
+    // Frame notes
+    bool noteHover = true;              // pointing at a frame's note button shows its note
+    std::wstring notesKey = L"Ctrl+Alt+N";   // shows the notes of all frames (over the windows); "" = none
     bool explorerAddin = true;          // (hidden) hide held desktop icons from inside Explorer; 0 = parking only
     bool explorerAddinLog = false;      // (hidden) the Explorer add-in writes %TEMP%\DeskFramesExplorer.log
 };
@@ -189,6 +217,13 @@ struct LabelColor {
 };
 constexpr int kLabelColorCount = 7;
 extern const LabelColor kLabelColors[kLabelColorCount + 1];   // [1..7]; [0] = none
+// The colors of frame notes (like sticky notes): the card, its top band and its text.
+struct NoteColor {
+    const wchar_t* name;
+    COLORREF body, band, text;
+};
+constexpr int kNoteColorCount = 7;
+extern const NoteColor kNoteColors[kNoteColorCount];
 
 class Config {
 public:

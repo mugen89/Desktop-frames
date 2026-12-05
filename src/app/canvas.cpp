@@ -63,6 +63,12 @@ uint32_t Premul(COLORREF c, int alpha) {
     return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
+uint32_t ScalePixel(uint32_t premul, int alpha) {
+    if (alpha >= 255) return premul;
+    if (alpha <= 0) return 0;
+    return MulPixel(premul, (uint32_t)alpha);
+}
+
 COLORREF MixColor(COLORREF a, COLORREF b, float t) {
     auto mix = [t](int x, int y) { return (BYTE)Clamp((int)std::lround(x + (y - x) * t), 0, 255); };
     return RGB(mix(GetRValue(a), GetRValue(b)), mix(GetGValue(a), GetGValue(b)), mix(GetBValue(a), GetBValue(b)));
@@ -232,18 +238,45 @@ void Canvas::DrawMask(const Mask& m, int x, int y, uint32_t c) {
     }
 }
 
-void Canvas::FillRoundRectFn(int x0, int y0, int x1, int y1, float r, const std::function<uint32_t(int, int)>& color) {
+void Canvas::FillRoundRectFn(int x0, int y0, int x1, int y1, float r, const std::function<uint32_t(int, int)>& color,
+                             unsigned corners) {
     if (x1 <= x0 || y1 <= y0) return;
     r = std::min(r, std::min(x1 - x0, y1 - y0) * 0.5f);
     const int cx0 = std::max(x0, (int)m_clip.left), cy0 = std::max(y0, (int)m_clip.top);
     const int cx1 = std::min(x1, (int)m_clip.right), cy1 = std::min(y1, (int)m_clip.bottom);
+    const int ri = (int)std::ceil(r);
     for (int y = cy0; y < cy1; ++y) {
         uint32_t* row = m_px + (size_t)y * m_capW;
+        const bool band = y < y0 + ri || y >= y1 - ri;   // (rows with corners: coverage per pixel)
         for (int x = cx0; x < cx1; ++x) {
-            const float cov = RRCoverage((float)x0, (float)y0, (float)x1, (float)y1, r, CornerAll, x + 0.5f, y + 0.5f);
-            if (cov <= 0.f) continue;
+            float cov = 1.f;
+            if (band && (x < x0 + ri || x >= x1 - ri)) {
+                cov = RRCoverage((float)x0, (float)y0, (float)x1, (float)y1, r, corners, x + 0.5f, y + 0.5f);
+                if (cov <= 0.f) continue;
+            }
             const uint32_t c = color(x, y);
+            if (!c) continue;
             row[x] = Over(row[x], cov >= 1.f ? c : MulPixel(c, (uint32_t)(cov * 255.f + 0.5f)));
+        }
+    }
+}
+
+void Canvas::Grain(const RECT& area, int amount) {
+    if (amount <= 0) return;
+    const int x0 = std::max((int)area.left, (int)m_clip.left), y0 = std::max((int)area.top, (int)m_clip.top);
+    const int x1 = std::min((int)area.right, (int)m_clip.right), y1 = std::min((int)area.bottom, (int)m_clip.bottom);
+    for (int y = y0; y < y1; ++y) {
+        uint32_t* row = m_px + (size_t)y * m_capW;
+        for (int x = x0; x < x1; ++x) {
+            const uint32_t p = row[x];
+            const int a = (int)(p >> 24);
+            if (a < 2) continue;
+            uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u;   // the same grain at every redraw
+            h = (h ^ (h >> 13)) * 1274126177u;
+            h ^= h >> 16;
+            const int d = ((int)(h & 255) - 128) * amount / 128;   // -amount .. amount
+            auto ch = [&](int c) { return d > 0 ? c + (a - c) * d / 255 : c + c * d / 255; };
+            row[x] = ((uint32_t)a << 24) | ((uint32_t)ch((p >> 16) & 255) << 16) | ((uint32_t)ch((p >> 8) & 255) << 8) | (uint32_t)ch(p & 255);
         }
     }
 }
@@ -500,6 +533,28 @@ Image FitImageSquare(const Image& src, int size) {
     const int ox = (size - s->w) / 2, oy = (size - s->h) / 2;
     for (int y = 0; y < s->h; ++y)
         memcpy(&out.px[(size_t)(y + oy) * size + ox], &s->px[(size_t)y * s->w], (size_t)s->w * 4);
+    return out;
+}
+
+Image TintImage(const Image& src, COLORREF color, int strength) {
+    Image out = src;
+    const int k = Clamp(strength, 0, 100) * 256 / 100;
+    const int tc[3] = {GetRValue(color), GetGValue(color), GetBValue(color)};
+    for (uint32_t& p : out.px) {
+        const int a = (int)(p >> 24);
+        if (!a) continue;
+        int c[3] = {(int)((p >> 16) & 255), (int)((p >> 8) & 255), (int)(p & 255)};
+        for (int& v : c) v = std::min(255, v * 255 / a);   // (straight color)
+        const int l = (c[0] * 77 + c[1] * 151 + c[2] * 28) >> 8;
+        for (int i = 0; i < 3; ++i) {
+            // a duotone: black -> a deep shade of the tint color, white -> a light one (so white icons get the color too)
+            const int dark = tc[i] * 35 / 100, light = tc[i] + (255 - tc[i]) * 55 / 100;
+            const int t = dark + (light - dark) * l / 255;
+            const int v = c[i] + (((t - c[i]) * k) >> 8);
+            c[i] = Clamp(v, 0, 255) * a / 255;
+        }
+        p = ((uint32_t)a << 24) | ((uint32_t)c[0] << 16) | ((uint32_t)c[1] << 8) | (uint32_t)c[2];
+    }
     return out;
 }
 

@@ -75,9 +75,12 @@ public:
     bool Peeking() const { return m_peeking; }
     void StartPeek();
     void EndPeek();
-    enum HotkeyId : int { HotkeyPeek = 0, HotkeyQuickHide, HotkeyCount };
+    enum HotkeyId : int { HotkeyPeek = 0, HotkeyQuickHide, HotkeyNotes, HotkeyCount };
     void SetHotkey(int which, const std::wstring& text);   // "" = none
     bool HotkeyTaken(int which) const { return which >= 0 && which < HotkeyCount && m_hotkeyTaken[which]; }
+    // The notes shortcut: the notes of all frames in their cards - over the windows (Peek), until it is pressed again,
+    // Esc or a click elsewhere. False when no frame has a note.
+    bool ToggleNotes();
 
     // Sorting rules of desktop item frames
     Frame* RuleTarget(const std::wstring& name, bool isFolder) const;   // first frame whose rules match
@@ -361,6 +364,7 @@ private:
     HWND m_hiddenList = nullptr;        // the desktop icon view that quick-hide hid
     bool m_peeking = false;
     bool m_peekShowedFrames = false;    // Peek showed quick-hidden frames (hide them again afterwards)
+    bool m_peekForNotes = false;        // Peek was started by the notes shortcut
     HWND m_peekOverlay = nullptr;
     bool m_hotkeyTaken[HotkeyCount] = {};
     std::wstring m_monitorSetup;        // the monitor setup the frames are placed for

@@ -42,9 +42,15 @@ Windows 10 or 11, 64-bit; no administrator rights needed.
   small files or folders (*Settings → Folder → Filters*).
 - **Several folders in one frame** – e.g. Downloads and `Desktop\Inbox` side by side; a small colored badge shows
   which folder each item is in. Turn a folder off and on again, or group the items by folder under headings.
-- **The frame panel** – the gear in a frame's title bar opens that frame's settings right there: the title (text,
-  item count, an emoji or no icon, size, bold / italic / UPPERCASE, letter spacing, a slim or tall title bar,
-  alignment, colors), its folders, and a **note** that shows under the title bar.
+- **The frame panel** – the gear in a frame's title bar opens a small panel right there: the frame's folders (on /
+  off, grouped), its layout and sort, and buttons to its settings. Its title (text, item count, an emoji or no icon,
+  bold / italic / UPPERCASE, letter spacing, a slim or tall title bar, alignment, colors) is on *Settings → Title bar*.
+- **Notes on frames** – a note button at the left of the title bar: point at it and the note shows in a card like a
+  sticky note; click it to write (saved as you type), in one of seven colors, optionally pinned under the title bar.
+  A shortcut (`Ctrl+Alt+N`) shows the notes of all frames at once, over your windows.
+- **Effects** – frames fade in and out and roll up smoothly; they can fade while not used, glow under the mouse,
+  have a glass shine, a gradient or a picture as background, and their icons tinted in one color
+  (*Settings → Effects*).
 - **Smart frames** – ready-made views: *Added this week*, *Recent downloads*, *Large files*, *Screenshots*.
 - **Labels and notes** – right-click an icon → *Label* (a colored dot) or *Add a note* (shown in its tooltip).
 - **Move to frame** – right-click icons on the desktop → *Move to frame ▸ <frame>*, in Explorer's own menu.
@@ -179,9 +185,12 @@ Installed copies see the new release on their next check. Drafts and pre-release
 | Find an item by typing | click into the frame and type the start of its name; *Settings → Desktop & behavior → Typing in a frame* makes typing filter instead (`Backspace`, `Esc`) |
 | Show only some items | *Settings → Folder → Filters* (show only, hide, not changed for, smaller than, folders) |
 | Several folders in one frame | frame menu → *Show another folder here too…*, the frame panel (gear) → *Add a folder…*, or *Settings → Folder*; turn one off and on: the panel's switches or frame menu → *Folders in this frame*; take it out: *Remove* |
-| One frame's settings | the gear in its title bar: title, folders, note (*All settings…* opens the settings window) |
-| A note on a frame | the gear → *Note*, or frame menu → *Add a note to this frame…*; click the note to edit it (`Ctrl+Enter` saves, `Esc` cancels) |
+| One frame's quick settings | the gear in its title bar: its folders, layout and sort (*Title and look…* / *All settings…* open the settings window) |
+| Write a note on a frame | point at a frame and click the note button at the left of its title bar (or frame menu → *Add a note to this frame…*); type – it is saved as you go; `Esc`, `Ctrl+Enter` or a click elsewhere closes the card |
+| Read a frame's note | point at its note button (a small sticky note in the title bar); turn that off in *Settings → Desktop & behavior → Frame notes* to open it with a click |
+| Read all notes | `Ctrl+Alt+N` (change it in *Settings → Desktop & behavior*): every frame's note, over your windows; again, `Esc` or a click elsewhere hides them |
 | Group items by folder | the gear → *Group by folder*, or frame menu → *Folders in this frame* → *Group by folder* |
+| Fades, glow, glass, backgrounds, icon tint | *Settings → Effects* |
 | Smart frame | tray icon or frame menu → *New smart frame*, or *Settings → Folder → New frame* |
 | Label or note on an icon | right-click it → *Label* / *Add a note…* (turn off in *Settings → Desktop & behavior*) |
 | Move desktop icons into a frame from Explorer's menu | right-click them on the desktop → *Move to frame* |
@@ -203,11 +212,13 @@ Installed copies see the new release on their next check. Drafts and pre-release
 | Select | click, `Ctrl`/`Shift`+click, drag a rectangle, `Ctrl+A`, arrow keys |
 | File operations | `Enter`, `F2`, `Delete` (`Shift+Delete` permanently), `Ctrl+C/X/V`, `Alt+Enter`, `F5` |
 
-The settings window has a page per topic. **Appearance**, **Title bar**, **Icons & text** and
-**Folder** apply to the frame picked at the top (or to *All frames* at once); every change shows live.
+The settings window has a page per topic. **Appearance**, **Title bar**, **Icons & text**, **Effects** and
+**Folder** apply to the frame picked at the top (or to *All frames* at once); every change shows live (the motion
+options on the Effects page are for all frames).
 For a desktop item frame the **Folder** page shows how many icons it holds (or its folder) and can put them all
 back, its filters, and more folders for a folder frame. **Desktop & behavior** holds the global options: lock,
-snapping, hover-to-expand, double-click to open a frame's folder, typing in a frame, labels and notes, Undo, the
+snapping, hover-to-expand, double-click to open a frame's folder, typing in a frame, labels and notes, frame notes
+(pointing shows them, their shortcut), Undo, the
 right-drag gesture, keeping icons out from under frames, *Move to frame* in Explorer's menu, icon layout backup,
 where desktop item frames keep their files (and whether the Explorer add-in is working), clean-up suggestions,
 quick-hide and Peek (with their shortcuts) and start with Windows. **Layouts** saves and restores arrangements and turns per-monitor-setup places on or off.
@@ -262,21 +273,53 @@ everything): *Show only* (files whose names match; folders stay), *Hide* (files 
 `[folders]` = every folder), *Hide items not changed for* (1 day … 1 year: not created or changed in that time),
 *Hide files smaller than*, *Hide folders*. The frame's tooltip says which filters are on.
 
-### The frame panel, title options and frame notes
+### The frame panel and the title
 
-The gear in a frame's title bar (next to **…**) opens a panel with that frame's own settings, under the button; it
-closes when you click elsewhere, press `Esc` or click the gear again, and *All settings…* opens the settings window
-for the frame.
+The gear in a frame's title bar (next to **…**) opens a small panel under the button: the frame's **folders**
+(folder frames: each folder with a switch and *Remove*, *Group by folder*, *Add a folder…*), its **layout** and
+**sort order**, and buttons to the settings window for this frame – *Title and look…* (the *Title bar* page) and
+*All settings…*. It closes when you click elsewhere, press `Esc` or click the gear again.
 
-- **Title**: its text; *Item count* (`Downloads · 12`); *Icon*: the folder's icon, none, or an emoji or symbol
-  (type or paste it – `Win + .` opens Windows' emoji panel – drawn in color); size; *Style*: Bold, Italic,
-  UPPER(case); letter spacing; a slim, normal or tall title bar; alignment; background and text colors. The same
-  options are in *Settings → Title bar*. Tabs of one frame share the title style; each tab keeps its own text and icon.
-- **Folders** (folder frames): every folder with a switch and *Remove*, *Group by folder*, *Add a folder…*.
-- **Note**: a few lines of text for the frame, shown in a strip under the title bar (up to 4 lines; hover it to read
-  all of it). Click the strip to edit it in place: `Enter` starts a new line, `Ctrl+Enter` or clicking elsewhere
-  saves, `Esc` cancels. *Show it under the title bar* hides the strip and keeps the note (also in *Settings →
-  Folder → Note*).
+The title is set on *Settings → Title bar*: its text; the icon – the folder's, none, or an emoji or symbol (type
+or paste it – `Win + .` opens Windows' emoji panel – drawn in color); the item count (`Downloads · 12`); when the
+title bar shows; font, size, bold, italic, UPPERCASE, letter spacing and alignment; colors; a slim, normal or tall
+title bar. Tabs of one frame share the title style; each tab keeps its own text and icon.
+
+### Frame notes
+
+A frame can have a note – a few lines of text. A frame with a note shows a small sticky note at the left of its
+title bar; on any frame, a note button with a plus appears there while the mouse is over the frame.
+
+- **Reading**: point at the button and the note opens in a card under it, like a sticky note; it goes when the mouse
+  leaves the button and the card. (*Settings → Desktop & behavior → Frame notes* can turn this off: then a click
+  opens it.)
+- **Writing**: click the button (or the card, or frame menu → *Add a note to this frame… / Edit the frame's
+  note…*). The card takes the keyboard; `Enter` starts a new line and what you type is saved as you go. `Esc`,
+  `Ctrl+Enter` or a click elsewhere closes it. Its footer has seven colors (the Windows Sticky Notes colors), a
+  **pin** – the note then also shows under the title bar, all the time – and **Delete** (`Ctrl+Z` brings the text
+  back while the card is open). An empty note is no note.
+- **All notes**: the notes shortcut (`Ctrl+Alt+N` by default, *Settings → Desktop & behavior → Frame notes*)
+  shows the notes of all frames at once, over your windows (like Peek); press it again, press `Esc` or click
+  elsewhere to hide them.
+- The note is also on *Settings → Folder → Note*, with its color and the pin.
+
+### Effects
+
+*Settings → Effects* (the motion options are for all frames; the others per frame, or *All frames*):
+
+- **Fade in and out** – frames fade in when they appear (at the start, after quick-hide) and fade out when they
+  hide; switching tabs fades the old tab out over the new one. **Smooth roll-up** – rolling a frame up or opening it
+  (also the hover peek of a rolled-up frame) slides. **Speed**: fast, normal or slow. Both are on by default.
+- **Fade while not used** – a moment after the mouse leaves a frame (and nothing else uses it – a menu, its note,
+  its panel, Peek) it fades to *How much stays visible* (10–90 %); pointing at it brings it back.
+- **Hover glow** – the frame's edge lights up while the mouse is over it, in the Windows accent color or your own.
+- **Background** – *Color* (the Appearance page's color and opacity), *Gradient* (from the frame color to a
+  darker shade, or a second color of your own) or *Picture* (any picture Windows can read, cut to fill the frame;
+  the opacity applies to it too). **Glass shine** adds a soft shine at the top, a light edge and a fine grain.
+- **Icon tint** – every icon in the frame in shades of one color, with a strength.
+
+Windows' blur behind a frame (*Appearance → Blur background*) cannot fade: it is on only while the frame is fully
+shown, and comes back when a fade ends.
 
 ### Labels, notes, Undo, clean-up
 
@@ -311,7 +354,7 @@ program already uses are reported in the settings.
 ### Tabs
 
 Every tab is a frame of its own – its folder (or desktop icons), title, view, sorting and zoom stay its own –
-but the tabs of one frame share its place, size, roll-up state and look (*Appearance* and *Title bar*
+but the tabs of one frame share its place, size, roll-up state and look (*Appearance*, *Title bar* and *Effects*
 settings: changing them for one tab changes them for all). Only the tab you see has a window; the others
 keep their contents loaded, so switching is instant.
 
@@ -447,12 +490,16 @@ instead of `main.cpp`) in `build\test`; each needs an empty work folder:
   `QuickHide`, `QuickHideScope` (`frames` or `all`), `QuickHideHotkey`, `PeekHotkey` (e.g. `Ctrl+Alt+Space`, empty = none),
   `MonitorLayouts`, `MonitorSetup`, `OpenOnDoubleClick`, `DesktopStore` (`folder` or `desktop`: where desktop item
   frames keep their files), `StoreTipShown`, `TypeInFrames` (`jump` or `filter`), `LabelsAndNotes`, `UndoRemove`,
-  `CleanupSuggestions`, `CleanupDays`, `CleanupFrame`, `CleanupNotified`, `MoveToMenu`, and – only when set –
+  `CleanupSuggestions`, `CleanupDays`, `CleanupFrame`, `CleanupNotified`, `MoveToMenu`, `AnimateFade`, `AnimateRoll`,
+  `AnimationSpeed` (`fast`, `normal`, `slow`), `NoteOnHover`, `NotesHotkey` (e.g. `Ctrl+Alt+N`, empty = none), and – only when set –
   `ExplorerAddin=0` and `ExplorerAddinLog=1`. A frame's more folders are `AlsoFolder=` lines, its filters
   `ShowOnly=`, `Hide=`, `HideOlderThan=<days>`, `MinSize=<MB>`, `FilesOnly=1`, its rule order `RuleOrder=<n>`,
   folder sizes `FolderSizes=1`, folders turned off `FolderOff=` lines, `GroupByFolder=1`. Title options: `TitleIcon=`
   (`-` = none, or the emoji), `TitleCount=1`, `TitleItalic=1`, `TitleUpper=1`, `TitleSpacing=1|2`, `TitleBar=0|2`
-  (slim / tall); the frame's note `Note=` (one line: `\n` for a line break, `\\` for a backslash), `ShowNote=0`.
+  (slim / tall); the frame's note `Note=` (one line: `\n` for a line break, `\\` for a backslash), `NoteColor=1..6`,
+  `NotePinned=1`. Effects: `FadeWhenIdle=1`, `IdleOpacity=<10-90>`, `Glow=1`, `GlowColor=#RRGGBB` (none = the Windows
+  accent color), `Glass=1`, `Background=gradient|picture`, `GradientColor=#RRGGBB` (none = a darker shade),
+  `Picture=<file>`, `IconTint=1`, `TintColor=#RRGGBB`, `TintStrength=<10-100>`.
   `[Labels]` has one `Item=<color 0-7>|<path>|<note>` line per labeled item.
 - Same folder: `layouts\` (saved layouts: `<name>.layout.ini` + `<name>.icons.txt`, and
   `monitors-<id>.ini` with the frame places per monitor setup), `parked-icons.txt` (the desktop icons DeskFrames
@@ -508,9 +555,11 @@ src\app\                  the application
   rules.*                 sorting rules of desktop item frames (patterns, exceptions, groups, desktop files)
   foldersize.*            folder sizes for the Details view (a background thread of its own)
   emoji.*                 emoji and symbols for titles, drawn in color with DirectWrite
+  note_card.*             a frame's note in a card like a sticky note (read on hover, written after a click)
+  picture.*               pictures as frame backgrounds (read with WIC, cut to fill)
   move_menu.*             registers the "Move to frame" menu add-on for the current user
   layouts.*               saved layouts and frame places per monitor setup
-  hotkeys.*               global shortcuts (Peek, quick-hide): parsing and the choices in settings
+  hotkeys.*               global shortcuts (Peek, quick-hide, notes): parsing and the choices in settings
 src\setup\                installer / uninstaller / updater wizard (single exe)
 tests\                    scripted test drivers (tabs, manual order, drawing around icons; updater;
                           quick-hide, Peek, rules, layouts, crash marker, own folders, conversion;

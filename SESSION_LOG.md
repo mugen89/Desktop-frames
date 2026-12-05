@@ -692,3 +692,91 @@ Not verified / notes:
 - The panel's real mouse use (clicking around it, the color and folder dialogs keeping it open) was not driven -
   only its messages. The desktop phase was not run (nothing desktop-related changed).
 - A note longer than 4 lines is cut in the strip (the tooltip and the edit show all of it).
+
+Published on the user's request ("commit and publish"): committed as `d958972` on `round10`, fast-forwarded into
+`main`, pushed and released as **v1.7.0** with `tools\release.ps1` and hand-written notes (`DeskFramesSetup.exe`
+2,036,224 bytes, SHA-256 `2c73c03d…`, the same as the local build). Round 9 was released the same way as **v1.6.0**
+(`f2b1c3f`, 1,957,376 bytes, SHA-256 `d3f1e465…`). `update_test online` 25/25 against each release.
+
+### User testing notes (round 11 input)
+
+- Move the title customization into the main settings (out of the gear's panel).
+- The note should be smoother to write and to read: a button of its own in the title bar, shown on hover or with a
+  shortcut.
+- An Effects page. Asked - motion: *fade in and out*, *smooth roll-up*, *fade while not used*, *hover glow* (all
+  four); looks: *glass shine*, *gradient or picture* background, *icon tint* (not the soft shadow); the gear keeps a
+  *small panel* (folders on / off, group by folder, layout and sort, buttons to the settings).
+- "Overall the app seems smooth and responsive. It's missing some kind of feature but I can't put my finger on it" -
+  maybe more testing brings it up.
+
+## Session 8 – 2026-12-05 (home, round 11)
+
+### Round 11 – frame notes with a button and a card, an Effects page, the title options in the settings (version 1.8.0)
+
+**The title options** left the gear's panel: *Settings → Title bar* now starts with a *Title* section (the title's
+text - moved there from *Settings → Folder* -, the icon *Folder / None / Emoji*, the Emoji box, the item count), then
+*Show the title bar*, *Font*, *Colors* and *Size* (the title bar's height). The panel is small now (400 × 520 px
+instead of 1046 px tall): *Folders* (as before), *View* (layout and sort) and *Settings* with *Title and look…* (the
+Title bar page for this frame) and *All settings…* (Appearance).
+
+**Frame notes** (`note_card.*`): a note button at the left of the title bar (after Back) - a small sticky note in
+the note's color when the frame has a note (shown whenever the title bar is), an empty one with a plus while the
+mouse is over a frame without one. Pointed at for 250 ms (`NoteOnHover`, on by default) the note opens in a card
+under the button: a popup like Windows' Sticky Notes (their colors, a darker band at the top, a drop shadow; it fades
+with the other fades) that stays while the mouse is on the button or the card (300 ms grace) - "Click to edit". A
+click on the button (or the card, the pinned strip, frame menu → *Add a note… / Edit the frame's note…*) opens it for
+writing: a several-line edit that takes the keyboard ("Write a note…", `Ctrl+A`), saved 400 ms after typing pauses
+and when it closes (`Frame::SetNoteText`; trailing spaces and lines dropped; empty = no note), growing with the
+text; `Esc`, `Ctrl+Enter` or a click elsewhere closes it, and so does a second click on the button (the frame notes
+whether the card was open when the button went down). Footer: 7 colors (`NoteColor=`), a pin (`NotePinned=1`: the
+strip under the title bar, its mark now in the note's color; 1.7.0's `ShowNote` is not read - notes have their
+button now) and Delete (`Ctrl+Z` brings the text back while the card is open). The card goes when its frame moves,
+hides (quick-hide, a tab switched away) or is removed - what was typed is saved first. The in-place editor of
+round 10 is gone.
+
+**The notes shortcut** (`NotesHotkey`, default `Ctrl+Alt+N`, *Settings → Desktop & behavior → Frame notes*; also in
+the shortcut choices): Peek plus a card for every shown frame with a note (they stay; a click writes, losing the
+keyboard goes back to reading); pressed again, `Esc` or a click on the veil hides them (and ends the Peek it
+started). No frame has a note: a tray message says how to write one.
+
+**Effects** (a new settings page between *Icons & text* and *Folder*; per frame or *All frames* like the other look
+pages, shared by the tabs of a frame):
+- Motion (all frames: `AnimateFade`, `AnimateRoll` - both on by default - and `AnimationSpeed`): a frame fades in
+  when it is made or shown and fades out before it hides (quick-hide; a tab switched away fades out over the new
+  one, which waits under it at full strength); clicks go through a frame while it fades out. Rolling up and opening
+  (also the hover peek) animates the window's height: the frame is laid out open and drawn as tall as the roll is
+  (no scroll bar on the way); anything else that places the frame ends a roll at once. Fades only change the
+  window's alpha (the last picture is pushed again); Windows' blur behind cannot fade, so it is on only while a
+  frame is fully there.
+- *Fade while not used* (`FadeWhenIdle`, `IdleOpacity` 10-90 %): 0.9 s after nothing uses the frame (mouse, focus,
+  a menu, a rename, a drag, its card or panel, Peek, a roll) it fades to that opacity; the mouse brings it back
+  (polled while in use; the body keeps enough alpha to still notice the mouse).
+- *Hover glow* (`Glow`, `GlowColor`; default the Windows accent color): the edge and a 7 px band inside it light up,
+  fading in and out.
+- *Background*: color, gradient (`Background=gradient`, `GradientColor` - default a darker shade of the frame color)
+  or picture (`Picture=`; read with WIC at up to 1920 px, cut to cover the body - fitted to the whole body, so a
+  roll only shows less of it; a picture that cannot be read: the color; the settings refuse one Windows cannot
+  read). *Glass shine* (`Glass`): a white shine over the top 45 %, a light inner edge and a fixed grain
+  (`Canvas::Grain`, the alpha stays).
+- *Icon tint* (`IconTint`, `TintColor`, `TintStrength`): a duotone - black → a deep shade of the color, white → a
+  light one - mixed in by the strength (`TintImage`), made once per icon.
+
+The test configs turn fades and rolls off (`AnimateFade=0`, `AnimateRoll=0`) and set their own `NotesHotkey=`
+(`Ctrl+Alt+Shift+F9` in features_test, none elsewhere); the effects test turns them on.
+
+Verified: `features_test safe` 220/220 (new: the note button with and without a note; the card when the button is
+pointed at - for reading - and gone again with the mouse elsewhere; writing after a click, saved as typed; color and
+pin (the strip and the items below it); `Esc`; the frame menu; Delete; the config keys; the notes shortcut with Peek;
+the panel's controls and size, a folder off and on, the layout from the panel, *Title and look…* opening the Title
+bar page; effects: a new frame fading in, quick-hide fading out and in with the blur only at full strength, a roll
+caught halfway (89 px between 300 and 28) and back, fade while not used down to 30 % and back, the glow's color at the
+edge, glass (shine and grain), gradient, picture (and a missing one), icon tint, every key round-tripped, a tab fading
+out over the next; pictures `note_card.png`, `note_card_writing.png`, `title_note.png`, `frame_panel.png`,
+`settings_title.png`, `settings_effects*.png`, `effects_*.png`); `tabs_test tabs` 48/48; `update_test local` 48/48.
+
+Not verified / notes:
+- Nothing was driven with the real mouse: the hover card, its fade and shadow, the fades and rolls on screen and the
+  blur coming back after a fade are covered by messages, state and the frames' pictures only.
+- A first test run failed 32 checks because the work folder was given with forward slashes (`C:/...`): the shell's
+  file functions refuse such paths (0x80070057). Give the drivers a Windows path (`cygpath -w`).
+- The desktop phase was not run (nothing desktop-related changed).

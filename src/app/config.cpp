@@ -10,6 +10,8 @@ const wchar_t* const kAlignKeys[] = {L"left", L"center", L"right"};
 const wchar_t* const kSpacingKeys[] = {L"compact", L"normal", L"wide"};
 const wchar_t* const kKindKeys[] = {L"folder", L"desktop"};
 const wchar_t* const kStoreKeys[] = {L"folder", L"desktop"};
+const wchar_t* const kBackgroundKeys[] = {L"color", L"gradient", L"picture"};
+const wchar_t* const kSpeedKeys[] = {L"fast", L"normal", L"slow"};
 
 template <size_t N>
 int IndexOf(const wchar_t* const (&arr)[N], const std::wstring& v, int def) {
@@ -85,6 +87,17 @@ const LabelColor kLabelColors[kLabelColorCount + 1] = {
     {L"Purple", RGB(150, 90, 220)},   {L"Gray", RGB(140, 140, 140)},
 };
 
+// (the colors of Windows' Sticky Notes)
+const NoteColor kNoteColors[kNoteColorCount] = {
+    {L"Yellow", RGB(255, 247, 209), RGB(255, 235, 153), RGB(32, 32, 32)},
+    {L"Green", RGB(228, 249, 224), RGB(196, 239, 188), RGB(32, 32, 32)},
+    {L"Pink", RGB(255, 228, 241), RGB(255, 196, 225), RGB(32, 32, 32)},
+    {L"Purple", RGB(242, 230, 255), RGB(223, 199, 255), RGB(32, 32, 32)},
+    {L"Blue", RGB(226, 241, 255), RGB(191, 223, 255), RGB(32, 32, 32)},
+    {L"Gray", RGB(243, 242, 241), RGB(218, 216, 214), RGB(32, 32, 32)},
+    {L"Charcoal", RGB(70, 70, 70), RGB(48, 48, 48), RGB(245, 245, 245)},
+};
+
 void CopyStyle(const FrameSettings& from, FrameSettings& to) {
     const int id = to.id;
     const FrameKind kind = to.kind;
@@ -92,7 +105,8 @@ void CopyStyle(const FrameSettings& from, FrameSettings& to) {
     std::wstring folder = std::move(to.folder), title = std::move(to.title), rules = std::move(to.rules);
     std::vector<std::wstring> moreFolders = std::move(to.moreFolders), offFolders = std::move(to.offFolders);
     std::wstring titleIcon = std::move(to.titleIcon), note = std::move(to.note);
-    const bool showNote = to.showNote;
+    const bool notePinned = to.notePinned;
+    const int noteColor = to.noteColor;
     const int ruleOrder = to.ruleOrder;
     std::wstring showOnly = std::move(to.showOnly), hidePatterns = std::move(to.hidePatterns);
     const int hideOlderDays = to.hideOlderDays, minSizeMB = to.minSizeMB;
@@ -112,7 +126,8 @@ void CopyStyle(const FrameSettings& from, FrameSettings& to) {
     to.offFolders = std::move(offFolders);
     to.titleIcon = std::move(titleIcon);   // (a frame's own icon and note are not part of its look)
     to.note = std::move(note);
-    to.showNote = showNote;
+    to.notePinned = notePinned;
+    to.noteColor = noteColor;
     to.items = std::move(items);
     to.links = std::move(links);
     to.rules = std::move(rules);
@@ -150,6 +165,19 @@ void CopyLook(const FrameSettings& from, FrameSettings& to) {
     to.titleUpper = from.titleUpper;
     to.titleSpacing = from.titleSpacing;
     to.titleBar = from.titleBar;
+    to.idleFade = from.idleFade;
+    to.idleOpacity = from.idleOpacity;
+    to.glow = from.glow;
+    to.glowAuto = from.glowAuto;
+    to.glowColor = from.glowColor;
+    to.glass = from.glass;
+    to.background = from.background;
+    to.color2Auto = from.color2Auto;
+    to.color2 = from.color2;
+    to.picture = from.picture;
+    to.tint = from.tint;
+    to.tintColor = from.tintColor;
+    to.tintStrength = from.tintStrength;
 }
 
 // A note in config.ini is one line: "\" and line breaks are escaped.
@@ -299,6 +327,11 @@ bool Config::LoadFrom(const std::wstring& path) {
             else if (key == L"UndoRemove") global.undoRemove = ParseBool(tv);
             else if (key == L"CleanupSuggestions") global.cleanup = ParseBool(tv);
             else if (key == L"MoveToMenu") global.moveToMenu = ParseBool(tv);
+            else if (key == L"AnimateFade") global.animFade = ParseBool(tv);
+            else if (key == L"AnimateRoll") global.animRoll = ParseBool(tv);
+            else if (key == L"AnimationSpeed") global.animSpeed = IndexOf(kSpeedKeys, tv, 1);
+            else if (key == L"NoteOnHover") global.noteHover = ParseBool(tv);
+            else if (key == L"NotesHotkey") global.notesKey = tv;
             else if (key == L"CleanupDays") global.cleanupDays = Clamp(ParseInt(tv, 60), 1, 3650);
             else if (key == L"CleanupFrame") global.cleanupFrame = std::max(0, ParseInt(tv, 0));
             else if (key == L"CleanupNotified") global.cleanupNotified = std::max<int64_t>(0, _wcstoi64(tv.c_str(), nullptr, 10));
@@ -334,7 +367,19 @@ bool Config::LoadFrom(const std::wstring& path) {
         else if (key == L"FolderOff") { if (!tv.empty()) f.offFolders.push_back(tv); }
         else if (key == L"TitleIcon") f.titleIcon = tv;
         else if (key == L"Note") f.note = UnescapeNote(tv);
-        else if (key == L"ShowNote") f.showNote = ParseBool(tv);
+        else if (key == L"NotePinned") f.notePinned = ParseBool(tv);   // (1.7.0's ShowNote= is not read: notes have a button now)
+        else if (key == L"NoteColor") f.noteColor = Clamp(ParseInt(tv, 0), 0, kNoteColorCount - 1);
+        else if (key == L"FadeWhenIdle") f.idleFade = ParseBool(tv);
+        else if (key == L"IdleOpacity") f.idleOpacity = Clamp(ParseInt(tv, 35), 10, 90);
+        else if (key == L"Glow") f.glow = ParseBool(tv);
+        else if (key == L"GlowColor") f.glowAuto = !ParseColor(tv, f.glowColor);
+        else if (key == L"Glass") f.glass = ParseBool(tv);
+        else if (key == L"Background") f.background = (FrameBackground)IndexOf(kBackgroundKeys, tv, 0);
+        else if (key == L"GradientColor") f.color2Auto = !ParseColor(tv, f.color2);
+        else if (key == L"Picture") f.picture = tv;
+        else if (key == L"IconTint") f.tint = ParseBool(tv);
+        else if (key == L"TintColor") ParseColor(tv, f.tintColor);
+        else if (key == L"TintStrength") f.tintStrength = Clamp(ParseInt(tv, 100), 10, 100);
         else if (key == L"TitleCount") f.titleCount = ParseBool(tv);
         else if (key == L"TitleItalic") f.titleItalic = ParseBool(tv);
         else if (key == L"TitleUpper") f.titleUpper = ParseBool(tv);
@@ -472,6 +517,11 @@ bool Config::SaveTo(const std::wstring& path) const {
     out += L"UndoRemove=" + B(global.undoRemove) + L"\r\n";
     out += L"CleanupSuggestions=" + B(global.cleanup) + L"\r\n";
     out += L"MoveToMenu=" + B(global.moveToMenu) + L"\r\n";
+    out += L"AnimateFade=" + B(global.animFade) + L"\r\n";
+    out += L"AnimateRoll=" + B(global.animRoll) + L"\r\n";
+    out += std::wstring(L"AnimationSpeed=") + kSpeedKeys[Clamp(global.animSpeed, 0, 2)] + L"\r\n";
+    out += L"NoteOnHover=" + B(global.noteHover) + L"\r\n";
+    out += L"NotesHotkey=" + global.notesKey + L"\r\n";
     out += L"CleanupDays=" + I(global.cleanupDays) + L"\r\n";
     if (global.cleanupFrame > 0) out += L"CleanupFrame=" + I(global.cleanupFrame) + L"\r\n";
     if (global.cleanupNotified > 0) out += L"CleanupNotified=" + std::to_wstring(global.cleanupNotified) + L"\r\n";
@@ -487,7 +537,20 @@ bool Config::SaveTo(const std::wstring& path) const {
         for (const auto& m : f.offFolders) out += L"FolderOff=" + m + L"\r\n";
         if (!f.titleIcon.empty()) out += L"TitleIcon=" + f.titleIcon + L"\r\n";
         if (!f.note.empty()) out += L"Note=" + EscapeNote(f.note) + L"\r\n";
-        if (!f.showNote) out += L"ShowNote=0\r\n";
+        if (f.notePinned) out += L"NotePinned=1\r\n";
+        if (f.noteColor) out += L"NoteColor=" + I(f.noteColor) + L"\r\n";
+        if (f.idleFade) out += L"FadeWhenIdle=1\r\n";
+        if (f.idleOpacity != 35) out += L"IdleOpacity=" + I(f.idleOpacity) + L"\r\n";
+        if (f.glow) out += L"Glow=1\r\n";
+        if (!f.glowAuto) out += L"GlowColor=" + ColorStr(f.glowColor) + L"\r\n";
+        if (f.glass) out += L"Glass=1\r\n";
+        if (f.background != FrameBackground::Color)
+            out += std::wstring(L"Background=") + kBackgroundKeys[Clamp((int)f.background, 0, (int)FrameBackground::Count - 1)] + L"\r\n";
+        if (!f.color2Auto) out += L"GradientColor=" + ColorStr(f.color2) + L"\r\n";
+        if (!f.picture.empty()) out += L"Picture=" + f.picture + L"\r\n";
+        if (f.tint) out += L"IconTint=1\r\n";
+        if (f.tintColor != FrameSettings{}.tintColor) out += L"TintColor=" + ColorStr(f.tintColor) + L"\r\n";
+        if (f.tintStrength != 100) out += L"TintStrength=" + I(f.tintStrength) + L"\r\n";
         if (f.titleCount) out += L"TitleCount=1\r\n";
         if (f.titleItalic) out += L"TitleItalic=1\r\n";
         if (f.titleUpper) out += L"TitleUpper=1\r\n";

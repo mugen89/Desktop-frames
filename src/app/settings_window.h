@@ -4,11 +4,12 @@
 
 class SettingsWindow {
 public:
-    enum Page : int { PageAppearance = 0, PageTitle, PageIcons, PageFolder, PageBehavior, PageLayouts, PageAbout, PageCount };
+    enum Page : int { PageAppearance = 0, PageTitle, PageIcons, PageEffects, PageFolder, PageBehavior, PageLayouts, PageAbout, PageCount };
 
     static void Show(int frameId, int page = -1);   // frameId 0 = all frames; page -1 = keep the current page
-    // One frame's settings in a small panel (the title bar's gear): title, folders, note. Its top right corner at
-    // `anchor` (screen); closes when it loses the focus, with Esc, or when the gear is clicked again.
+    // One frame's quick settings in a small panel (the title bar's gear): its folders, layout and sort, and buttons to
+    // its settings. Its top right corner at `anchor` (screen); closes when it loses the focus, with Esc, or when the
+    // gear is clicked again.
     static void ShowPanel(int frameId, POINT anchor);
     static bool PanelShown(int frameId);
     static void Close();

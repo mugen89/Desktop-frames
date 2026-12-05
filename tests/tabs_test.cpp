@@ -328,7 +328,8 @@ static void WriteConfig(const std::wstring& cfg, const std::wstring& data) {
     };
     // (no network, no "updated" balloon; ExplorerAddin=0: held icons are parked, nothing goes into Explorer)
     std::wstring t = L"[General]\r\nLocked=0\r\nDrawToCreate=0\r\nHoverExpand=1\r\nSnap=1\r\nPushIcons=0\r\nWelcomed=1\r\nNextId=20\r\n"
-                     L"CheckForUpdates=0\r\nLastVersion=" DF_VERSION_STR L"\r\nExplorerAddin=0\r\nCleanupSuggestions=0\r\n";
+                     L"CheckForUpdates=0\r\nLastVersion=" DF_VERSION_STR L"\r\nExplorerAddin=0\r\nCleanupSuggestions=0\r\nAnimateFade=0\r\nAnimateRoll=0\r\n"
+                     L"NotesHotkey=\r\n";
     t += frame(1, L"folder", data + L"\\Alpha", L"Alpha", 200, 300, 420, 260, L"#14407D", 0, 0, false, L"name");
     t += frame(2, L"folder", data + L"\\Beta", L"Beta", 700, 300, 420, 260, L"#4A2A7D", 9, 1, false, L"name");
     t += frame(3, L"folder", data + L"\\Gamma", L"Gamma", 700, 300, 420, 260, L"#4A2A7D", 9, 0, true, L"date");

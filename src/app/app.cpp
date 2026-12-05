@@ -13,6 +13,7 @@
 #include "foldersize.h"
 #include "move_menu.h"
 #include "movemenu.h"
+#include "note_card.h"
 #include "resource.h"
 #include <ctime>
 
@@ -2284,12 +2285,15 @@ void App::StartPeek() {
         }
     }
     PlaceVeil();
+    for (auto& f : m_frames) f->RefreshEffects();   // (fade while not used: they are in use now)
     Log(L"peek: on");
 }
 
 void App::EndPeek() {
     if (!m_peeking) return;
     m_peeking = false;
+    m_peekForNotes = false;
+    notecard::HideAll(true);   // (the notes the shortcut showed)
     m_allowZ = true;
     for (auto& f : m_frames)
         if (f->Hwnd()) SetWindowPos(f->Hwnd(), HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -2298,12 +2302,38 @@ void App::EndPeek() {
     if (m_peekShowedFrames && m_quickHidden) SetFramesVisible(false);
     m_peekShowedFrames = false;
     EnsureZOrder();   // back down to the desktop
+    for (auto& f : m_frames) f->RefreshEffects();
     Log(L"peek: off");
+}
+
+bool App::ToggleNotes() {
+    if (notecard::AnySticky()) {   // shown: pressed again - they go (and the Peek that brought them)
+        notecard::HideAll(true);
+        if (m_peeking && m_peekForNotes) EndPeek();
+        return true;
+    }
+    const bool any = std::any_of(m_frames.begin(), m_frames.end(), [](const auto& f) {
+        return f->IsActiveTab() && !f->Settings().note.empty() && !f->NeedsFolder();
+    });
+    if (!any) {
+        ShowBalloon(Balloon::Info, L"No frame has a note yet", L"Point at the note button at the left of a frame's title bar, or right-click the "
+                                                               L"frame: Add a note to this frame.");
+        return false;
+    }
+    if (!m_peeking) {   // over the windows, so the notes can be read wherever you are
+        StartPeek();
+        m_peekForNotes = m_peeking;
+    }
+    for (auto& f : m_frames)
+        if (f->IsShown() && !f->Settings().note.empty()) notecard::Show(f.get(), false, true);
+    Log(L"notes: shown");
+    return true;
 }
 
 void App::SetHotkey(int which, const std::wstring& text) {
     if (which == HotkeyPeek) m_cfg.global.peekKey = text;
     else if (which == HotkeyQuickHide) m_cfg.global.quickHideKey = text;
+    else if (which == HotkeyNotes) m_cfg.global.notesKey = text;
     else return;
     RegisterHotkeys();
     SaveSoon();
@@ -2311,7 +2341,7 @@ void App::SetHotkey(int which, const std::wstring& text) {
 
 void App::RegisterHotkeys() {
     if (!m_ctrl) return;
-    const std::wstring keys[HotkeyCount] = {m_cfg.global.peekKey, m_cfg.global.quickHideKey};
+    const std::wstring keys[HotkeyCount] = {m_cfg.global.peekKey, m_cfg.global.quickHideKey, m_cfg.global.notesKey};
     for (int i = 0; i < HotkeyCount; ++i) UnregisterHotKey(m_ctrl, kHotkeyBase + i);
     for (int i = 0; i < HotkeyCount; ++i) {
         m_hotkeyTaken[i] = false;
@@ -3200,6 +3230,8 @@ LRESULT App::OnCtrlMessage(UINT msg, WPARAM wp, LPARAM lp) {
             else StartPeek();
         } else if (wp == (WPARAM)(kHotkeyBase + HotkeyQuickHide) && !m_frames.empty()) {
             SetQuickHidden(!m_quickHidden);
+        } else if (wp == (WPARAM)(kHotkeyBase + HotkeyNotes)) {
+            ToggleNotes();
         }
         return 0;
     case WM_DISPLAYCHANGE:

@@ -23,6 +23,7 @@ enum Corner : unsigned {
 
 // Premultiplied color from a COLORREF and an alpha 0..255
 uint32_t Premul(COLORREF c, int alpha);
+uint32_t ScalePixel(uint32_t premul, int alpha);       // a premultiplied pixel at alpha/255 of its strength
 COLORREF MixColor(COLORREF a, COLORREF b, float t);   // t=0 -> a, t=1 -> b
 
 class Canvas {
@@ -47,8 +48,12 @@ public:
     void StrokeRoundRect(int x0, int y0, int x1, int y1, float r, uint32_t c, unsigned corners = CornerAll);
     void DrawImage(const Image& img, int x, int y, int alpha = 255);
     void DrawMask(const Mask& m, int x, int y, uint32_t c);
-    // Rounded rectangle whose (premultiplied) color is computed per pixel - for gradients.
-    void FillRoundRectFn(int x0, int y0, int x1, int y1, float r, const std::function<uint32_t(int x, int y)>& color);
+    // Rounded rectangle whose (premultiplied) color is computed per pixel - for gradients and pictures.
+    void FillRoundRectFn(int x0, int y0, int x1, int y1, float r, const std::function<uint32_t(int x, int y)>& color,
+                         unsigned corners = CornerAll);
+    // A fine, fixed grain (glass): every pixel of the area a little lighter or darker (by up to `amount`/255);
+    // the alpha stays as it is, so nothing shows where nothing was drawn.
+    void Grain(const RECT& area, int amount);
     Image Snapshot() const;             // copy of the current pixels
 
 private:
@@ -87,6 +92,8 @@ bool ImageFromHBITMAP(HBITMAP hbm, Image& out, bool* hadAlpha = nullptr);
 bool ImageFromHICON(HICON hicon, Image& out);
 Image ResizeImage(const Image& src, int dw, int dh);
 Image FitImageSquare(const Image& src, int size);     // downscale to fit, center in size x size
+// Icon tint: the image's shades in one color (dark -> color -> light), mixed with the original by `strength` (0..100).
+Image TintImage(const Image& src, COLORREF color, int strength);
 void  CompositeOver(Image& dst, const Image& src, int x, int y);
 void  MakeShadowMask(const Mask& src, Mask& dst);     // blurred copy grown by 1px on every side
 HBITMAP CreateHBITMAP(const Image& img);              // 32bpp top-down DIB section (premultiplied)

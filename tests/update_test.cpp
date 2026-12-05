@@ -609,7 +609,7 @@ static void TestSettingsUi(const std::wstring& work, const std::wstring& setupEx
     using update::State;
     const std::wstring cfg = work + L"\\config.ini";
     const std::string inert = "[General]\r\nDrawToCreate=0\r\nPushIcons=0\r\nWelcomed=1\r\nCheckForUpdates=1\r\nLastVersion=" DF_VERSION_STR_A
-                              "\r\nCleanupSuggestions=0\r\n";
+                              "\r\nCleanupSuggestions=0\r\nNotesHotkey=\r\n";
     std::ofstream(cfg, std::ios::binary) << inert;
     Config::SetFilePathOverride(cfg);
     SetInstanceSuffix(L".UPDTEST");

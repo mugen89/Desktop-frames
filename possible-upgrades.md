@@ -1,6 +1,6 @@
 # DeskFrames – possible upgrades (after 1.5.0)
 
-A long list of what could come next, to review and pick from. Round 9 built the ones marked *done*. Every item has an ID: put an `x` in the *Pick*
+A long list of what could come next, to review and pick from. Rounds 9-11 built the ones marked *done*. Every item has an ID: put an `x` in the *Pick*
 column, or reply with the IDs you want (for example "A2, B1, G1").
 
 - **Effort:** **S** about an evening · **M** about one round · **L** several rounds
@@ -58,7 +58,7 @@ Later: B4 desktop pages, K1 workspaces, H2 + H3 code signing and winget (mostly 
 
 | Pick | ID | Upgrade | What it brings | Effort | Value | Fences |
 | --- | --- | --- | --- | --- | --- | --- |
-| | B1 | Icon tint | Recolor the icons of one frame, or of all frames, in a single color for a calm, uniform look (a Fences 6 headline feature). | M | ★★ | ✓ |
+| done (round 11) | B1 | Icon tint | Recolor the icons of one frame, or of all frames, in a single color for a calm, uniform look (a Fences 6 headline feature). | M | ★★ | ✓ |
 | | B2 | Colors from the wallpaper | An eyedropper in the color picker, and an *automatic* color that follows the wallpaper behind the frame. | S–M | ★★ | ✓ |
 | | B3 | Roll-up options | A single click on a rolled-up title opens it (Fences 6.20; today: hover or the chevron), roll up again when the mouse leaves, roll up all frames at once, per frame. | S | ★★ | ✓ |
 | | B4 | Desktop pages | Several pages of frames: pull at the desktop's edge or press a hotkey to slide to the next page; each page has its own frames and icons. | L | ★★ | ✓ |
@@ -111,13 +111,13 @@ Later: B4 desktop pages, K1 workspaces, H2 + H3 code signing and winget (mostly 
 | Pick | ID | Upgrade | What it brings | Effort | Value | Fences |
 | --- | --- | --- | --- | --- | --- | --- |
 | | F1 | Style presets | Save a look (color, opacity, fonts, title bar) and give it to other frames in one click. | S | ★★ | |
-| | F2 | Materials and animation | Windows 11 Mica / Acrylic, smooth roll-up and expand, fade in and out, a soft shadow. | M | ★★ | |
+| part (round 11) | F2 | Materials and animation | Windows 11 Mica / Acrylic, smooth roll-up and expand, fade in and out, a soft shadow. Round 11: fades, smooth roll-up, a glass shine and a hover glow; Mica / Acrylic and the shadow are still open. | M | ★★ | |
 | | F3 | Follow the Windows theme | Light / dark automatically, optionally in the Windows accent color. | S | ★ | |
-| | F4 | Frame icons | An emoji or a picture in the title bar instead of the folder icon. | S | ★ | |
-| | F5 | Background image | A picture or a gradient as a frame's background. | S | ★ | |
+| done (round 10) | F4 | Frame icons | An emoji or a picture in the title bar instead of the folder icon. | S | ★ | |
+| done (round 11) | F5 | Background image | A picture or a gradient as a frame's background. | S | ★ | |
 | | F6 | Label plate | A soft plate behind icon labels, for very busy wallpapers. | S | ★ | |
-| | F7 | Item count in the title | "Downloads · 12", optionally. | S | ★ | |
-| | F8 | Fade while not used | Frames become more see-through while the mouse is away from them. | S | ★ | |
+| done (round 10) | F7 | Item count in the title | "Downloads · 12", optionally. | S | ★ | |
+| done (round 11) | F8 | Fade while not used | Frames become more see-through while the mouse is away from them. | S | ★ | |
 
 ## G. Everyday use
 

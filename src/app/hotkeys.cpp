@@ -90,7 +90,7 @@ std::wstring Display(const Combo& c) { return c.Valid() ? Join(c, L" + ") : std:
 const std::vector<std::wstring>& Choices() {
     // No Win+ shortcuts: Windows uses most of them (Win+Space switches the keyboard layout).
     static const std::vector<std::wstring> choices = {
-        L"", L"Ctrl+Alt+Space", L"Ctrl+Alt+D", L"Ctrl+Alt+F", L"Ctrl+Alt+H", L"Ctrl+Shift+F12", L"Ctrl+Alt+`",
+        L"", L"Ctrl+Alt+Space", L"Ctrl+Alt+D", L"Ctrl+Alt+F", L"Ctrl+Alt+H", L"Ctrl+Alt+N", L"Ctrl+Shift+F12", L"Ctrl+Alt+`",
     };
     return choices;
 }

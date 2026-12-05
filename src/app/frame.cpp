@@ -7,6 +7,9 @@
 #include "emoji.h"
 #include "settings_window.h"
 #include "rules.h"
+#include "note_card.h"
+#include "picture.h"
+#include "ui.h"
 #include "resource.h"
 
 namespace {
@@ -14,7 +17,10 @@ namespace {
 constexpr wchar_t kFrameClass[] = L"DeskFrames.Frame";
 
 enum TimerId : UINT_PTR { TmrRefresh = 1, TmrScroll, TmrPeekOpen, TmrPeekClose, TmrTip, TmrLoading, TmrAutoScroll, TmrPrune, TmrFolderWatch,
-                          TmrResort };
+                          TmrResort, TmrAnim, TmrIdle, TmrNoteHover };
+
+// Fade while not used: the frame fades this long after the mouse left it (and nothing else uses it).
+constexpr ULONGLONG kIdleDelayMs = 900;
 
 // A frame's own folder is also checked this often: Windows' change notifications for files that other programs save
 // there do not always arrive.
@@ -162,20 +168,27 @@ bool Frame::Create() {
 
     m_drop = new FrameDropTarget(this);
     RegisterDragDrop(m_hwnd, m_drop);
-    if (m_s.blur) SetBlurBehind(m_hwnd, true);
+    m_blurOn = false;   // (blur behind comes on once the frame is fully there: UpdateBlur)
 
     InitFolder();
     Layout();
     App::Get().PlaceAboveDesktop(m_hwnd);
     if (IsShown()) {   // an inactive tab stays hidden until it is chosen
+        if (FadeOn()) {   // (Effects: it fades in)
+            m_show.Set(0.f);
+            m_show.Start(1.f, AnimMs(110, 180, 300));
+            StartAnim();
+        }
         Render();
         ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
     }
+    UpdateIdle();
     return true;
 }
 
 void Frame::Destroy() {
     if (!m_hwnd) return;
+    notecard::Hide(m_s.id, false);   // (what was typed in its card is kept first)
     EndRename(false);
     HideTip();
     UnregisterNotify();
@@ -209,12 +222,14 @@ void Frame::SetVisible(bool visible) {
     if (!m_hwnd) return;
     if (IsShown()) {
         App::Get().PlaceAboveDesktop(m_hwnd);
+        FadeInWindow();
         Render();
         ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
     } else {
         HideTip();
         EndRename(false);
-        ShowWindow(m_hwnd, SW_HIDE);
+        notecard::Hide(m_s.id, false);
+        HideWindow();   // (Effects: fades out first)
     }
 }
 
@@ -250,9 +265,15 @@ void Frame::SetTabHidden(bool hidden) {
         m_peek = false;
         KillTimer(m_hwnd, TmrPeekOpen);
         KillTimer(m_hwnd, TmrPeekClose);
-        ShowWindow(m_hwnd, SW_HIDE);
+        notecard::Hide(m_s.id, false);
+        HideWindow();   // (Effects: it fades out above the tab shown now)
     } else if (m_visible) {
         AdoptMonitorDpi();
+        if (m_hideAfterFade) {   // (it was fading out: it stays)
+            m_hideAfterFade = false;
+            SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE) & ~WS_EX_TRANSPARENT);
+        }
+        m_show.Set(1.f);   // (shown at once, under the tab that fades out)
         ApplyGeometry();   // renders at the group's place
         ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
         if (m_peek) SetTimer(m_hwnd, TmrPeekClose, 450, nullptr);   // closes when the mouse is not over it
@@ -325,7 +346,7 @@ std::vector<Frame::TabSlot> Frame::TabSlots() const {
     const auto P = [this](int v) { return Px(v, m_dpi); };
     const int W = RcW(m_wr), th = m_m.titleH;
     const int h = std::max(P(16), th - P(8)), y = (th - h) / 2;
-    const int left = (!m_history.empty() ? ButtonRect(HitKind::BtnBack).right : 0) + P(4);
+    const int left = (NoteButtonShown() ? ButtonRect(HitKind::BtnNote).right : !m_history.empty() ? ButtonRect(HitKind::BtnBack).right : 0) + P(4);
     const int right = ButtonRect(HitKind::BtnPanel).left - P(4);
     const int gap = P(2), pad = P(8), iconW = P(16) + P(5), minW = P(30), maxW = P(190);
     const int avail = std::max(n * minW, right - left - gap * (n - 1));
@@ -494,10 +515,28 @@ void Frame::ApplySettings(const FrameSettings& s) {
         m_s.filesOnly != old.filesOnly)
         Refresh();
     if (m_s.folderSizes != old.folderSizes) RequestFolderSizes();
-    if (m_s.blur != old.blur) SetBlurBehind(m_hwnd, m_s.blur);
+    if (m_s.blur != old.blur) UpdateBlur();
     if (metrics) m_tabMasks.clear();
+    // Effects
+    if (m_s.picture != old.picture) {
+        m_picture.reset();
+        m_pictureFile.clear();
+        m_pictureFit = Image{};
+    }
+    if (!m_s.tint && old.tint)
+        for (auto& it : m_items) {
+            it->tinted.reset();
+            it->tintSrc.reset();
+        }
+    if (!m_s.glow) m_glow.Set(0.f);
+    else if (!old.glow) UpdateGlow();
+    if (m_s.idleFade != old.idleFade || m_s.idleOpacity != old.idleOpacity) {
+        m_idleSince = 0;
+        UpdateIdle();
+    }
     OnTitleChanged();
     ApplyGeometry();
+    if (m_s.note != old.note || m_s.noteColor != old.noteColor || m_s.notePinned != old.notePinned) notecard::Refresh(m_s.id);
     if (m_s.titleMode != old.titleMode) App::Get().RequestIconSync();
 }
 
@@ -1663,10 +1702,10 @@ RECT Frame::NoteRect() const {
 }
 
 bool Frame::NoteShown() const {
-    return m_s.showNote && !m_s.note.empty() && !IsCollapsedNow() && m_state != State::NeedsFolder;
+    return m_s.notePinned && !m_s.note.empty() && !IsCollapsedNow() && m_state != State::NeedsFolder;
 }
 
-constexpr int kNoteMaxLines = 4;   // a longer note is cut (the whole note: hover it, or edit it)
+constexpr int kNoteMaxLines = 4;   // a longer note is cut (the whole note: its card)
 
 void Frame::UpdateNoteHeight() {
     m_noteH = 0;
@@ -1690,10 +1729,11 @@ void Frame::RenderNote(Canvas& c) {
     const COLORREF ink = UseDarkText() ? RGB(0, 0, 0) : RGB(255, 255, 255);
     const bool hot = m_hot.kind == HitKind::Note;
     c.FillRoundRect(r.left + P(5), r.top + P(3), r.right - P(5), r.bottom - P(3), (float)P(5), Premul(ink, hot ? 36 : 22));
-    const int ms = P(10), mx = r.left + P(11), my = r.top + P(6) + (m_m.lineH - ms) / 2;   // a small yellow note
-    c.FillRoundRect(mx, my, mx + ms, my + ms, (float)P(2), Premul(RGB(255, 214, 90), 240));
+    const int ms = P(10), mx = r.left + P(11), my = r.top + P(6) + (m_m.lineH - ms) / 2;   // a small note in the note's color
+    const NoteColor& nc = kNoteColors[Clamp(m_s.noteColor, 0, kNoteColorCount - 1)];
+    c.FillRoundRect(mx, my, mx + ms, my + ms, (float)P(2), Premul(nc.band, 245));
     const int lh = std::max(1, (int)P(1));
-    for (int k = 1; k <= 2; ++k) c.FillRect(mx + P(2), my + k * ms / 3, mx + ms - P(2), my + k * ms / 3 + lh, Premul(RGB(150, 115, 20), 230));
+    for (int k = 1; k <= 2; ++k) c.FillRect(mx + P(2), my + k * ms / 3, mx + ms - P(2), my + k * ms / 3 + lh, Premul(nc.text, 150));
     if (!m_noteMask.Empty()) c.DrawMask(m_noteMask, mx + ms + P(7) - 1, r.top + P(6) - 1, TextColor(235));
 }
 
@@ -1939,12 +1979,19 @@ void Frame::DetailsColumns(int left, int right, int x[5]) const {
 }
 
 void Frame::ApplyGeometry() {
+    if (m_rolling) {   // (a roll in between ends at once)
+        m_rolling = false;
+        m_roll.Set(0.f);
+    }
     m_wr = TargetWindowRect();
     Layout();
     Render();
+    notecard::Follow(m_s.id);
 }
 
 void Frame::ToggleCollapse() {
+    const RECT from = m_wr;
+    const int oldTitleH = m_m.titleH;
     m_s.collapsed = !m_s.collapsed;
     m_peek = false;
     if (m_hwnd) {
@@ -1953,7 +2000,7 @@ void Frame::ToggleCollapse() {
     }
     HideTip();
     UpdateMetrics();   // the title band may appear/disappear ("never show title" frames)
-    ApplyGeometry();
+    StartRoll(from, oldTitleH);
     App::Get().OnFrameGeometryChanged(this);
     App::Get().SaveSoon();
     App::Get().RequestIconSync();
@@ -1961,6 +2008,7 @@ void Frame::ToggleCollapse() {
 
 void Frame::SetPeek(bool on) {
     if (m_peek == on) return;
+    const RECT from = m_wr;
     m_peek = on;
     if (!on) {
         HideTip();
@@ -1968,7 +2016,274 @@ void Frame::SetPeek(bool on) {
     } else {
         App::Get().RaiseAmongFrames(m_hwnd);
     }
+    StartRoll(from, m_m.titleH);
+}
+
+// =============================================================================================
+// Effects (Settings → Effects): fading in and out, rolling, fading while not used, the glow
+// =============================================================================================
+void Frame::Anim::Start(float target, int durationMs) {
+    from = value;
+    to = target;
+    start = GetTickCount64();
+    ms = durationMs;
+    if (durationMs <= 0 || std::abs(from - to) < 0.0001f) {
+        value = to;
+        ms = 0;
+    }
+}
+
+void Frame::Anim::Step(ULONGLONG now) {
+    if (ms <= 0) return;
+    const float t = std::min(1.f, (float)(now - start) / (float)ms);
+    const float e = 1.f - (1.f - t) * (1.f - t) * (1.f - t);   // ease out
+    value = from + (to - from) * e;
+    if (t >= 1.f) {
+        value = to;
+        ms = 0;
+    }
+}
+
+bool Frame::FadeOn() const { return App::Get().Global().animFade; }
+bool Frame::RollOn() const { return App::Get().Global().animRoll; }
+
+int Frame::AnimMs(int fast, int normal, int slow) const {
+    const int sp = App::Get().Global().animSpeed;
+    return sp == 0 ? fast : sp == 2 ? slow : normal;
+}
+
+void Frame::StartAnim() {
+    if (m_hwnd) SetTimer(m_hwnd, TmrAnim, 15, nullptr);
+}
+
+int Frame::EffectiveAlpha() const {
+    float a = Clamp(m_show.value, 0.f, 1.f) * Clamp(m_idle.value, 0.f, 1.f);
+    if (m_mergeTargetId) a *= 150.f / 255.f;   // (see-through while it is dragged onto a frame that would take it as a tab)
+    return Clamp((int)std::lround(a * 255.f), 0, 255);
+}
+
+void Frame::PushAlpha() {
+    if (!m_hwnd || !IsWindowVisible(m_hwnd)) return;
+    const int W = RcW(m_wr), H = RcH(m_wr);
+    if (m_canvas.Width() != W || m_canvas.Height() != H) {
+        Render();
+        return;
+    }
+    POINT dst{m_wr.left, m_wr.top};
+    SIZE sz{W, H};
+    POINT src{0, 0};
+    BLENDFUNCTION bf{AC_SRC_OVER, 0, (BYTE)EffectiveAlpha(), AC_SRC_ALPHA};
+    UpdateLayeredWindow(m_hwnd, nullptr, &dst, &sz, m_canvas.DC(), &src, 0, &bf, ULW_ALPHA);   // (the picture it has)
+    UpdateBlur();
+}
+
+void Frame::UpdateBlur() {
+    if (!m_hwnd) return;
+    // Windows' blur does not fade with the window: on only while the frame is fully there.
+    const bool want = m_s.blur && EffectiveAlpha() >= 255;
+    if (want == m_blurOn) return;
+    m_blurOn = want;
+    SetBlurBehind(m_hwnd, want);
+}
+
+void Frame::FadeInWindow() {
+    if (!m_hwnd) return;
+    if (m_hideAfterFade) {   // (it was fading out: it comes back from there)
+        m_hideAfterFade = false;
+        SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE) & ~WS_EX_TRANSPARENT);
+    }
+    if (!FadeOn()) {
+        m_show.Set(1.f);
+        return;
+    }
+    if (!IsWindowVisible(m_hwnd)) m_show.Set(0.f);
+    m_show.Start(1.f, AnimMs(110, 180, 300));
+    StartAnim();
+}
+
+void Frame::HideWindow() {
+    if (!m_hwnd) return;
+    if (!FadeOn() || !IsWindowVisible(m_hwnd)) {
+        if (m_hideAfterFade) SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE) & ~WS_EX_TRANSPARENT);
+        m_hideAfterFade = false;
+        m_show.Set(1.f);
+        ShowWindow(m_hwnd, SW_HIDE);
+        return;
+    }
+    m_hideAfterFade = true;
+    // (clicks go through it while it fades out)
+    SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE) | WS_EX_TRANSPARENT);
+    m_show.Start(0.f, AnimMs(110, 180, 300));
+    StartAnim();
+}
+
+void Frame::StartRoll(const RECT& from, int oldTitleH) {
+    if (m_rolling) {
+        m_rolling = false;
+        m_roll.Set(0.f);
+    }
+    const RECT to = TargetWindowRect();
+    const bool can = RollOn() && m_hwnd && IsShown() && IsWindowVisible(m_hwnd) && oldTitleH == m_m.titleH && m_mode == Mode::None &&
+                     from.left == to.left && from.top == to.top && RcW(from) == RcW(to) && RcH(from) != RcH(to);
+    if (!can) {
+        ApplyGeometry();
+        return;
+    }
+    m_rollFromH = RcH(from);
+    m_rollToH = RcH(to);
+    m_rolling = true;   // drawn open while it rolls ...
+    m_wr = m_s.rect;    // ... laid out open: the items stay where they are
+    Layout();
+    m_wr = from;
+    m_roll.Set(0.f);
+    m_roll.Start(1.f, AnimMs(120, 200, 320));
+    StartAnim();
+    Render();
+}
+
+void Frame::FinishRoll() {
+    if (!m_rolling) return;
+    m_rolling = false;
+    m_roll.Set(0.f);
     ApplyGeometry();
+}
+
+void Frame::OnAnimTick() {
+    const ULONGLONG now = GetTickCount64();
+    bool alpha = false, render = false;
+    if (m_show.Running()) { m_show.Step(now); alpha = true; }
+    if (m_idle.Running()) { m_idle.Step(now); alpha = true; }
+    if (m_glow.Running()) { m_glow.Step(now); render = true; }
+    if (m_rolling) {
+        m_roll.Step(now);
+        const int h = (int)std::lround(m_rollFromH + (m_rollToH - m_rollFromH) * m_roll.value);
+        m_wr.bottom = m_wr.top + std::max(1, h);
+        render = true;
+        if (!m_roll.Running()) {
+            FinishRoll();   // (lays out and draws it at its new size)
+            render = false;
+        }
+    }
+    if (render && IsShown()) Render();
+    else if (alpha || render) PushAlpha();
+    if (m_hideAfterFade && !m_show.Running()) {   // faded out: hidden now
+        m_hideAfterFade = false;
+        SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE) & ~WS_EX_TRANSPARENT);
+        ShowWindow(m_hwnd, SW_HIDE);
+        m_show.Set(1.f);
+    }
+    if (!m_show.Running() && !m_idle.Running() && !m_glow.Running() && !m_rolling) KillTimer(m_hwnd, TmrAnim);
+}
+
+bool Frame::InUse() const {
+    if (m_mouseInside || m_active || m_menuOpen || m_renameEdit || m_dragOver || m_mergeHover || m_mode != Mode::None || m_peek || m_rolling)
+        return true;
+    return App::Get().Peeking() || SettingsWindow::PanelShown(m_s.id) || notecard::Shown(m_s.id);
+}
+
+void Frame::StartIdle(float target) {
+    const int ms = target < m_idle.value ? AnimMs(350, 600, 900) : AnimMs(90, 140, 220);
+    m_idle.Start(target, ms);
+    StartAnim();
+}
+
+// Fade while not used: a frame nobody uses fades to its "not used" opacity a moment after the mouse left it; using it
+// in any way brings it back. (Polled while in use: menus, the panel, the card and Peek end without telling the frame.)
+void Frame::UpdateIdle() {
+    if (!m_hwnd) return;
+    if (!m_s.idleFade || InUse()) {
+        m_idleSince = 0;
+        if (m_idle.to < 1.f) StartIdle(1.f);
+        if (m_s.idleFade) SetTimer(m_hwnd, TmrIdle, 400, nullptr);
+        else KillTimer(m_hwnd, TmrIdle);
+        return;
+    }
+    const float target = Clamp(m_s.idleOpacity, 10, 90) / 100.f;
+    if (m_idle.to < 1.f) {   // faded (or fading): follows a new opacity; the mouse wakes it
+        if (std::abs(m_idle.to - target) > 0.001f) StartIdle(target);
+        KillTimer(m_hwnd, TmrIdle);
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (!m_idleSince) m_idleSince = now;
+    if (now - m_idleSince >= kIdleDelayMs) {
+        StartIdle(target);
+        KillTimer(m_hwnd, TmrIdle);
+    } else {
+        SetTimer(m_hwnd, TmrIdle, 400, nullptr);
+    }
+}
+
+void Frame::UpdateGlow() {
+    const float target = m_s.glow && (m_mouseInside || m_dragOver) ? 1.f : 0.f;
+    if (std::abs(m_glow.to - target) < 0.001f && (m_glow.Running() || std::abs(m_glow.value - target) < 0.001f)) return;
+    m_glow.Start(target, AnimMs(120, 180, 280));
+    StartAnim();
+}
+
+COLORREF Frame::GlowRgb() const { return m_s.glowAuto ? ui::T().accent : m_s.glowColor; }
+
+COLORREF Frame::Color2() const { return m_s.color2Auto ? MixColor(m_s.color, RGB(0, 0, 0), 0.45f) : m_s.color2; }
+
+void Frame::RefreshEffects() {
+    UpdateIdle();
+    UpdateGlow();
+    Invalidate();
+}
+
+bool Frame::EnsurePicture(int w, int h) {
+    if (m_s.picture.empty() || w <= 0 || h <= 0) return false;
+    if (m_pictureFile != m_s.picture) {   // (read once; a file that cannot be read: the frame color)
+        m_pictureFile = m_s.picture;
+        m_picture = picture::Load(m_s.picture);
+        m_pictureFit = Image{};
+    }
+    if (!m_picture) return false;
+    if (m_pictureFit.w != w || m_pictureFit.h != h) m_pictureFit = picture::Cover(*m_picture, w, h);
+    return !m_pictureFit.Empty();
+}
+
+void Frame::FillBody(Canvas& c, int top, int bottom, unsigned corners, int bodyA) {
+    const int W = c.Width(), h = bottom - top;
+    const float r = (float)m_m.radius;
+    if (h <= 0 || W <= 0) return;
+    if (m_s.background == FrameBackground::Gradient) {   // the frame color at the top, the second color at the bottom
+        const COLORREF c1 = m_s.color, c2 = Color2();
+        const int full = std::max(h, (int)RcH(m_s.rect) - top);   // (the whole body, also while it rolls)
+        std::vector<uint32_t> rows((size_t)h);
+        for (int i = 0; i < h; ++i) rows[(size_t)i] = Premul(MixColor(c1, c2, full > 1 ? (float)i / (full - 1) : 0.f), bodyA);
+        c.FillRoundRectFn(0, top, W, bottom, r, [&](int, int y) { return rows[(size_t)Clamp(y - top, 0, h - 1)]; }, corners);
+        return;
+    }
+    if (m_s.background == FrameBackground::Picture) {
+        const int full = std::max(h, (int)RcH(m_s.rect) - top);
+        if (EnsurePicture(W, full)) {   // (fitted to the whole body: rolling only shows less of it)
+            const Image& pic = m_pictureFit;
+            c.FillRoundRectFn(0, top, W, bottom, r, [&](int x, int y) {
+                const uint32_t px = pic.px[(size_t)Clamp(y - top, 0, pic.h - 1) * pic.w + Clamp(x, 0, pic.w - 1)];
+                return ScalePixel(px, bodyA);
+            }, corners);
+            return;
+        }
+    }
+    c.FillRoundRect(0, top, W, bottom, r, Premul(m_s.color, bodyA), corners);
+}
+
+// Glass shine: a soft shine over the top, a light edge and a fine grain (over the background, under the text).
+void Frame::RenderGlass(Canvas& c, int H) {
+    const int W = c.Width();
+    const float r = (float)m_m.radius;
+    const int sh = std::min(H, std::max(Px(36, m_dpi), H * 45 / 100));
+    if (sh > 0) {
+        std::vector<uint32_t> rows((size_t)sh);
+        for (int i = 0; i < sh; ++i) {
+            const float t = 1.f - (float)i / sh;
+            rows[(size_t)i] = Premul(RGB(255, 255, 255), (int)std::lround(46.f * t * t));
+        }
+        c.FillRoundRectFn(0, 0, W, sh, r, [&](int, int y) { return rows[(size_t)Clamp(y, 0, sh - 1)]; }, CornerTop);
+    }
+    c.StrokeRoundRect(1, 1, W - 1, H - 1, std::max(0.f, r - 1.f), Premul(RGB(255, 255, 255), 34));
+    c.Grain(RECT{0, 0, W, H}, 10);
 }
 
 void Frame::Snap(RECT& r, bool moving, int edge) const {
@@ -2065,7 +2380,41 @@ RECT Frame::ButtonRect(HitKind kind) const {
     case HitKind::BtnCollapse: return RECT{W - m - 2 * s - g, y, W - m - s - g, y + s};
     case HitKind::BtnMenu: return RECT{W - m - 3 * s - 2 * g, y, W - m - 2 * s - 2 * g, y + s};
     case HitKind::BtnPanel: return RECT{W - m - 4 * s - 3 * g, y, W - m - 3 * s - 3 * g, y + s};
+    case HitKind::BtnNote: {   // at the left (after Back)
+        const int x = !m_history.empty() ? m + s + g : m;
+        return RECT{x, y, x + s, y + s};
+    }
     default: return RECT{};
+    }
+}
+
+// The note button: always there when the frame has a note; to write one, it shows with the other buttons.
+bool Frame::NoteButtonShown() const {
+    if (m_m.titleH <= 0 || m_state == State::NeedsFolder || !TitleShown()) return false;
+    return !m_s.note.empty() || m_mouseInside || m_menuOpen || notecard::Shown(m_s.id);
+}
+
+void Frame::RenderNoteButton(Canvas& c, uint32_t fg, COLORREF ink) {
+    const auto P = [this](int v) { return Px(v, m_dpi); };
+    const RECT b = ButtonRect(HitKind::BtnNote);
+    const bool hot = m_hot.kind == HitKind::BtnNote, open = notecard::Shown(m_s.id);
+    if (hot || open) c.FillRoundRect(b.left, b.top, b.right, b.bottom, (float)P(4), Premul(ink, (hot && m_mode == Mode::Button) || open ? 70 : 42));
+    const int sz = std::max(8, (int)std::min(RcW(b), RcH(b)) * 11 / 20);
+    const int x = b.left + (RcW(b) - sz) / 2, y = b.top + (RcH(b) - sz) / 2;
+    const int lh = std::max(1, (int)P(1));
+    const NoteColor& nc = kNoteColors[Clamp(m_s.noteColor, 0, kNoteColorCount - 1)];
+    if (!m_s.note.empty()) {   // a small sticky note in the note's color
+        c.FillRoundRect(x, y, x + sz, y + sz, (float)P(2), Premul(nc.band, 250));
+        for (int k = 1; k <= 3; ++k) {
+            const int ly = y + k * sz / 4;
+            c.FillRect(x + P(2), ly, x + sz - P(2) - (k == 3 ? sz / 4 : 0), ly + lh, Premul(nc.text, 150));
+        }
+    } else {   // an empty one with a plus: write a note
+        const uint32_t col = (fg & 0x00FFFFFFu) | 0xFF000000u;
+        c.StrokeRoundRect(x, y, x + sz, y + sz, (float)P(2), ScalePixel(col, 190));
+        const int cx = x + sz / 2, cy = y + sz / 2, arm = std::max(2, sz / 4);
+        c.FillRect(cx - arm, cy - lh / 2, cx + arm + (lh % 2), cy - lh / 2 + lh, ScalePixel(col, 220));
+        c.FillRect(cx - lh / 2, cy - arm, cx - lh / 2 + lh, cy + arm + (lh % 2), ScalePixel(col, 220));
     }
 }
 
@@ -2085,7 +2434,10 @@ void Frame::Render() {
     // Alpha 1/255 everywhere: invisible, but keeps the rounded corners clickable (layered windows
     // pass clicks through fully transparent pixels), so the corner resize grips work.
     c.Clear(0x01000000u);
-    const int bodyA = BodyAlpha(m_s.opacity), titleA = TitleAlpha(m_s.opacity);
+    int bodyA = BodyAlpha(m_s.opacity);
+    const int titleA = TitleAlpha(m_s.opacity);
+    // Fade while not used: the faded frame still has to notice the mouse (Windows lets it through where it is clear).
+    if (m_s.idleFade) bodyA = std::max(bodyA, (int)std::ceil(150.0 / Clamp(m_s.idleOpacity, 10, 90)));
     const COLORREF titleColor = TitleBg();
     const float r = (float)m_m.radius;
     const int th = std::min(H, m_m.titleH);
@@ -2093,18 +2445,29 @@ void Frame::Render() {
     if (IsCollapsedNow() || H <= th) {
         c.FillRoundRect(0, 0, W, H, r, Premul(titleColor, titleA), CornerAll);
     } else if (!titleShown || th <= 0) {
-        c.FillRoundRect(0, 0, W, H, r, Premul(m_s.color, bodyA), CornerAll);
+        FillBody(c, 0, H, CornerAll, bodyA);
     } else {
         c.FillRoundRect(0, 0, W, th, r, Premul(titleColor, titleA), CornerTop);
-        c.FillRoundRect(0, th, W, H, r, Premul(m_s.color, bodyA), CornerBottom);
+        FillBody(c, th, H, CornerBottom, bodyA);
     }
+    if (m_s.glass) RenderGlass(c, H);
     if (m_mergeHover) {   // a frame dragged over this one would become a tab here
         c.StrokeRoundRect(0, 0, W, H, r, Premul(kDropAccent, 255));
         c.StrokeRoundRect(1, 1, W - 1, H - 1, std::max(0.f, r - 1), Premul(kDropAccent, 150));
     } else if (m_dragOver && m_dropHighlight == -1) {
         c.StrokeRoundRect(0, 0, W, H, r, Premul(kDropAccent, 230));
-    } else if (m_s.border) {
-        c.StrokeRoundRect(0, 0, W, H, r, Premul(RGB(255, 255, 255), m_mouseInside ? 64 : 36));
+    } else {
+        if (m_s.border) c.StrokeRoundRect(0, 0, W, H, r, Premul(RGB(255, 255, 255), m_mouseInside ? 64 : 36));
+        const float g = m_glow.value;
+        if (g > 0.004f) {   // hover glow: the edge in the glow color, fading inwards
+            const COLORREF gc = GlowRgb();
+            const int band = std::max(2, (int)Px(7, m_dpi));
+            for (int i = 1; i < band && 2 * i < std::min(W, H); ++i) {
+                const float k = (float)(band - i) / band;
+                c.StrokeRoundRect(i, i, W - i, H - i, std::max(0.f, r - i), Premul(gc, (int)std::lround(g * 120.f * k * k)));
+            }
+            c.StrokeRoundRect(0, 0, W, H, r, Premul(gc, (int)std::lround(g * 235.f)));
+        }
     }
 
     if (titleShown) {
@@ -2123,9 +2486,10 @@ void Frame::Render() {
     POINT dst{m_wr.left, m_wr.top};
     SIZE sz{W, H};
     POINT src{0, 0};
-    // See-through while it is dragged over a frame that would take it as a tab.
-    BLENDFUNCTION bf{AC_SRC_OVER, 0, (BYTE)(m_mergeTargetId ? 150 : 255), AC_SRC_ALPHA};
+    // Fading (Effects), and see-through while it is dragged over a frame that would take it as a tab.
+    BLENDFUNCTION bf{AC_SRC_OVER, 0, (BYTE)EffectiveAlpha(), AC_SRC_ALPHA};
     UpdateLayeredWindow(m_hwnd, nullptr, &dst, &sz, c.DC(), &src, 0, &bf, ULW_ALPHA);
+    UpdateBlur();
 }
 
 void Frame::RenderTitle(Canvas& c) {
@@ -2143,6 +2507,8 @@ void Frame::RenderTitle(Canvas& c) {
         if (m_hot.kind == HitKind::BtnBack) c.FillRoundRect(b.left, b.top, b.right, b.bottom, br, Premul(ink, m_mode == Mode::Button ? 70 : 42));
         DrawGlyph(c, Glyph::Back, b, fg);
     }
+    const bool noteButton = NoteButtonShown();
+    if (noteButton) RenderNoteButton(c, fg, ink);
     const bool buttons = m_mouseInside || m_menuOpen;
     if (buttons) {
         const RECT bc = ButtonRect(HitKind::BtnCollapse), bm = ButtonRect(HitKind::BtnMenu), bx = ButtonRect(HitKind::BtnClose);
@@ -2164,7 +2530,7 @@ void Frame::RenderTitle(Canvas& c) {
     }
 
     // Title: folder icon + text, kept clear of the buttons; aligned left / center / right.
-    const int left = canBack ? ButtonRect(HitKind::BtnBack).right + P(4) : P(10);
+    const int left = noteButton ? ButtonRect(HitKind::BtnNote).right + P(4) : canBack ? ButtonRect(HitKind::BtnBack).right + P(4) : P(10);
     const int right = buttons ? ButtonRect(HitKind::BtnPanel).left - P(4) : W - P(10);
     const bool centered = m_s.titleAlign == TitleAlign::Center;
     const int margin = std::max(left, W - right);
@@ -2393,7 +2759,17 @@ void Frame::RenderItem(Canvas& c, Item& it, int index, int x, int y) {
     if (it.iconState == Item::IconNone) RequestIcon(it);
     // While a new size loads after zooming, keep showing the previous image if it fits.
     if (it.icon && it.icon->w <= icon && it.icon->h <= icon) {
-        c.DrawImage(*it.icon, ix + (icon - it.icon->w) / 2, iy + (icon - it.icon->h) / 2, (it.attrs & SFGAO_GHOSTED) ? 120 : 255);
+        const Image* img = it.icon.get();
+        if (m_s.tint) {   // icon tint (Effects): made once per icon and tint
+            const uint32_t key = ((uint32_t)m_s.tintColor & 0xFFFFFFu) | ((uint32_t)Clamp(m_s.tintStrength, 0, 100) << 24);
+            if (!it.tinted || it.tintSrc != it.icon || it.tintKey != key) {
+                it.tinted = std::make_shared<const Image>(TintImage(*it.icon, m_s.tintColor, m_s.tintStrength));
+                it.tintSrc = it.icon;
+                it.tintKey = key;
+            }
+            img = it.tinted.get();
+        }
+        c.DrawImage(*img, ix + (icon - img->w) / 2, iy + (icon - img->h) / 2, (it.attrs & SFGAO_GHOSTED) ? 120 : 255);
     } else if (it.iconState == Item::IconFailed) {
         c.StrokeRoundRect(ix + icon / 6, iy + icon / 6, ix + icon - icon / 6, iy + icon - icon / 6, (float)P(3), TextColor(90));
     }
@@ -2521,7 +2897,7 @@ void Frame::RenderContent(Canvas& c) {
     }
 
     RECT track, thumb;
-    if ((m_mouseInside || m_mode == Mode::ScrollDrag) && ScrollbarRects(track, thumb)) {
+    if (!m_rolling && (m_mouseInside || m_mode == Mode::ScrollDrag) && ScrollbarRects(track, thumb)) {
         const bool hotBar = m_hot.kind == HitKind::ScrollThumb || m_hot.kind == HitKind::ScrollTrack || m_mode == Mode::ScrollDrag;
         if (hotBar) c.FillRoundRect(track.left, track.top, track.right, track.bottom, RcW(track) / 2.f, Premul(ink, 26));
         c.FillRoundRect(thumb.left, thumb.top, thumb.right, thumb.bottom, RcW(thumb) / 2.f, Premul(ink, hotBar ? 170 : 120));
@@ -2609,6 +2985,7 @@ Frame::Hit Frame::HitTest(POINT pt) const {
     if (pt.y < m_m.titleH) {
         auto in = [&](HitKind k) { const RECT r = ButtonRect(k); return PtInRect(&r, pt) != FALSE; };
         if (!m_history.empty() && in(HitKind::BtnBack)) { h.kind = HitKind::BtnBack; return h; }
+        if (NoteButtonShown() && in(HitKind::BtnNote)) { h.kind = HitKind::BtnNote; return h; }
         if (m_mouseInside || m_menuOpen) {
             if (in(HitKind::BtnClose)) { h.kind = HitKind::BtnClose; return h; }
             if (in(HitKind::BtnCollapse)) { h.kind = HitKind::BtnCollapse; return h; }
@@ -2668,6 +3045,11 @@ void Frame::UpdateHot(const Hit& h) {
     if (h.kind == HitKind::Item) SetTimer(m_hwnd, TmrTip, 650, nullptr);
     else if (h.kind == HitKind::Title || h.kind == HitKind::Tab) SetTimer(m_hwnd, TmrTip, 900, nullptr);
     else if (h.kind == HitKind::BtnPanel || h.kind == HitKind::Note) SetTimer(m_hwnd, TmrTip, 700, nullptr);
+    else if (h.kind == HitKind::BtnNote) {   // pointed at: the note shows in its card (or what the button does)
+        if (!m_s.note.empty() && App::Get().Global().noteHover) SetTimer(m_hwnd, TmrNoteHover, 250, nullptr);
+        else SetTimer(m_hwnd, TmrTip, 600, nullptr);
+    }
+    if (h.kind != HitKind::BtnNote) KillTimer(m_hwnd, TmrNoteHover);
     Invalidate();
 }
 
@@ -2703,6 +3085,8 @@ void Frame::OnMouseMove(POINT pt) {
         KillTimer(m_hwnd, TmrPeekClose);
         if (m_s.collapsed && !m_peek && App::Get().Global().hoverExpand) SetTimer(m_hwnd, TmrPeekOpen, 350, nullptr);
         m_titleMaskW = -1;   // title area changes when the buttons appear
+        UpdateGlow();
+        UpdateIdle();
         Invalidate();
     }
     POINT sp = pt;
@@ -2714,6 +3098,7 @@ void Frame::OnMouseMove(POINT pt) {
     case Mode::PendingMove:
         if (!beyondDrag) break;
         m_mode = Mode::Moving;
+        notecard::Hide(m_s.id, false);   // (its note card does not travel along)
         [[fallthrough]];
     case Mode::Moving: {
         UpdateMergeTarget(sp);   // dropped onto another frame, it becomes a tab there
@@ -2791,6 +3176,7 @@ void Frame::OnMouseMove(POINT pt) {
 }
 
 void Frame::OnLButtonDown(POINT pt, WPARAM keys) {
+    m_noteWasOpen = notecard::Editing(m_s.id);   // (taking the focus closes the card: a click on its button only closes it)
     ActivateWindow();
     App::Get().RaiseAmongFrames(m_hwnd);
     HideTip();
@@ -2840,6 +3226,7 @@ void Frame::OnLButtonDown(POINT pt, WPARAM keys) {
     case HitKind::BtnMenu:
     case HitKind::BtnPanel:
     case HitKind::Note:
+    case HitKind::BtnNote:
     case HitKind::BtnClose:
     case HitKind::Action:
     case HitKind::Header:
@@ -3253,10 +3640,22 @@ void Frame::OnTimer(UINT_PTR id) {
         } else if (m_hot.kind == HitKind::Title && !m_curPath.empty()) {
             ShowTip(TipText());
         } else if (m_hot.kind == HitKind::BtnPanel) {
-            ShowTip(L"Frame settings: title, folders, note");
+            ShowTip(L"This frame: its folders, layout and sort - and its settings");
         } else if (m_hot.kind == HitKind::Note) {
             ShowTip(m_s.note + L"\n\nClick to edit the note");
+        } else if (m_hot.kind == HitKind::BtnNote) {
+            ShowTip(m_s.note.empty() ? std::wstring(L"Add a note to this frame") : m_s.note + L"\n\nClick to edit the note");
         }
+        break;
+    case TmrNoteHover:
+        KillTimer(m_hwnd, TmrNoteHover);
+        if (m_hot.kind == HitKind::BtnNote && !m_s.note.empty() && m_mode == Mode::None) ShowNote(false);
+        break;
+    case TmrAnim:
+        OnAnimTick();
+        break;
+    case TmrIdle:
+        UpdateIdle();
         break;
     case TmrPrune:
         KillTimer(m_hwnd, TmrPrune);
@@ -3319,7 +3718,11 @@ void Frame::HandleButton(const Hit& h) {
         SettingsWindow::ShowPanel(m_s.id, p);
         break;
     }
-    case HitKind::Note: BeginNoteEdit(); break;
+    case HitKind::Note: ShowNote(true); break;
+    case HitKind::BtnNote:
+        if (m_noteWasOpen) notecard::Hide(m_s.id);   // (it was open for writing: the click closes it)
+        else ShowNote(true);
+        break;
     case HitKind::Action:
         if (h.index >= 0 && h.index < (int)m_actions.size()) DoAction(m_actions[h.index].id);
         break;
@@ -3714,7 +4117,7 @@ void Frame::HandleMenuCommand(UINT cmd, IContextMenu* cm, POINT pt, bool itemMen
         return;
     }
     if (cmd == IdFrameNote) {
-        BeginNoteEdit();
+        ShowNote(true);
         return;
     }
     if (cmd == IdAlsoFolder) {   // several folders in this frame
@@ -3762,7 +4165,7 @@ void Frame::HandleMenuCommand(UINT cmd, IContextMenu* cm, POINT pt, bool itemMen
     case IdBack: GoBack(); break;
     case IdOpenExplorer: OpenInExplorer(); break;
     case IdColorCustom: PickCustomColor(); break;
-    case IdBlur: m_s.blur = !m_s.blur; SetBlurBehind(m_hwnd, m_s.blur); OnAppearanceChanged(); break;
+    case IdBlur: m_s.blur = !m_s.blur; UpdateBlur(); OnAppearanceChanged(); break;
     case IdThumbnails: m_s.thumbnails = !m_s.thumbnails; ResetIcons(); app.SaveSoon(); break;
     case IdShowHidden: m_s.showHidden = !m_s.showHidden; Refresh(); app.SaveSoon(); break;
     case IdCollapse: ToggleCollapse(); break;
@@ -3925,46 +4328,38 @@ void Frame::BeginRename(int index, bool note) {
     SendMessageW(m_renameEdit, EM_SETSEL, 0, selEnd);
 }
 
-void Frame::BeginNoteEdit() {
-    if (!m_hwnd || IsCollapsedNow() || m_state == State::NeedsFolder) return;
-    EndRename(false);
+void Frame::ShowNote(bool edit) {
+    if (!m_hwnd || m_state == State::NeedsFolder || !IsShown()) return;
     HideTip();
-    const auto P = [this](int v) { return Px(v, m_dpi); };
-    const int W = RcW(m_wr);
-    const int h = std::max(m_noteH, kNoteMaxLines * m_m.lineH + P(12));
-    RECT er{P(6), m_m.titleH + P(2), std::max((int)P(126), W - P(6)), m_m.titleH + P(2) + h};
-    MapWindowPoints(m_hwnd, nullptr, reinterpret_cast<POINT*>(&er), 2);
-    LOGFONTW lf{};
-    if (!m_fontLabel || !GetObjectW(m_fontLabel, sizeof(lf), &lf)) {
-        lf.lfHeight = -MulDiv(9, (int)m_dpi, 72);
-        wcscpy_s(lf.lfFaceName, L"Segoe UI");
-    }
-    lf.lfQuality = DEFAULT_QUALITY;
-    m_renameFont = CreateFontIndirectW(&lf);
-    std::wstring text;   // (the edit wants CR LF line breaks)
-    for (wchar_t ch : m_s.note) {
-        if (ch == L'\n') text += L'\r';
-        text += ch;
-    }
-    m_renameOriginal = m_s.note;
-    m_renameEdit = CreateWindowExW(WS_EX_TOOLWINDOW, L"EDIT", text.c_str(),
-                                   WS_POPUP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL, er.left, er.top,
-                                   RcW(er), RcH(er), m_hwnd, nullptr, App::Get().Inst(), nullptr);
-    if (!m_renameEdit) {
-        if (m_renameFont) { DeleteObject(m_renameFont); m_renameFont = nullptr; }
-        return;
-    }
-    SendMessageW(m_renameEdit, WM_SETFONT, reinterpret_cast<WPARAM>(m_renameFont), FALSE);
-    m_renameUid = 0;
-    m_renameTitle = false;
-    m_renameNote = false;
-    m_renameFrameNote = true;
-    ++m_renameSession;
-    SetWindowSubclass(m_renameEdit, &Frame::RenameEditProc, 1, reinterpret_cast<DWORD_PTR>(this));
-    ShowWindow(m_renameEdit, SW_SHOW);
-    SetForegroundWindow(m_renameEdit);
-    SetFocus(m_renameEdit);
-    SendMessageW(m_renameEdit, EM_SETSEL, (WPARAM)text.size(), (LPARAM)text.size());
+    KillTimer(m_hwnd, TmrNoteHover);
+    notecard::Show(this, edit);
+    Invalidate();
+}
+
+void Frame::SetNoteText(const std::wstring& text) {
+    if (text == m_s.note) return;
+    m_s.note = text;
+    App::Get().SaveSoon();
+    Layout();   // (pinned: the strip under the title bar)
+    Invalidate();
+    SettingsWindow::OnFramesChanged();
+}
+
+void Frame::SetNoteLook(int color, bool pinned) {
+    color = Clamp(color, 0, kNoteColorCount - 1);
+    if (color == m_s.noteColor && pinned == m_s.notePinned) return;
+    m_s.noteColor = color;
+    m_s.notePinned = pinned;
+    App::Get().SaveSoon();
+    Layout();
+    Invalidate();
+    SettingsWindow::OnFramesChanged();
+}
+
+RECT Frame::NoteButtonScreenRect() const {
+    RECT r = m_m.titleH > 0 ? ButtonRect(HitKind::BtnNote) : RECT{Px(6, m_dpi), 0, Px(26, m_dpi), Px(20, m_dpi)};
+    OffsetRect(&r, m_wr.left, m_wr.top);
+    return r;
 }
 
 LRESULT CALLBACK Frame::RenameEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
@@ -3973,14 +4368,12 @@ LRESULT CALLBACK Frame::RenameEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     case WM_GETDLGCODE:
         return DefSubclassProc(hwnd, msg, wp, lp) | DLGC_WANTALLKEYS;
     case WM_KEYDOWN:
-        if (wp == VK_RETURN && self->m_renameFrameNote && GetKeyState(VK_CONTROL) >= 0) break;   // a new line (Ctrl+Enter saves)
         if (wp == VK_RETURN || wp == VK_ESCAPE) {
             if (self->m_hwnd) PostMessageW(self->m_hwnd, WM_DF_RENAMEDONE, wp == VK_RETURN ? 1 : 0, self->m_renameSession);
             return 0;
         }
         break;
     case WM_CHAR:
-        if (self->m_renameFrameNote && (wp == VK_RETURN || wp == L'\n') && GetKeyState(VK_CONTROL) >= 0) break;
         if (wp == VK_RETURN || wp == VK_ESCAPE || wp == L'\n') return 0;   // no beep
         break;
     case WM_KILLFOCUS:
@@ -4067,26 +4460,6 @@ void Frame::EndRename(bool commit) {
     if (hadFocus && m_hwnd) SetFocus(m_hwnd);
     const uint32_t uid = m_renameUid;
     m_renameUid = 0;
-    if (m_renameFrameNote) {   // the frame's own note (several lines; "" removes it)
-        m_renameFrameNote = false;
-        if (commit && m_hwnd) {
-            std::wstring note;
-            for (wchar_t ch : text)
-                if (ch != L'\r') note += ch;
-            while (!note.empty() && iswspace(note.back())) note.pop_back();
-            if (note != m_s.note) {
-                m_s.note = note;
-                if (!note.empty()) m_s.showNote = true;   // (written: shown)
-                App::Get().SaveSoon();
-                SettingsWindow::OnFramesChanged();
-            }
-        }
-        if (m_hwnd) {
-            Layout();
-            Invalidate();
-        }
-        return;
-    }
     if (m_renameNote) {    // an item's note ("" removes it)
         m_renameNote = false;
         if (commit && m_hwnd && text != m_renameOriginal) App::Get().SetLabelNote(m_notePath, text);
@@ -4301,6 +4674,8 @@ void Frame::OnDragEnterFrame() {
     m_dragOver = true;
     KillTimer(m_hwnd, TmrPeekClose);
     if (m_s.collapsed && !m_peek) SetPeek(true);
+    UpdateGlow();
+    UpdateIdle();
     Invalidate();
 }
 
@@ -4310,6 +4685,8 @@ void Frame::OnDragLeaveFrame() {
     m_dropTabId = 0;
     m_insertMark = -1;
     if (m_peek && m_hwnd) SetTimer(m_hwnd, TmrPeekClose, 600, nullptr);
+    UpdateGlow();
+    UpdateIdle();
     Invalidate();
 }
 
@@ -4340,6 +4717,7 @@ LRESULT Frame::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ACTIVATE:
         m_active = LOWORD(wp) != WA_INACTIVE;
         if (!m_active && m_mode != Mode::None && GetCapture() != m_hwnd) CancelMode();
+        UpdateIdle();
         // Left for another window (an item was opened, a click elsewhere): a typed filter ends - the frame never
         // stays half empty on the desktop. (Its own rename box does not count.)
         if (!m_active && TypeFilterActive() && !(m_renameEdit && reinterpret_cast<HWND>(lp) == m_renameEdit)) SetTypeFilter(std::wstring());
@@ -4376,9 +4754,12 @@ LRESULT Frame::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         m_mouseInside = false;
         m_titleMaskW = -1;
         KillTimer(m_hwnd, TmrPeekOpen);
+        KillTimer(m_hwnd, TmrNoteHover);
         HideTip();
         if (m_mode == Mode::None) m_hot = Hit{};
         if (m_peek) SetTimer(m_hwnd, TmrPeekClose, 450, nullptr);
+        UpdateGlow();
+        UpdateIdle();
         Invalidate();
         return 0;
     case WM_LBUTTONDOWN:
