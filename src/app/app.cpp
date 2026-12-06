@@ -11,6 +11,7 @@
 #include "fileops.h"
 #include "explorer_addin.h"
 #include "foldersize.h"
+#include "folderwatch.h"
 #include "move_menu.h"
 #include "movemenu.h"
 #include "note_card.h"
@@ -239,6 +240,7 @@ void App::Shutdown() {
     m_stopping = true;   // ends the icon watcher (worker thread)
     update::Updater::Get().Shutdown();   // stops a running check or download
     foldersize::Stop();                  // (folder sizes being worked out)
+    folderwatch::Stop();                 // (the frames' folders being watched)
     SettingsWindow::Close();
     if (m_ctrl)
         for (int i = 0; i < HotkeyCount; ++i) UnregisterHotKey(m_ctrl, kHotkeyBase + i);
@@ -2215,6 +2217,13 @@ void App::RegisterDesktopNotify() {
         m_desktopNotify = SHChangeNotifyRegister(m_ctrl, SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery,
                                                  SHCNE_CREATE | SHCNE_MKDIR | SHCNE_RENAMEITEM | SHCNE_RENAMEFOLDER,
                                                  WM_DF_DESKTOPNOTIFY, n, e);
+    if (m_desktopNotify || !n) {
+        m_desktopNotifyRefused = 0;
+    } else {   // (tried again by TmrZCheck - soon, then less often: folderwatch::RetryWait)
+        const DWORD wait = folderwatch::RetryWait(++m_desktopNotifyRefused);
+        m_desktopNotifyNext = GetTickCount64() + wait;
+        Log(L"desktop: Windows refused its change notifications - tried again in %lu s", wait / 1000);
+    }
 }
 
 // =============================================================================================
@@ -3237,6 +3246,7 @@ LRESULT App::OnCtrlMessage(UINT msg, WPARAM wp, LPARAM lp) {
         RefreshDesktopWindows();
         EnsureZOrder();
         RegisterDesktopNotify();
+        for (auto& f : m_frames) f->OnExplorerRestarted();   // (their change notifications went with the old Explorer)
         SetTimer(m_ctrl, TmrSync, 3000, nullptr);   // give the new desktop time to lay out its icons
         return 0;
     }
@@ -3344,6 +3354,8 @@ LRESULT App::OnCtrlMessage(UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == TmrSave) { KillTimer(m_ctrl, TmrSave); SaveNow(); }
         else if (wp == TmrZCheck) {
             EnsureZOrder();
+            // (Windows did not take the registration: again, when its wait is over)
+            if (!m_desktopNotify && GetTickCount64() >= m_desktopNotifyNext) RegisterDesktopNotify();
             // Safety net for icon moves nobody announced: re-check every 30 s while frames hold icons (not needed while
             // the Explorer add-in hides them).
             if (++m_zTicks % 15 == 0 && !ManagedSnapshot()->empty() && !explorer_addin::Attached()) RequestIconSync(0);

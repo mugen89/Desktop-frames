@@ -5,6 +5,14 @@
 
 Effort is a rough guess: **S** = an evening, **M** = a round, **L** = several rounds.
 
+## Done in round 14 (fixes from testing 1.10.0)
+
+- **Frames always follow their folders**: files deleted or moved out of a frame's folder leave the frame even when
+  Windows' change notifications fail (refused, or silent) – the folders are checked every two seconds as well, and
+  the frame registers for notifications again by itself. Renamed by another program, an item keeps its place.
+- **Click to rename**, as in Explorer: click the selected item's name again (not a double-click) and its name can
+  be typed (*Settings → Behavior*, on by default).
+
 ## Done in round 13
 
 - **Tab looks** (*Settings → Tabs*): rounded, square (hard edges) or flat tabs; one width or each as wide as its

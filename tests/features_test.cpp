@@ -15,6 +15,8 @@
 //                   add-in stays loaded, idle, in Explorer until it restarts.
 //   explorer        only: measures what the calls DeskFrames makes into Explorer cost Explorer's memory
 //                   (read-only: reads the desktop icons' positions many times)
+//   changes         only: files deleted or moved out of a frame's folder (also with its change notifications
+//                   lost) and slow clicks that rename - test folders, nothing on the desktop
 // Mouse input is sent as window messages; the real mouse pointer never moves.
 #include "app.h"
 #include "frame.h"
@@ -30,6 +32,7 @@
 #include "explorer_addin.h"
 #include "addin_protocol.h"
 #include "foldersize.h"
+#include "folderwatch.h"
 #include "move_menu.h"
 #include "movemenu.h"
 #include "note_card.h"
@@ -209,6 +212,44 @@ public:
         for (HBITMAP b : bitmaps) DeleteObject(b);
         return s;
     }
+    // round 14: the frame's change notifications lost (Explorer dropped the registration; the frame does not know)
+    static ULONG LoseNotify(Frame* f) {
+        if (f->m_notifyId) SHChangeNotifyDeregister(f->m_notifyId);
+        return f->m_notifyId;
+    }
+    static ULONG NotifyId(Frame* f) { return f->m_notifyId; }
+    static ULONG NotifyCount(Frame* f) { return f->m_notifyCount; }
+    static ULONGLONG NotifyAt(Frame* f) { return f->m_notifyAt; }
+    static bool RetryPending(Frame* f) { return f->m_notifyRetries > 0; }   // (refused: its retry timer runs)
+    // round 14: clicks on an item's name or icon
+    static POINT LabelPoint(Frame* f, int i) {
+        const RECT r = f->LabelRect(i);
+        return POINT{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+    }
+    static POINT IconPoint(Frame* f, int i) {
+        const RECT vr = f->ViewRect();
+        const RECT& rc = f->m_items[i]->rc;
+        const int x = vr.left + rc.left, y = vr.top + rc.top - f->m_scroll, icon = f->m_m.icon;
+        if (!f->m_m.horizontal) return POINT{x + RcW(rc) / 2, y + f->m_m.iconTop + icon / 2};
+        return POINT{x + Px(6, f->m_dpi) + icon / 2, y + RcH(rc) / 2};
+    }
+    static void Click(Frame* f, POINT pt, WPARAM keys = 0) {
+        SendMessageW(f->Hwnd(), WM_LBUTTONDOWN, MK_LBUTTON | keys, MAKELPARAM(pt.x, pt.y));
+        SendMessageW(f->Hwnd(), WM_LBUTTONUP, keys, MAKELPARAM(pt.x, pt.y));
+    }
+    static void SetInUse(Frame* f, bool on) { SendMessageW(f->Hwnd(), WM_ACTIVATE, on ? WA_ACTIVE : WA_INACTIVE, 0); }
+    static bool RenamingItem(Frame* f) { return f->m_renameEdit && !f->m_renameTitle && !f->m_renameNote; }
+    static std::wstring RenameText(Frame* f) {
+        if (!RenamingItem(f)) return std::wstring();
+        wchar_t buf[260] = {};
+        GetWindowTextW(f->m_renameEdit, buf, ARRAYSIZE(buf));
+        return buf;
+    }
+    static void SetRenameText(Frame* f, const std::wstring& t) {
+        if (f->m_renameEdit) SetWindowTextW(f->m_renameEdit, t.c_str());
+    }
+    static void EndRename(Frame* f, bool commit) { f->EndRename(commit); }
+    static int SelectedCount(Frame* f) { return f->SelectionCount(); }
     static void NoteEdit(Frame* f, int i, const std::wstring& text, bool commit) {
         f->BeginRename(i, true);
         if (f->m_renameEdit) SetWindowTextW(f->m_renameEdit, text.c_str());
@@ -1980,6 +2021,324 @@ static void TestTyping(const std::wstring& data) {
     Pump(300);
 }
 
+// ---- files that leave a frame's folder (round 14) ----------------------------------------------------------
+static HRESULT ShellDelete(const std::wstring& path) {   // as Explorer deletes - for good, never to the Recycle Bin
+    ComPtr<IFileOperation> op;
+    ComPtr<IShellItem> item;
+    HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op));
+    if (SUCCEEDED(hr)) hr = op->SetOperationFlags(FOF_NO_UI);
+    if (SUCCEEDED(hr)) hr = SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item));
+    if (SUCCEEDED(hr)) hr = op->DeleteItem(item.Get(), nullptr);
+    if (SUCCEEDED(hr)) hr = op->PerformOperations();
+    return hr;
+}
+
+static HRESULT ShellMove(const std::wstring& path, const std::wstring& toFolder) {   // as Explorer moves
+    std::vector<fileops::MoveResult> r;
+    return fileops::Move({path}, toFolder, nullptr, fileops::MoveSilent, r);
+}
+
+// How long until `name` is no longer shown in the frame (ms); -1 = still there after `ms`.
+// Test files only: a folder inside the work folder, emptied (it stays).
+static void EmptyTestFolder(const std::wstring& dir) {
+    if (dir.size() <= g_work.size() + 1 || _wcsnicmp(dir.c_str(), g_work.c_str(), g_work.size()) != 0 || dir[g_work.size()] != L'\\') return;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        const std::wstring n = fd.cFileName;
+        if (n == L"." || n == L"..") continue;
+        const std::wstring p = dir + L"\\" + n;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            EmptyTestFolder(p);
+            RemoveDirectoryW(p.c_str());
+        } else {
+            SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+            DeleteFileW(p.c_str());
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+// Whether Windows' change notifications work right now, for a window of the test's own: -1 registration refused,
+// 0 nothing reported, 1 a change in `dir` (made through the shell) was reported. (On a bad day Explorer refuses or
+// drops registrations - nothing DeskFrames does.)
+static int WindowsNotifiesNow(const std::wstring& dir) {
+    static constexpr UINT kMsg = WM_APP + 77;
+    static int got = 0;
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = [](HWND h, UINT m, WPARAM wp, LPARAM lp) -> LRESULT {
+        if (m != kMsg) return DefWindowProcW(h, m, wp, lp);
+        PIDLIST_ABSOLUTE* pidls = nullptr;
+        LONG ev = 0;
+        if (HANDLE lock = SHChangeNotification_Lock(reinterpret_cast<HANDLE>(wp), static_cast<DWORD>(lp), &pidls, &ev))
+            SHChangeNotification_Unlock(lock);
+        ++got;
+        return 0;
+    };
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"DFTest.NotifyProbe";
+    RegisterClassW(&wc);   // (the second time it is there already)
+    HWND w = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr);
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    SHParseDisplayName(dir.c_str(), nullptr, &pidl, 0, nullptr);
+    SHChangeNotifyEntry e{pidl, FALSE};
+    const ULONG id = w && pidl ? SHChangeNotifyRegister(w, SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery, SHCNE_ALLEVENTS,
+                                                       kMsg, 1, &e)
+                               : 0;
+    int result = -1;
+    if (id) {
+        got = 0;
+        const std::wstring p = dir + L"\\notify probe.txt";
+        WriteText(p, "x");
+        ShellDelete(p);
+        result = PumpUntil([] { return got > 0; }, 3000) ? 1 : 0;
+        SHChangeNotifyDeregister(id);
+    }
+    if (pidl) CoTaskMemFree(pidl);
+    if (w) DestroyWindow(w);
+    return result;
+}
+
+static long long GoneAfter(Frame* f, const std::wstring& name, DWORD ms) {
+    const ULONGLONG t0 = GetTickCount64();
+    return PumpUntil([&] { return FrameTest::IndexOfKey(f, name) < 0; }, ms) ? (long long)(GetTickCount64() - t0) : -1;
+}
+
+static long long ShownAfter(Frame* f, const std::wstring& name, DWORD ms) {
+    const ULONGLONG t0 = GetTickCount64();
+    return PumpUntil([&] { return FrameTest::IndexOfKey(f, name) >= 0; }, ms) ? (long long)(GetTickCount64() - t0) : -1;
+}
+
+// One frame through the ways a file leaves its folder (or comes in): by another program, through the shell (as
+// Explorer does it), into a folder of its own; then the same with the frame's change notifications lost.
+static void FolderChangesIn(Frame* f, const std::wstring& dir, const wchar_t* what) {
+    const std::wstring sub = dir + L"\\Sub", out = g_work + L"\\ChangesOut " + what;
+    SHCreateDirectoryExW(nullptr, out.c_str(), nullptr);
+    Check(folderwatch::WatchedCount(f->Id()) == 1, L"%s: its folder is watched (%zu)", what, folderwatch::WatchedCount(f->Id()));
+    const long long del = (DeleteFileW((dir + L"\\a.txt").c_str()), GoneAfter(f, L"a.txt", 6000));
+    Check(del >= 0, L"%s: a file another program deletes leaves the frame (%lld ms)", what, del);
+    const long long mov = (MoveFileW((dir + L"\\b.txt").c_str(), (sub + L"\\b.txt").c_str()), GoneAfter(f, L"b.txt", 6000));
+    Check(mov >= 0, L"%s: a file another program moves into its subfolder leaves it (%lld ms)", what, mov);
+    const HRESULT hd = ShellDelete(dir + L"\\c.txt");
+    const long long sdel = GoneAfter(f, L"c.txt", 6000);
+    Check(SUCCEEDED(hd) && sdel >= 0, L"%s: deleted through the shell, as in Explorer (%lld ms, 0x%08lx)", what, sdel, (unsigned long)hd);
+    const HRESULT hm = ShellMove(dir + L"\\d.txt", sub);
+    const long long smov = GoneAfter(f, L"d.txt", 6000);
+    Check(SUCCEEDED(hm) && smov >= 0, L"%s: moved into its subfolder through the shell (%lld ms, 0x%08lx)", what, smov, (unsigned long)hm);
+    const HRESULT ho = ShellMove(dir + L"\\e.txt", out);
+    const long long sout = GoneAfter(f, L"e.txt", 6000);
+    Check(SUCCEEDED(ho) && sout >= 0, L"%s: moved to another folder through the shell (%lld ms, 0x%08lx)", what, sout, (unsigned long)ho);
+
+    // Windows' change notifications go through Explorer, which sometimes drops a registration (seen on this PC: a
+    // registration that failed, one that never reported anything). The frame must still notice.
+    // (A registration Windows refused is retried - this part needs one to lose. On a bad day Windows refuses them for
+    // a minute or more: then the frame has none anyway - the same case.)
+    const bool hadOne = PumpUntil([&] { return FrameTest::NotifyId(f) != 0; }, 90000);
+    if (!hadOne) wprintf(L"       (%s: Windows refused its change notifications for 90 s)\n", what);
+    const ULONG lost = hadOne ? FrameTest::LoseNotify(f) : 0;
+    const long long ldel = (DeleteFileW((dir + L"\\f.txt").c_str()), GoneAfter(f, L"f.txt", 8000));
+    const long long lmov = (MoveFileW((dir + L"\\g.txt").c_str(), (out + L"\\g.txt").c_str()), GoneAfter(f, L"g.txt", 8000));
+    WriteText(dir + L"\\h.txt", "x");
+    const long long lnew = ShownAfter(f, L"h.txt", 8000);
+    Check(ldel >= 0 && lmov >= 0 && lnew >= 0,
+          L"%s: without its change notifications, a delete, a move out and a new file still show (%lld, %lld, %lld ms)", what, ldel, lmov, lnew);
+    // Renamed by another program, not a word to Windows: in a frame's own order it keeps its place.
+    if (f->HasOwnFolder()) {
+        const std::wstring was = FrameTest::Shown(f);
+        MoveFileW(sub.c_str(), (dir + L"\\Sub renamed").c_str());
+        const bool kept = PumpUntil([&] { return FrameTest::Shown(f).rfind(L"Sub renamed |", 0) == 0; }, 8000);
+        Check(was.rfind(L"Sub |", 0) == 0 && kept, L"%s: a folder another program renames keeps its place (%s -> %s)", what, was.c_str(),
+              FrameTest::Shown(f).c_str());
+    }
+    // ... and the frame registers again (the change came, the notification did not): a change is reported again.
+    // (On a bad day Windows drops the new registration too, or refuses one: the frame then registers again at a later
+    // change it finds unreported, or retries - up to 3 rounds here, with a change every 2 s meanwhile.)
+    ULONG id = lost, before = 0;
+    bool renewed = false, notified = false;
+    long long after = -1;
+    int rounds = 0, more = 0;
+    for (;;) {
+        ULONGLONG next = GetTickCount64() + 2000;
+        renewed = PumpUntil([&] {
+            if (rounds && FrameTest::NotifyCount(f) > before) return notified = true;   // (it came late: it works)
+            if (GetTickCount64() >= next) {
+                WriteText(dir + L"\\more" + std::to_wstring(++more) + L".txt", "x");
+                next = GetTickCount64() + 2000;
+            }
+            return FrameTest::NotifyId(f) && FrameTest::NotifyId(f) != id;
+        }, 90000);
+        if (notified || !renewed || rounds == 3) break;
+        ++rounds;
+        id = FrameTest::NotifyId(f);
+        const std::wstring n = L"r" + std::to_wstring(rounds) + L".txt";
+        WriteText(dir + L"\\" + n, "x");
+        if (ShownAfter(f, n, 6000) < 0) break;
+        before = FrameTest::NotifyCount(f);
+        const HRESULT hr = ShellDelete(dir + L"\\" + n);   // (the shell reports its own changes: the surest notification)
+        after = SUCCEEDED(hr) ? GoneAfter(f, n, 6000) : -1;
+        if (after < 0) break;
+        if ((notified = PumpUntil([&] { return FrameTest::NotifyCount(f) > before; }, 2500))) break;
+    }
+    // Not seen: Windows' doing or the frame's? A window of the test's own asks Windows the same. (The change itself must
+    // have shown - that is the folder watch's part.)
+    const bool good = renewed && after >= 0 && notified;
+    const int windows = good || (after < 0 && rounds) ? 1 : WindowsNotifiesNow(dir);
+    if (!good && windows != 1)
+        wprintf(L"  skip %s: registered again (%lu -> %lu, round %d), no notification seen - Windows %s a window of the test's own too right "
+                L"now (the folder watch kept the frame up to date)\n",
+                what, lost, FrameTest::NotifyId(f), rounds, windows < 0 ? L"refuses" : L"reports nothing to");
+    else
+        Check(good, L"%s: registered again (%lu -> %lu), its notifications come again (%lld ms, round %d)", what, lost, FrameTest::NotifyId(f),
+              after, rounds);
+    // Explorer restarted (TaskbarCreated): registered again, listed again. (One Windows refuses: tried again later.)
+    const ULONG old = FrameTest::NotifyId(f);
+    const ULONGLONG t0 = GetTickCount64();
+    f->OnExplorerRestarted();
+    const ULONG now = FrameTest::NotifyId(f);
+    Check(FrameTest::NotifyAt(f) >= t0 && (now != old || !old) && (now || FrameTest::RetryPending(f)),
+          L"%s: a new Explorer: registered again (%lu -> %lu%s)", what, old, now, now ? L"" : L", refused: tried again soon");
+}
+
+static void TestFolderChanges(const std::wstring& data) {
+    wprintf(L"\n== files deleted or moved out of a frame's folder leave the frame ==\n");
+    const wchar_t* names[] = {L"a.txt", L"b.txt", L"c.txt", L"d.txt", L"e.txt", L"f.txt", L"g.txt"};
+    // A folder frame.
+    const std::wstring dir = data + L"\\Changes";
+    SHCreateDirectoryExW(nullptr, (dir + L"\\Sub").c_str(), nullptr);
+    for (const wchar_t* n : names) WriteText(dir + L"\\" + n, "x");
+    Frame* f = A().CreateFrame(RECT{260, 700, 660, 940}, dir);
+    const bool loaded = f && PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 8; }, 5000);
+    Check(loaded, L"a folder frame with 8 items");
+    if (loaded) FolderChangesIn(f, dir, L"folder frame");
+    if (f) A().RemoveFrame(f, false);
+    Pump(300);
+
+    // A desktop item frame with a folder of its own (test files, not the desktop).
+    const DesktopStore store = A().Global().desktopStore;
+    A().Global().desktopStore = DesktopStore::Folder;
+    Frame* o = A().CreateFrame(RECT{300, 650, 760, 930}, L"", FrameKind::DesktopItems);
+    A().Global().desktopStore = store;
+    if (!o || !o->HasOwnFolder()) { Check(false, L"a desktop item frame with a folder of its own"); return; }
+    if (o) FrameTest::EndTitleRename(o);
+    const std::wstring own = o->Settings().folder;
+    SHCreateDirectoryExW(nullptr, (own + L"\\Sub").c_str(), nullptr);
+    for (const wchar_t* n : names) WriteText(own + L"\\" + n, "x");
+    const bool ownLoaded = PumpUntil([&] { return FrameTest::Loaded(o) && FrameTest::ItemCount(o) == 8; }, 8000);
+    Check(ownLoaded, L"a desktop item frame with a folder of its own, 8 items (%zu)", FrameTest::ItemCount(o));
+    if (ownLoaded) FolderChangesIn(o, own, L"own folder");
+    // (its folder emptied and gone: the next desktop item frame's folder gets the same name)
+    EmptyTestFolder(own);
+    AppTest::RemoveNow(o->Id(), false);
+    const bool gone = PumpUntil([&] { return RemoveDirectoryW(own.c_str()) || !fileops::FolderExists(own); }, 5000);
+    if (!gone) wprintf(L"       (its folder %s could not be removed)\n", own.c_str());
+    Pump(300);
+}
+
+// As in Explorer: click an item, wait, click its name again - its name can be typed (once the double-click time has
+// passed without a double-click).
+static void TestClickRename(const std::wstring& data) {
+    wprintf(L"\n== a slow second click on the selected item's name renames it ==\n");
+    const std::wstring dir = data + L"\\ClickRename";
+    SHCreateDirectoryExW(nullptr, (dir + L"\\Folder").c_str(), nullptr);
+    for (const wchar_t* n : {L"alpha.txt", L"beta.txt"}) WriteText(dir + L"\\" + n, "x");
+    Frame* f = A().CreateFrame(RECT{260, 700, 660, 940}, dir);
+    const bool loaded = f && PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 3; }, 5000);
+    Check(loaded, L"a frame with a folder and 2 files");
+    if (!loaded) return;
+    Pump(300);   // (labels drawn: the names' places are known)
+    const DWORD wait = GetDoubleClickTime() + 400;
+    auto idx = [&](const wchar_t* key) { return FrameTest::IndexOfKey(f, key); };
+    auto cancel = [&] {
+        if (FrameTest::RenamingItem(f)) FrameTest::EndRename(f, false);
+        Pump(50);
+    };
+
+    // The first click into a frame only selects; the next slow click on the name renames - after a moment.
+    FrameTest::SetInUse(f, false);
+    FrameTest::Click(f, FrameTest::LabelPoint(f, idx(L"alpha.txt")));
+    Pump(wait);
+    const bool firstNot = !FrameTest::RenamingItem(f) && FrameTest::FocusKey(f) == L"alpha.txt";
+    FrameTest::SetInUse(f, true);   // (in use now - as when that click made it the active window)
+    FrameTest::Click(f, FrameTest::LabelPoint(f, idx(L"alpha.txt")));
+    const bool notAtOnce = !FrameTest::RenamingItem(f);
+    Pump(wait);
+    const std::wstring text = FrameTest::RenameText(f);
+    Check(firstNot && notAtOnce && text == L"alpha.txt",
+          L"first click selects (%d), the second on the name renames after the double-click time (%d, \"%s\")", firstNot, notAtOnce,
+          text.c_str());
+    cancel();
+
+    // Not: on the icon; a double-click (it opens); two items selected; a key pressed meanwhile; the option off.
+    FrameTest::SetInUse(f, true);
+    FrameTest::Click(f, FrameTest::IconPoint(f, idx(L"alpha.txt")));
+    Pump(wait);
+    const bool onIcon = FrameTest::RenamingItem(f);
+    cancel();
+    FrameTest::SetInUse(f, true);
+    const int folder = idx(L"Folder");
+    const POINT fp = FrameTest::LabelPoint(f, folder);
+    FrameTest::Click(f, fp);   // (selects it)
+    FrameTest::Click(f, fp);   // a slow click ...
+    SendMessageW(f->Hwnd(), WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(fp.x, fp.y));   // ... that turns into a double-click
+    SendMessageW(f->Hwnd(), WM_LBUTTONUP, 0, MAKELPARAM(fp.x, fp.y));
+    Pump(wait);
+    const bool dblRenamed = FrameTest::RenamingItem(f);
+    const size_t depth = FrameTest::Depth(f);
+    cancel();
+    if (depth) {
+        FrameTest::Back(f);
+        PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 3; }, 4000);
+        Pump(200);
+    }
+    FrameTest::SetInUse(f, true);
+    FrameTest::Click(f, FrameTest::LabelPoint(f, idx(L"alpha.txt")));
+    FrameTest::Click(f, FrameTest::LabelPoint(f, idx(L"beta.txt")), MK_CONTROL);
+    const int two = FrameTest::SelectedCount(f);
+    FrameTest::Click(f, FrameTest::LabelPoint(f, idx(L"beta.txt")));
+    Pump(wait);
+    const bool withTwo = FrameTest::RenamingItem(f);
+    cancel();
+    FrameTest::SetInUse(f, true);
+    FrameTest::Click(f, FrameTest::LabelPoint(f, idx(L"alpha.txt")));
+    FrameTest::Click(f, FrameTest::LabelPoint(f, idx(L"alpha.txt")));
+    FrameTest::Key(f, VK_DOWN);
+    Pump(wait);
+    const bool afterKey = FrameTest::RenamingItem(f);
+    cancel();
+    A().Global().clickToRename = false;
+    FrameTest::SetInUse(f, true);
+    FrameTest::Click(f, FrameTest::LabelPoint(f, idx(L"alpha.txt")));
+    FrameTest::Click(f, FrameTest::LabelPoint(f, idx(L"alpha.txt")));
+    Pump(wait);
+    const bool optionOff = FrameTest::RenamingItem(f);
+    cancel();
+    A().Global().clickToRename = true;
+    Check(!onIcon && !dblRenamed && depth == 1 && two == 2 && !withTwo && !afterKey && !optionOff,
+          L"not on the icon (%d), not a double-click - it opened the folder (%d, depth %zu), not with %d selected (%d), not after a key "
+          L"(%d), not with the option off (%d)",
+          onIcon, dblRenamed, depth, two, withTwo, afterKey, optionOff);
+
+    // A name typed there renames the file - also when another program saved a file there meanwhile (the frame lists
+    // its folder again only after the rename).
+    FrameTest::SetInUse(f, true);
+    FrameTest::Click(f, FrameTest::LabelPoint(f, idx(L"beta.txt")));
+    FrameTest::Click(f, FrameTest::LabelPoint(f, idx(L"beta.txt")));
+    Pump(wait);
+    const bool editing = FrameTest::RenamingItem(f);
+    WriteText(dir + L"\\delta.txt", "x");
+    Pump(folderwatch::kIntervalMs + 800);   // (Windows' notification and the folder watch have seen it)
+    const bool stillEditing = FrameTest::RenamingItem(f);
+    FrameTest::SetRenameText(f, L"gamma.txt");
+    FrameTest::EndRename(f, true);
+    const bool renamed = PumpUntil([&] { return FileExists(dir + L"\\gamma.txt") && idx(L"gamma.txt") >= 0 && idx(L"delta.txt") >= 0; }, 5000);
+    Check(editing && stillEditing && renamed && !FileExists(dir + L"\\beta.txt"),
+          L"a name typed there renames the file (beta.txt -> gamma.txt), also with a file saved there meanwhile (%d, %d, %d)", editing,
+          stillEditing, renamed);
+    A().RemoveFrame(f, false);
+    Pump(300);
+}
+
 // Desktop item frames that keep their files in a folder of their own - with stand-ins for desktop files (files in
 // a test folder): nothing on the real desktop changes.
 static void TestOwnFolders() {
@@ -2738,7 +3097,7 @@ static void TestAddin() {
 int wmain(int argc, wchar_t** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (argc < 2) {
-        wprintf(L"usage: features_test <empty work folder> [safe|desktop|windows|explorer]\n");
+        wprintf(L"usage: features_test <empty work folder> [safe|desktop|windows|addin|explorer|changes]\n");
         return 2;
     }
     g_work = argv[1];
@@ -2759,7 +3118,7 @@ int wmain(int argc, wchar_t** argv) {
     SetInstanceSuffix(L".TEST6");
     EnableLog(true);
     const std::wstring marker = Config::Directory() + L"\\running.marker";
-    WriteText(marker, "12345");   // as if an earlier run had crashed
+    if (phase != L"changes") WriteText(marker, "12345");   // as if an earlier run had crashed
 
     if (phase == L"explorer") {   // measurements only: no app, no frames
         if (FAILED(OleInitialize(nullptr))) return 1;
@@ -2782,6 +3141,14 @@ int wmain(int argc, wchar_t** argv) {
     App& app = App::Get();
     if (!app.Init(GetModuleHandleW(nullptr))) { wprintf(L"Init failed\n"); return 1; }
     Pump(800);
+    if (phase == L"changes") {   // only: files leaving a frame's folder, slow clicks
+        TestFolderChanges(data);
+        TestClickRename(data);
+        app.Shutdown();
+        OleUninitialize();
+        wprintf(L"\nRESULT: %d passed, %d failed\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
     TestCrashMarker(marker);
     TestQuickHide();
     TestPeek();
@@ -2792,6 +3159,8 @@ int wmain(int argc, wchar_t** argv) {
     TestSpecialFolders(data);
     TestOpenOnDoubleClick(data);
     TestTyping(data);
+    TestFolderChanges(data);
+    TestClickRename(data);
     TestFilters(data);
     TestLabels(data);
     TestUndoRemove(data);

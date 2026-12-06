@@ -27,7 +27,7 @@ enum CtlId : int {
     IdLabelLines, IdSort, IdSortDesc, IdFoldersFirst, IdShowHidden, IdThumbs, IdShowExt,
     IdTitleEdit = 1400, IdFolderEdit, IdBrowse, IdOpenExplorer, IdRemoveFrame, IdNewFrame, IdNewDesktopFrame, IdReturnAll,
     IdLock = 1500, IdSnap, IdHoverExpand, IdDrawToCreate, IdPushIcons, IdSaveIcons, IdRestoreIcons, IdAutostart,
-    IdOpenOnDblClick, IdDesktopStore, IdAddinStatus, IdTypeInFrames, IdDrawMenu,
+    IdOpenOnDblClick, IdDesktopStore, IdAddinStatus, IdTypeInFrames, IdDrawMenu, IdClickRename,
     IdOpenConfig = 1600, IdProjectPage, IdCheckUpdates, IdInstallUpdate, IdCancelUpdate, IdReleasePage, IdAutoUpdate,
     IdQuickHide = 1700, IdQuickHideIcons, IdQuickHideKey, IdPeekKey, IdRecoverIcons,
     IdRules = 1800, IdRuleGroup, IdSortNow,
@@ -1094,6 +1094,10 @@ void Impl::BuildBehavior() {
     fr.rows.push_back(MakeRow(RowKind::Control, L"Double-click an empty spot inside a frame to open its folder in Explorer",
                               L"Also in the frame menu: Open in Explorer",
                               {Add(ui::CreateToggle(panel, IdOpenOnDblClick, true), IdOpenOnDblClick)}));
+    fr.rows.push_back(MakeRow(RowKind::Control, L"Click the name of a selected item to rename it", L"As in Explorer: click, wait, click the name again",
+                              {Add(ui::CreateToggle(panel, IdClickRename, true), IdClickRename)}));
+    Hint(fr, L"A second, slow click on the name of the item that is already selected (not a double-click) lets you type a new name "
+             L"after a moment. Not with several items selected, or the first click into a frame. F2 renames too.");
     Row ty = MakeRow(RowKind::Control, L"Typing in a frame", L"Jump to a name, or show only the matching items",
                      {Add(ui::CreateSegmented(panel, IdTypeInFrames, {L"Jumps to the item", L"Filters the items"}, 0), IdTypeInFrames)});
     fr.rows.push_back(std::move(ty));
@@ -1701,6 +1705,7 @@ void Impl::LoadValues() {
         SetVal(IdSnap, g.snap ? 1 : 0);
         SetVal(IdHoverExpand, g.hoverExpand ? 1 : 0);
         SetVal(IdOpenOnDblClick, g.openOnDoubleClick ? 1 : 0);
+        SetVal(IdClickRename, g.clickToRename ? 1 : 0);
         SetVal(IdTypeInFrames, g.typeToFilter ? 1 : 0);
         SetVal(IdLabels, g.labels ? 1 : 0);
         SetVal(IdUndoRemove, g.undoRemove ? 1 : 0);
@@ -2664,6 +2669,7 @@ void Impl::OnCommand(int id, int code, HWND from) {
     case IdSnap: if (changed) { app.Global().snap = v != 0; app.SaveSoon(); } break;
     case IdHoverExpand: if (changed) { app.Global().hoverExpand = v != 0; app.SaveSoon(); } break;
     case IdOpenOnDblClick: if (changed) { app.Global().openOnDoubleClick = v != 0; app.SaveSoon(); } break;
+    case IdClickRename: if (changed) { app.Global().clickToRename = v != 0; app.SaveSoon(); } break;
     case IdTypeInFrames: if (changed) { app.Global().typeToFilter = v != 0; app.SaveSoon(); } break;
     case IdLabels: if (changed) app.SetLabelsShown(v != 0); break;
     case IdUndoRemove: if (changed) { app.Global().undoRemove = v != 0; app.SaveSoon(); } break;

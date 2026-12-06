@@ -15,10 +15,12 @@ rem    local (default) update check, download and verification against a test se
 rem          (reads build\DeskFramesSetup.exe and build\bin\DeskFrames.exe: run build.bat first).
 rem    online / all  also asks the real GitHub API. No setup is ever started.
 rem
-rem  build\test\features_test.exe <empty work folder> [safe|desktop|windows|addin|explorer]
+rem  build\test\features_test.exe <empty work folder> [safe|desktop|windows|addin|explorer|changes]
 rem    safe (default) quick-hide, Peek, shortcuts, sorting rules, saved layouts, frame places per monitor setup,
-rem          the crash marker, double-click to open a frame's folder, frames with folders of their own (test files)
+rem          the crash marker, double-click to open a frame's folder, frames with folders of their own (test files),
+rem          files leaving a frame's folder (also with its change notifications lost), click to rename
 rem          - in an isolated config (Peek darkens the screen for a moment; ExplorerAddin=0).
+rem    changes  only the last two (test folders; nothing on the desktop).
 rem    desktop  also hides the real desktop icons for a moment, sorts test files created on the real desktop, takes
 rem          test files and This PC into a frame's folder and back, converts a frame both ways (all put back at
 rem          the end) - back up the icon layout first.

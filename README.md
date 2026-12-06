@@ -95,8 +95,10 @@ Windows 10 or 11, 64-bit; no administrator rights needed.
   Desktop icon layout* can save and restore positions at any time.
 - **Collapse** – double-click the title bar (or use the chevron) to roll a frame up; collapsed frames
   peek open while you hover over them.
-- **Works like Explorer** – the full Explorer context menu, drag & drop in and out, rename (`F2`),
-  delete, cut/copy/paste, properties, info tips; frames refresh automatically when files change.
+- **Works like Explorer** – the full Explorer context menu, drag & drop in and out, rename (`F2`, or click the
+  selected item's name again after a moment), delete, cut/copy/paste, properties, info tips; frames refresh
+  automatically when files change – also when Windows' change notifications fail (each frame's folders on local
+  drives are checked every two seconds as well).
 - **Desktop-friendly** – frames stay on the desktop layer (behind your windows) and stay visible on
   *Show desktop* (Win+D); move by the title bar and resize from any edge, with snapping.
 - **Updates** – *Settings → About → Check for updates* (and, unless you turn it off, once a day by itself)
@@ -216,6 +218,7 @@ Installed copies see the new release on their next check. Drafts and pre-release
 | Settings | right-click a frame → *Frame settings…*, or tray icon → *Settings…* |
 | Select | click, `Ctrl`/`Shift`+click, drag a rectangle, `Ctrl+A`, arrow keys |
 | File operations | `Enter`, `F2`, `Delete` (`Shift+Delete` permanently), `Ctrl+C/X/V`, `Alt+Enter`, `F5` |
+| Rename an item | `F2`, or click the selected item's name, wait, click it again (as in Explorer; *Settings → Behavior*) |
 
 The settings window has a page per topic, in two groups. **Frames** – **Appearance**, **Title bar**, **Tabs**,
 **Icons & text**, **Effects** and **Folder** – apply to the frame picked at the top (or to *All frames* at once);
@@ -477,8 +480,10 @@ instead of `main.cpp`) in `build\test`; each needs an empty work folder:
   `build.bat` first; it serves the built setup). `online` also asks the real GitHub API; `ui` saves pictures of
   *Settings → About* in each update state. No setup is ever started.
 - `features_test.exe <empty folder>` checks quick-hide, Peek, shortcuts, sorting rules, saved layouts, frame
-  places per monitor setup, the crash marker, double-click to open a frame's folder and frames with folders of
-  their own (with test files) in an isolated configuration (Peek dims the screen for a moment); `desktop` also
+  places per monitor setup, the crash marker, double-click to open a frame's folder, frames with folders of
+  their own (with test files), frames following files deleted / moved / renamed by other programs (also with their
+  change notifications lost) and click to rename, in an isolated configuration (Peek dims the screen for a moment);
+  `changes` runs only the last two; `desktop` also
   hides the real desktop icons for a moment, sorts test files on the real desktop, takes test files (and This PC,
   put back afterwards) into a frame's folder and back, and converts a frame both ways; `windows` opens real
   Explorer windows; `addin` puts the Explorer add-in into the real Explorer (a test icon held through F5 and
@@ -580,6 +585,8 @@ src\app\                  the application
                           version checks, starts the setup with /update)
   rules.*                 sorting rules of desktop item frames (patterns, exceptions, groups, desktop files)
   foldersize.*            folder sizes for the Details view (a background thread of its own)
+  folderwatch.*           the frames' folders checked every two seconds (their last-write times, a thread of its
+                          own) - for when Windows' change notifications fail
   emoji.*                 emoji and symbols for titles, drawn in color with DirectWrite
   note_card.*             a frame's note in a card like a sticky note (read on hover, written after a click)
   picture.*               pictures as frame backgrounds (read with WIC, cut to fill)

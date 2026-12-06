@@ -911,3 +911,84 @@ Peek and Tabs pages, hints on the page, the page order); `update_test local` 48/
 Not verified / notes:
 - The hints' tooltips appearing under the real mouse were not seen (their tools are there, with the right count).
 - 1.10.0 compares as newer than 1.9.0 (numbers per part); the updater was not run online yet (it is after publishing).
+
+Published on the user's request ("commit and publish"): committed as `c20f3ac` on `round13`, fast-forwarded into
+`main`, pushed and released as **v1.10.0** with `tools\release.ps1` and hand-written notes (`DeskFramesSetup.exe`
+2,163,200 bytes, SHA-256 `a655cc08…`, the same as the local build). `update_test online` 25/25 against the release.
+
+### Wrap-up and next time
+
+The user tests 1.10.0 and brings notes for the next round: "overall it's what I am looking for - probably just needs
+some more polish". They could not think of other necessary features, so a brainstorm was written:
+`feature-ideas.md` (N1-N40 new ideas, P1-P10 polish, and the best items still open in `possible-upgrades.md`; the
+"maybe the missing feature" shortlist: N1 command palette / G1 search, N7 edge frames, N14 organize my desktop, B4
+desktop pages, D3 quick preview). Not committed yet: this note, the v1.10.0 release line above and `feature-ideas.md`.
+
+## Session 11 – 2026-12-06 (home, round 14)
+
+### User testing notes (round 14 input)
+
+1. "if i move something in a folder or delete it the frame does not update and still shows that file"
+2. "in explorer when i click on a file and wait a bit and click again i enter the change name. that behaviour is
+   missing in the frames" - and: "once done commit and publish".
+
+### Round 14 – frames always follow their folders, click to rename (version 1.10.1)
+
+**What was wrong (1)**: a frame learned about changes only from Windows' change notifications
+(`SHChangeNotifyRegister`), which Explorer brokers - and on this PC Explorer refuses registrations (error 8, "not
+enough memory") in bursts of seconds up to more than a minute, seen with probes while no DeskFrames of ours ran;
+once a registration was made but never reported anything. A frame whose registration was refused or silent never
+noticed a file deleted or moved out (frames with an own folder had a 3 s stamp check on the UI thread, plain folder
+frames nothing). Also: each refresh made a new registration (a call into Explorer every time), and a new Explorer
+(TaskbarCreated) left the frames without one. Failed calls still use up registration ids.
+
+**The fix**:
+- `folderwatch.*` (new): a thread of its own reads the last-write time of each frame's folders every 2 s (on NTFS it
+  changes when something in the folder is created, deleted, renamed or moved in / out); local drives only (fixed,
+  removable, RAM disk), no handle kept open. A change → `Frame::OnFolderTouched` → the frame is listed again
+  (200 ms). The folders: the frame's folder, a library frame's folders, Desktop + Public Desktop for desktop item
+  frames. The own folders' UI-thread stamp check (`TmrFolderWatch`) is gone.
+- Registrations: made when the frame shows a new folder, not on every refresh. Refused → tried again after
+  `folderwatch::RetryWait` (3, 3, 6, 12, 24, 48 s, then every minute), the same for the desktop's registration in
+  `App` (before: every 2 s). A change the folder watch found that no notification reported (none in the 3 s before
+  it or the 2.5 s after) → registered again (`TmrNotifyCheck`; when that one stays quiet too, the next time only
+  after 6, 12 … 48 s of quiet, so a folder that keeps changing causes no churn). TaskbarCreated →
+  `Frame::OnExplorerRestarted` (registered again, listed again).
+- Frames with an own folder: an item renamed with no word from Windows (or listed before the word came) - a new name
+  for an item gone in the same moment, of the same kind, size and time, paired one way only - keeps its place
+  (`SyncFolderItems`).
+
+**Click to rename (2)**, as in Explorer (`ClickToRename=1`, *Settings → Behavior → Frames*, with a hint): a click on
+the name of the only selected (and focused) item, which can be renamed, in a frame already in use (the first click
+into a frame and the click that ends a rename don't count), released on that name → after the double-click time,
+its name can be typed (`BeginRename`, which keeps an own-folder item's place). The name: `Frame::LabelRect` - where
+`RenderItem` puts the label, narrowed to the inked part of its mask, a few pixels more around. Cancelled by a
+double-click (it opens), a right-click, a key, a drag, the frame losing activation, navigating; also not with
+`Ctrl` / `Shift`.
+
+Verified: `features_test changes` (new phase: only these tests) 57/57 and `features_test safe` 266/266 (new, also
+in the safe sequence: a folder frame and an own-folder frame - a file deleted / moved into a subfolder by another
+program, deleted / moved in / moved out through the shell (`IFileOperation`), then with the registration lost: a
+delete, a move out and a new file still show (0.5-2.1 s), a folder renamed by another program keeps its place,
+the frame registers again by itself and notifications come again (up to 3 rounds when Windows drops the next one
+too), a new Explorer → registered again; click to rename: the first click only selects, the second on the name
+renames after the double-click time, not on the icon / a double-click (it opened the folder) / with 2 selected /
+after a key / with the option off, a typed name renames the file - also with a file saved into the folder while
+the name is typed); `tabs_test tabs` 69/69; `update_test local` 48/48 (it caught `DF_VER_PATCH` still 0 - the numbers
+in `product.h` go up with the strings). The last `features_test safe` run on the final build: 265 passed + 1 skipped
+- Windows refused every registration for minutes, a window of the test's own too (`WindowsNotifiesNow`: the
+Windows-dependent check is skipped only when Windows fails the test's own window as well; it fails when Windows works
+for that window but not for the frame).
+
+Found on the way: a refresh while an item's name was typed gave every item a new id - the rename was then silently
+lost (`EndRename` finds its item by id). Refreshes now wait until the rename is over (`TmrRefresh` keeps coming);
+the new test fails without that.
+
+Not verified / notes:
+- No real mouse: the clicks are sent as messages to the frame (with its activation as the real click makes it).
+- Explorer was not restarted for real (`OnExplorerRestarted` called directly).
+- The desktop's own registration (sorting rules for new desktop files, desktop items renamed in Explorer) still
+  relies on Windows' notifications; it is only retried with the same waits. Desktop item frames themselves are
+  covered (Desktop + Public Desktop are in their folder watch).
+- Explorer's refusals: restarting Explorer (or signing out) may well clear them - not tried here.
+- Committed with this round: the v1.10.0 release line and the wrap-up note above, and `feature-ideas.md`.

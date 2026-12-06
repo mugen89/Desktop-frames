@@ -341,6 +341,8 @@ private:
     std::unordered_map<UINT, std::unique_ptr<FontSet>> m_fonts;
     std::unordered_map<std::wstring, FontInfo> m_fontCache;
     ULONG m_desktopNotify = 0;
+    int m_desktopNotifyRefused = 0;      // registrations Windows refused in a row
+    ULONGLONG m_desktopNotifyNext = 0;   // ... the next try not before this
     HKEY m_binKey = nullptr;             // the Recycle Bin's DefaultIcon key (or the key above it, until it exists)
     bool m_binKeyExact = false;
     HANDLE m_binEvent = nullptr, m_binWait = nullptr;

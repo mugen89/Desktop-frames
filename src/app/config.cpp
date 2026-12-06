@@ -334,6 +334,7 @@ bool Config::LoadFrom(const std::wstring& path) {
             else if (key == L"MonitorLayouts") global.monitorLayouts = ParseBool(tv);
             else if (key == L"MonitorSetup") global.monitorSetup = tv;
             else if (key == L"OpenOnDoubleClick") global.openOnDoubleClick = ParseBool(tv);
+            else if (key == L"ClickToRename") global.clickToRename = ParseBool(tv);
             else if (key == L"TypeInFrames") global.typeToFilter = _wcsicmp(tv.c_str(), L"filter") == 0;
             else if (key == L"LabelsAndNotes") global.labels = ParseBool(tv);
             else if (key == L"UndoRemove") global.undoRemove = ParseBool(tv);
@@ -534,6 +535,7 @@ bool Config::SaveTo(const std::wstring& path) const {
     out += L"MonitorLayouts=" + B(global.monitorLayouts) + L"\r\n";
     if (!global.monitorSetup.empty()) out += L"MonitorSetup=" + global.monitorSetup + L"\r\n";
     out += L"OpenOnDoubleClick=" + B(global.openOnDoubleClick) + L"\r\n";
+    out += L"ClickToRename=" + B(global.clickToRename) + L"\r\n";
     out += std::wstring(L"TypeInFrames=") + (global.typeToFilter ? L"filter" : L"jump") + L"\r\n";
     out += std::wstring(L"DesktopStore=") + kStoreKeys[Clamp((int)global.desktopStore, 0, (int)DesktopStore::Count - 1)] + L"\r\n";
     out += L"StoreTipShown=" + B(global.storeTipShown) + L"\r\n";

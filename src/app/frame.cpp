@@ -4,6 +4,7 @@
 #include "dragdrop.h"
 #include "fileops.h"
 #include "foldersize.h"
+#include "folderwatch.h"
 #include "emoji.h"
 #include "settings_window.h"
 #include "rules.h"
@@ -16,21 +17,15 @@ namespace {
 
 constexpr wchar_t kFrameClass[] = L"DeskFrames.Frame";
 
-enum TimerId : UINT_PTR { TmrRefresh = 1, TmrScroll, TmrPeekOpen, TmrPeekClose, TmrTip, TmrLoading, TmrAutoScroll, TmrPrune, TmrFolderWatch,
-                          TmrResort, TmrAnim, TmrIdle, TmrNoteHover };
+enum TimerId : UINT_PTR { TmrRefresh = 1, TmrScroll, TmrPeekOpen, TmrPeekClose, TmrTip, TmrLoading, TmrAutoScroll, TmrPrune, TmrNotifyRetry,
+                          TmrResort, TmrAnim, TmrIdle, TmrNoteHover, TmrNotifyCheck, TmrSlowRename };
 
 // Fade while not used: the frame fades this long after the mouse left it (and nothing else uses it).
 constexpr ULONGLONG kIdleDelayMs = 900;
 
-// A frame's own folder is also checked this often: Windows' change notifications for files that other programs save
-// there do not always arrive.
-constexpr UINT kFolderWatchMs = 3000;
-
-FILETIME FolderStamp(const std::wstring& folder) {
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (folder.empty() || !GetFileAttributesExW(folder.c_str(), GetFileExInfoStandard, &fad)) return FILETIME{};
-    return fad.ftLastWriteTime;   // (a folder's changes when something in it is added, removed or renamed)
-}
+// The folder watch saw a change (folderwatch.h): Windows' change notification for it must have come by this time
+// (they come within about a second) - or Explorer no longer has the frame's registration.
+constexpr UINT kNotifyCheckMs = 2500;
 
 // Drag & drop feedback (drop targets, insert marker, frames that would take a frame as tabs).
 constexpr COLORREF kDropAccent = RGB(120, 190, 255);
@@ -645,6 +640,7 @@ void Frame::OnFontsChanged() {
 // =============================================================================================
 void Frame::InitFolder() {
     EndRename(false);
+    CancelClickRename();
     HideTip();
     UnregisterNotify();
     m_history.clear();
@@ -823,7 +819,9 @@ void Frame::BeginLoad(bool newFolder) {
     m_loading = true;
     m_showLoading = false;
     SetTimer(m_hwnd, TmrLoading, 300, nullptr);
-    RegisterNotify();
+    // Watched from the moment it is listed. A refresh keeps the registration (each one is a call into Explorer; one
+    // that Windows refused is tried again on its own timer).
+    if (newFolder) RegisterNotify();
     PostEnumJob(m_s.id, m_navGen, m_cur.get(), m_s.showHidden, (KeepsFilesOnDesktop() && IsItemsView()) || (m_library && m_history.empty()));
     Invalidate();
 }
@@ -841,6 +839,7 @@ void Frame::Refresh() {
 void Frame::NavigateTo(PidlPtr target, bool pushHistory) {
     if (!target) return;
     EndRename(false);
+    CancelClickRename();
     HideTip();
     if (pushHistory && m_cur) m_history.push_back(std::move(m_cur));
     m_cur = std::move(target);
@@ -904,25 +903,62 @@ bool Frame::OpenFolderItem(int index) {
     }
 }
 
+std::vector<std::wstring> Frame::WatchedFolders() const {
+    // The file system folders behind what the frame shows.
+    std::vector<std::wstring> v;
+    if (KeepsFilesOnDesktop() && IsItemsView()) {   // the desktop merges two folders
+        v.push_back(KnownFolderPath(FOLDERID_Desktop));
+        v.push_back(KnownFolderPath(FOLDERID_PublicDesktop));
+    } else if (m_library && m_history.empty()) {    // a library of several folders: each of them
+        v = ShownFolders();
+    } else if (!m_curFsPath.empty()) {
+        v.push_back(m_curFsPath);
+    }
+    v.erase(std::remove_if(v.begin(), v.end(), [](const std::wstring& f) { return f.empty(); }), v.end());
+    return v;
+}
+
 void Frame::RegisterNotify() {
     UnregisterNotify();
+    if (!m_cur || !m_hwnd) return;
+    m_notifyHeals = 0;
+    RegisterShellNotify();
+    // ... and its folders, watched without Explorer: they are what tells the frame when Explorer has lost the
+    // registration (or never made it).
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    const int id = m_s.id;
+    folderwatch::Watch(id, WatchedFolders(), now, [id] {
+        if (Frame* f = App::Get().FindFrame(id)) f->OnFolderTouched();
+    });
+}
+
+void Frame::RegisterShellNotify() {
+    if (m_notifyId) {
+        SHChangeNotifyDeregister(m_notifyId);
+        m_notifyId = 0;
+    }
+    KillTimer(m_hwnd, TmrNotifyRetry);
     if (!m_cur || !m_hwnd) return;
     std::vector<SHChangeNotifyEntry> e;
     e.push_back(SHChangeNotifyEntry{m_cur.get(), FALSE});
     std::vector<PidlPtr> watched;
-    if (KeepsFilesOnDesktop() && IsItemsView()) {   // the desktop merges two folders: watch them directly too
-        watched.push_back(shell::ParseName(KnownFolderPath(FOLDERID_Desktop)));
-        watched.push_back(shell::ParseName(KnownFolderPath(FOLDERID_PublicDesktop)));
-    } else if (m_library && m_history.empty()) {    // a library of several folders: each of them
-        for (const auto& f : ShownFolders()) watched.push_back(shell::ParseName(f));
-    }
+    // The desktop and a library merge folders: they are watched directly too.
+    if ((KeepsFilesOnDesktop() && IsItemsView()) || (m_library && m_history.empty()))
+        for (const auto& f : WatchedFolders()) watched.push_back(shell::ParseName(f));
     for (const auto& w : watched)
         if (w) e.push_back(SHChangeNotifyEntry{w.get(), FALSE});
+    SetLastError(0);
     m_notifyId = SHChangeNotifyRegister(m_hwnd, SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery,
                                         SHCNE_ALLEVENTS, WM_DF_SHELLNOTIFY, (int)e.size(), e.data());
-    if (HasOwnFolder() && IsItemsView()) {
-        m_folderStamp = FolderStamp(m_s.folder);
-        SetTimer(m_hwnd, TmrFolderWatch, kFolderWatchMs, nullptr);
+    m_notifyAt = GetTickCount64();
+    if (m_notifyId) {
+        m_notifyRetries = 0;
+    } else {
+        // (seen: error 8, "not enough memory", in bursts - the folder watch keeps the frame up to date meanwhile)
+        const DWORD err = GetLastError(), wait = folderwatch::RetryWait(++m_notifyRetries);
+        Log(L"frame %d: Windows refused its change notifications (error %lu) - tried again in %lu s", m_s.id, err, wait / 1000);
+        SetTimer(m_hwnd, TmrNotifyRetry, wait, nullptr);
     }
 }
 
@@ -931,7 +967,32 @@ void Frame::UnregisterNotify() {
         SHChangeNotifyDeregister(m_notifyId);
         m_notifyId = 0;
     }
-    if (m_hwnd) KillTimer(m_hwnd, TmrFolderWatch);
+    if (m_hwnd) {
+        KillTimer(m_hwnd, TmrNotifyRetry);
+        KillTimer(m_hwnd, TmrNotifyCheck);
+    }
+    m_touchedAt = 0;
+    folderwatch::Unwatch(m_s.id);
+}
+
+void Frame::OnFolderTouched() {
+    // A folder it shows changed (the folder watch): listed again - and if Windows' change notifications said nothing
+    // about it, Explorer no longer has the frame's registration: it is made again.
+    if (!m_hwnd || !m_cur || m_state == State::NeedsFolder) return;
+    SetTimer(m_hwnd, TmrRefresh, 200, nullptr);
+    // (checked once, a moment after the first change found - a folder that keeps changing is checked too)
+    if (!m_touchedAt) {
+        m_touchedAt = GetTickCount64();
+        SetTimer(m_hwnd, TmrNotifyCheck, kNotifyCheckMs, nullptr);
+    }
+}
+
+void Frame::OnExplorerRestarted() {
+    // Explorer keeps the change notification registrations: a new Explorer has none of them. What changed meanwhile
+    // is listed again.
+    if (!m_hwnd || !m_cur || m_state == State::NeedsFolder) return;
+    RegisterShellNotify();
+    Refresh();
 }
 
 void Frame::OnEnumResult(uint32_t navGen, HRESULT hr, std::vector<ItemInfo>& infos) {
@@ -1254,6 +1315,35 @@ void Frame::SyncFolderItems(const std::vector<ItemInfo>& infos) {
         std::wstring f = shell::FoldKey(info.key);
         if (!listed.count(f)) added.push_back(&info);
         present.insert(std::move(f));
+    }
+    // Renamed with no word from Windows (its change notifications were lost, the folder watch saw the change - or the
+    // listing came first): a new name for an item that went missing in the same moment, of the same kind, size and
+    // time, takes its place. Only where that pairs them one way.
+    if (!added.empty()) {
+        std::vector<const Item*> gone;   // (in the listing so far, not in this one)
+        for (auto* list : {&m_items, &m_typeHidden})
+            for (const auto& it : *list) {
+                const std::wstring f = shell::FoldKey(it->key);
+                if (listed.count(f) && !present.count(f)) gone.push_back(it.get());
+            }
+        const auto same = [](const Item& o, const ItemInfo& n) {
+            const bool folder = (o.attrs & SFGAO_FOLDER) != 0;
+            return folder == ((n.attrs & SFGAO_FOLDER) != 0) && CompareFileTime(&o.mtime, &n.mtime) == 0 && (folder || o.size == n.size);
+        };
+        for (size_t a = 0; a < added.size() && !gone.empty();) {
+            const Item* was = nullptr;
+            int ways = 0;
+            for (const Item* g : gone)
+                if (same(*g, *added[a])) { was = g; ++ways; }
+            if (ways == 1 && std::count_if(added.begin(), added.end(), [&](const ItemInfo* b) { return same(*was, *b); }) == 1) {
+                Log(L"frame %d: \"%s\" was renamed \"%s\" (seen in its folder)", m_s.id, was->key.c_str(), added[a]->key.c_str());
+                OnOwnItemRenamed(was->key, added[a]->key);
+                gone.erase(std::find(gone.begin(), gone.end(), was));
+                added.erase(added.begin() + (ptrdiff_t)a);
+            } else {
+                ++a;
+            }
+        }
     }
     // Items that appeared by themselves (saved there, New → ..., moved in with Explorer) go after the others.
     std::stable_sort(added.begin(), added.end(), [](const ItemInfo* a, const ItemInfo* b) { return StrCmpLogicalW(a->name.c_str(), b->name.c_str()) < 0; });
@@ -3070,6 +3160,62 @@ int Frame::ItemAt(POINT pt) const {
     return (cx >= rc.left && cx < rc.right && cy >= rc.top && cy < rc.bottom) ? idx : -1;
 }
 
+RECT Frame::LabelRect(int index) const {
+    if (index < 0 || index >= (int)m_items.size()) return RECT{};
+    const Item& it = *m_items[index];
+    const auto P = [this](int v) { return Px(v, m_dpi); };
+    const RECT vr = ViewRect();
+    const int x = vr.left + it.rc.left, y = vr.top + it.rc.top - m_scroll, w = RcW(it.rc), h = RcH(it.rc), icon = m_m.icon;
+    // Where RenderItem draws the name (its mask goes at tx - 1, ty - 1) ...
+    int tx, ty, right, bottom;
+    if (!m_m.horizontal) {
+        const int lw = w - P(8);
+        tx = x + (w - lw) / 2;
+        ty = y + m_m.iconTop + icon + m_m.gap;
+        right = tx + lw;
+        bottom = ty + m_m.lines * m_m.lineH;
+    } else {
+        const int ix = x + P(6);
+        tx = ix + icon + P(6);
+        ty = y + (h - m_m.lineH) / 2;
+        right = x + w - P(6);
+        if (m_s.view == ViewMode::Tiles) {
+            tx = ix + icon + P(8);
+            const int lines = 1 + (it.sub[0].Empty() ? 0 : 1) + (it.sub[1].Empty() ? 0 : 1);
+            ty = y + (h - lines * m_m.lineH) / 2;
+        } else if (m_s.view == ViewMode::Details) {
+            int cx[5];
+            DetailsColumns(x, x + w, cx);
+            right = cx[1] - P(6);
+        }
+        bottom = ty + m_m.lineH;
+    }
+    RECT r{tx, ty, std::max(tx, right), bottom};
+    // ... and only where there is text: the inked part of its mask (a short name under a wide cell).
+    const Mask& m = it.label;
+    if (!m.Empty() && m.a.size() >= (size_t)m.w * m.h) {
+        int x0 = m.w, x1 = -1, y0 = m.h, y1 = -1;
+        for (int my = 0; my < m.h; ++my) {
+            const uint8_t* row = &m.a[(size_t)my * m.w];
+            for (int mx = 0; mx < m.w; ++mx)
+                if (row[mx] > 24) {
+                    x0 = std::min(x0, mx);
+                    x1 = std::max(x1, mx);
+                    y0 = std::min(y0, my);
+                    y1 = std::max(y1, my);
+                }
+        }
+        if (x1 >= x0) r = RECT{tx - 1 + x0, ty - 1 + y0, tx + x1, ty + y1};
+    }
+    InflateRect(&r, P(3), P(2));   // (a click right at the edge of a letter counts)
+    return r;
+}
+
+void Frame::CancelClickRename() {
+    m_clickRenameKey.clear();
+    if (m_hwnd) KillTimer(m_hwnd, TmrSlowRename);
+}
+
 Frame::Hit Frame::HitTest(POINT pt) const {
     Hit h;
     const int W = RcW(m_wr), H = RcH(m_wr);
@@ -3309,6 +3455,9 @@ void Frame::OnMouseMove(POINT pt) {
 
 void Frame::OnLButtonDown(POINT pt, WPARAM keys) {
     m_noteWasOpen = notecard::Editing(m_s.id);   // (taking the focus closes the card: a click on its button only closes it)
+    // (the first click into a frame, and the click that ends a rename, never start one)
+    const bool wasInUse = m_active && !m_renameEdit;
+    CancelClickRename();
     ActivateWindow();
     App::Get().RaiseAmongFrames(m_hwnd);
     HideTip();
@@ -3382,6 +3531,12 @@ void Frame::OnLButtonDown(POINT pt, WPARAM keys) {
         const int i = h.index;
         Item& it = *m_items[i];
         m_deferSelect = false;
+        // Its name clicked again, the only selected item: renamed when the button comes up and no double-click follows.
+        if (!ctrl && !shift && wasInUse && App::Get().Global().clickToRename && it.selected && m_focus == i && SelectionCount() == 1 &&
+            (it.attrs & SFGAO_CANRENAME)) {
+            const RECT lr = LabelRect(i);
+            if (PtInRect(&lr, pt)) m_clickRenameKey = it.key;
+        }
         if (ctrl) {
             it.selected = !it.selected;
             m_anchor = i;
@@ -3451,6 +3606,14 @@ void Frame::OnLButtonUp(POINT pt) {
         break;
     case Mode::PendingItem:
         if (m_deferSelect && m_pressedItem >= 0 && m_pressedItem < (int)m_items.size()) SelectOnly(m_pressedItem);
+        if (!m_clickRenameKey.empty()) {   // (released on the name it was pressed on: renamed unless a double-click follows)
+            const int i = ItemAt(pt);
+            const RECT lr = LabelRect(i);
+            if (i >= 0 && i == m_pressedItem && m_items[i]->key == m_clickRenameKey && PtInRect(&lr, pt))
+                SetTimer(m_hwnd, TmrSlowRename, GetDoubleClickTime(), nullptr);
+            else
+                m_clickRenameKey.clear();
+        }
         break;
     case Mode::Button: {
         const Hit h = HitTest(pt);
@@ -3477,6 +3640,7 @@ void Frame::OnLButtonUp(POINT pt) {
 }
 
 void Frame::OnLButtonDblClk(POINT pt, WPARAM keys) {
+    CancelClickRename();   // (it was a double-click: it opens)
     const Hit h = HitTest(pt);
     m_mode = Mode::None;
     if (h.kind == HitKind::Title) {
@@ -3508,6 +3672,7 @@ void Frame::OpenShownFolder() {
 }
 
 void Frame::OnRButtonDown(POINT pt) {
+    CancelClickRename();
     ActivateWindow();
     App::Get().RaiseAmongFrames(m_hwnd);
     HideTip();
@@ -3585,6 +3750,7 @@ void Frame::OnMouseWheel(int delta, WPARAM keys, POINT screenPt) {
 }
 
 void Frame::OnKeyDown(WPARAM vk) {
+    CancelClickRename();   // (a key after the click: the keyboard decides)
     const bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
     if (TypeFilterActive() && !ctrl) {   // typing a filter: Backspace takes a letter back, Esc clears it
         if (vk == VK_BACK) { SetTypeFilter(m_filterText.substr(0, m_filterText.size() - 1)); return; }
@@ -3732,6 +3898,9 @@ void Frame::ApplyTypeFilter() {
 void Frame::OnTimer(UINT_PTR id) {
     switch (id) {
     case TmrRefresh:
+        // (not while an item's name is typed: a new listing would lose the item being renamed and move the others
+        // under the box - the timer keeps coming until the rename is over)
+        if (m_renameEdit && !m_renameTitle && !m_renameNote) break;
         KillTimer(m_hwnd, TmrRefresh);
         Refresh();
         break;
@@ -3805,11 +3974,32 @@ void Frame::OnTimer(UINT_PTR id) {
         Layout();
         Invalidate();
         break;
-    case TmrFolderWatch: {   // own folder: something changed in it that no notification reported
-        const FILETIME now = FolderStamp(m_s.folder);
-        if (CompareFileTime(&now, &m_folderStamp) != 0) {
-            m_folderStamp = now;
-            if (!m_loading && IsItemsView()) Refresh();
+    case TmrSlowRename: {   // no double-click came after the slow click on the selected item's name
+        const std::wstring key = m_clickRenameKey;
+        CancelClickRename();
+        // (still the only selected item, in a frame still in use, with nothing else going on)
+        if (key.empty() || !m_active || m_mode != Mode::None || m_menuOpen || m_renameEdit || !App::Get().Global().clickToRename) break;
+        const std::vector<int> sel = SelectedIndices();
+        if (sel.size() == 1 && m_items[sel[0]]->key == key) BeginRename(sel[0]);
+        break;
+    }
+    case TmrNotifyRetry:   // the registration failed: once more
+        KillTimer(m_hwnd, TmrNotifyRetry);
+        if (!m_notifyId && m_cur) RegisterShellNotify();
+        break;
+    case TmrNotifyCheck: {
+        KillTimer(m_hwnd, TmrNotifyCheck);
+        const ULONGLONG touched = m_touchedAt;
+        m_touchedAt = 0;
+        // The watch sees a change up to kIntervalMs after it; its notification would have come within about a second
+        // of it - nothing since well before: Explorer has lost the registration. Made again - and if that one stays
+        // quiet too, the next time only after a longer quiet (no churn in a folder that keeps changing).
+        // (no registration at all: its retry is already waiting)
+        const ULONGLONG quiet = (folderwatch::kIntervalMs + 1000ULL) << std::min(m_notifyHeals, 4);
+        if (touched && m_cur && m_notifyId && m_notifyAt + quiet < touched) {
+            ++m_notifyHeals;
+            Log(L"frame %d: its folder changed and Windows' change notifications said nothing - registered again", m_s.id);
+            RegisterShellNotify();
         }
         break;
     }
@@ -4705,6 +4895,7 @@ void Frame::EndRename(bool commit) {
 }
 
 void Frame::BeginItemDrag(bool rightButton) {
+    CancelClickRename();   // (dragged, not clicked)
     if (!m_folder) return;
     auto pidls = SelectedPidls();
     if (pidls.empty()) return;
@@ -4906,6 +5097,7 @@ LRESULT Frame::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_ACTIVATE:
         m_active = LOWORD(wp) != WA_INACTIVE;
+        if (!m_active) CancelClickRename();   // (another window came first: no rename starts behind it)
         if (!m_active && m_mode != Mode::None && GetCapture() != m_hwnd) CancelMode();
         UpdateIdle();
         // Left for another window (an item was opened, a click elsewhere): a typed filter ends - the frame never
@@ -5011,6 +5203,9 @@ LRESULT Frame::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         LONG ev = 0;
         std::wstring from, to;
         HANDLE lock = SHChangeNotification_Lock(reinterpret_cast<HANDLE>(wp), static_cast<DWORD>(lp), &pidls, &ev);
+        m_notifyAt = GetTickCount64();   // (the registration works)
+        ++m_notifyCount;
+        m_notifyHeals = 0;
         if (lock) {
             // An item of a frame's own folder renamed (here or in Explorer): it keeps its place in the frame.
             const LONG what = ev & ~SHCNE_INTERRUPT;

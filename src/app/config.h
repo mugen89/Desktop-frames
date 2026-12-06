@@ -188,6 +188,7 @@ struct GlobalSettings {
 
     // Frames
     bool openOnDoubleClick = true;      // double-click an empty spot inside a frame: its folder opens in Explorer
+    bool clickToRename = true;          // a slow second click on the selected item's name renames it (as in Explorer)
     // Typing in a frame: false = jumps to the item whose name starts with what was typed (as in Explorer);
     // true = shows only the items whose name contains it (TypeInFrames=jump|filter).
     bool typeToFilter = false;

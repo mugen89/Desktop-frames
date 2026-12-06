@@ -68,6 +68,8 @@ public:
     void SetRootFolder(const std::wstring& path);
     void ResetIcons();
     void Refresh();
+    void OnFolderTouched();                          // the folder watch saw a change (folderwatch.h)
+    void OnExplorerRestarted();                      // a new Explorer: change notifications registered again
     void OnFontsChanged();                           // DPI / system font change
     RECT WindowRect() const { return m_wr; }
     RECT ReservedRect() const;                       // area kept free of desktop icons
@@ -211,8 +213,12 @@ private:
     OpenKind OpenTargetOf(int index, PidlPtr& target) const;
     bool TryNavigateInto(int index);    // opens it inside the frame if it opens there
     bool OpenFolderItem(int index);     // ... or in its own window; false: neither (use the default verb)
-    void RegisterNotify();
+    // Changes in what it shows: Windows' change notifications (through Explorer) and the folder watch (folderwatch.h),
+    // which also notices when Explorer has lost the registration.
+    void RegisterNotify();              // both, for the folder now shown
+    void RegisterShellNotify();         // Windows' change notifications only (again)
     void UnregisterNotify();
+    std::vector<std::wstring> WatchedFolders() const;
     void SortItems();
     void RebuildUidMap();
     std::wstring TitleText() const;
@@ -281,6 +287,10 @@ private:
     // input
     Hit HitTest(POINT pt) const;
     int ItemAt(POINT client) const;
+    RECT LabelRect(int index) const;         // where an item's name is drawn (client coordinates, just the text)
+    // A second, slow click on the name of the item that was already the selected one (as in Explorer): it is renamed
+    // once the double-click time has passed without a double-click.
+    void CancelClickRename();
     void OnMouseMove(POINT pt);
     void OnLButtonDown(POINT pt, WPARAM keys);
     void OnLButtonUp(POINT pt);
@@ -401,7 +411,6 @@ private:
     ComPtr<IShellFolder> m_deskDir;          // desktop item frames: the user's Desktop folder (file system)
     std::unordered_map<std::wstring, ULONGLONG> m_missingSince;   // items not found on the desktop (folded name)
     std::unordered_set<std::wstring> m_notLinks;  // own folder: shortcuts known not to be DeskFrames links (folded)
-    FILETIME m_folderStamp{};                     // own folder: when it last changed (checked every few seconds)
     ULONGLONG m_adoptStart = 0, m_adoptUntil = 0;
     std::wstring m_curName, m_curPath;
     std::wstring m_curFsPath;    // the shown folder's file system path ("" for virtual folders)
@@ -410,6 +419,11 @@ private:
     uint32_t m_folderGen = 0;    // bumps when the displayed folder changes
     std::shared_ptr<std::atomic<uint32_t>> m_token;   // icon generation, checked by workers
     ULONG m_notifyId = 0;
+    ULONGLONG m_notifyAt = 0;    // the last change notification (or registration)
+    ULONG m_notifyCount = 0;     // change notifications received
+    int m_notifyRetries = 0;     // registrations Windows refused in a row (after a few, the next try waits longer)
+    int m_notifyHeals = 0;       // registered again for want of notifications, none since (each next time waits longer)
+    ULONGLONG m_touchedAt = 0;   // the folder watch's first change not yet checked against the notifications
     bool m_loading = false;
     bool m_showLoading = false;
 
@@ -451,6 +465,7 @@ private:
     std::wstring m_tipText;
 
     HWND m_renameEdit = nullptr;
+    std::wstring m_clickRenameKey;   // a slow click on the selected item's name: that item (its key), renamed soon
     bool m_renameTitle = false;  // the edit renames the frame (title), not an item
     bool m_renameNote = false;   // the edit is an item's note (m_notePath)
     std::wstring m_notePath;
