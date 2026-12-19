@@ -96,7 +96,8 @@ Windows 10 or 11, 64-bit; no administrator rights needed.
 - **Collapse** – double-click the title bar (or use the chevron) to roll a frame up; collapsed frames
   peek open while you hover over them.
 - **Works like Explorer** – the full Explorer context menu, drag & drop in and out, rename (`F2`, or click the
-  selected item's name again after a moment), delete, cut/copy/paste, properties, info tips; frames refresh
+  selected item's name again after a moment), a new folder or file selected with its name ready to type
+  (*New*, `Ctrl+Shift+N`), delete, cut/copy/paste, properties, info tips; frames refresh
   automatically when files change – also when Windows' change notifications fail (each frame's folders on local
   drives are checked every two seconds as well).
 - **Desktop-friendly** – frames stay on the desktop layer (behind your windows) and stay visible on
@@ -219,6 +220,7 @@ Installed copies see the new release on their next check. Drafts and pre-release
 | Select | click, `Ctrl`/`Shift`+click, drag a rectangle, `Ctrl+A`, arrow keys |
 | File operations | `Enter`, `F2`, `Delete` (`Shift+Delete` permanently), `Ctrl+C/X/V`, `Alt+Enter`, `F5` |
 | Rename an item | `F2`, or click the selected item's name, wait, click it again (as in Explorer; *Settings → Behavior*) |
+| New folder / file | `Ctrl+Shift+N`, or right-click the frame background → *New*: the new item is selected, in view, its name ready to type |
 
 The settings window has a page per topic, in two groups. **Frames** – **Appearance**, **Title bar**, **Tabs**,
 **Icons & text**, **Effects** and **Folder** – apply to the frame picked at the top (or to *All frames* at once);
@@ -482,8 +484,9 @@ instead of `main.cpp`) in `build\test`; each needs an empty work folder:
 - `features_test.exe <empty folder>` checks quick-hide, Peek, shortcuts, sorting rules, saved layouts, frame
   places per monitor setup, the crash marker, double-click to open a frame's folder, frames with folders of
   their own (with test files), frames following files deleted / moved / renamed by other programs (also with their
-  change notifications lost) and click to rename, in an isolated configuration (Peek dims the screen for a moment);
-  `changes` runs only the last two; `desktop` also
+  change notifications lost), click to rename, names with letters the label font lacks and new items named (*New*,
+  `Ctrl+Shift+N`), in an isolated configuration (Peek dims the screen for a moment); `changes` runs only the
+  folder-change and click-to-rename tests, `names` only the last two; `desktop` also
   hides the real desktop icons for a moment, sorts test files on the real desktop, takes test files (and This PC,
   put back afterwards) into a frame's folder and back, and converts a frame both ways; `windows` opens real
   Explorer windows; `addin` puts the Explorer add-in into the real Explorer (a test icon held through F5 and

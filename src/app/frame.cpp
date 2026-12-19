@@ -38,6 +38,8 @@ constexpr ULONGLONG kMissingGraceMs = 45000;
 constexpr ULONGLONG kLinkGraceMs = 3000;
 // Typing in a frame: letters typed within this time make one name (as in Explorer).
 constexpr ULONGLONG kTypeResetMs = 1000;
+// A new item made with New (Frame::OnNewItem) is selected / renamed if it is listed within this time.
+constexpr ULONGLONG kNewItemWaitMs = 10000;
 // A folder's size (Details view) is kept this long across refreshes before it is measured again.
 constexpr ULONGLONG kFolderSizeKeepMs = 60000;
 constexpr wchar_t kDesktopItemsTitle[] = L"Desktop items";
@@ -86,6 +88,60 @@ bool CursorInside(const RECT& wr) {
     POINT pt;
     return GetCursorPos(&pt) && PtInRect(&wr, pt);
 }
+
+// The site of a frame's background menu. Windows' New menu asks its site for an INewMenuClient (SID_SNewMenuClient)
+// and tells it which item it has just made - "select it" and, for a folder or a file (not a shortcut, which its wizard
+// names), "and edit its name" - as it tells Explorer's folder windows and the file dialogs. Without a site the new item
+// was just there, somewhere among the others. (The frame is looked up by its id: nothing is kept alive.)
+class NewMenuSite final : public IServiceProvider, public IOleWindow, public INewMenuClient {
+public:
+    NewMenuSite(int frameId, HWND hwnd) : m_id(frameId), m_hwnd(hwnd) {}
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (riid == IID_IUnknown || riid == IID_IServiceProvider) *ppv = static_cast<IServiceProvider*>(this);
+        else if (riid == IID_IOleWindow) *ppv = static_cast<IOleWindow*>(this);
+        else if (riid == IID_INewMenuClient) *ppv = static_cast<INewMenuClient*>(this);
+        else return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+    STDMETHODIMP_(ULONG) Release() override {
+        const LONG r = InterlockedDecrement(&m_ref);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    // IServiceProvider: only the New menu's client (nothing else of a folder window is pretended).
+    STDMETHODIMP QueryService(REFGUID service, REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        return service == SID_SNewMenuClient ? QueryInterface(riid, ppv) : E_NOINTERFACE;
+    }
+    // IOleWindow: the frame owns what the menu's commands show (errors, the shortcut wizard).
+    STDMETHODIMP GetWindow(HWND* out) override {
+        if (!out) return E_POINTER;
+        *out = m_hwnd;
+        return m_hwnd ? S_OK : E_FAIL;
+    }
+    STDMETHODIMP ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
+    // INewMenuClient
+    STDMETHODIMP IncludeItems(NMCII_FLAGS* flags) override {
+        if (!flags) return E_POINTER;
+        *flags = NMCII_ITEMS | NMCII_FOLDERS;   // (everything, as without a site)
+        return S_OK;
+    }
+    STDMETHODIMP SelectAndEditItem(PCIDLIST_ABSOLUTE pidl, NMCSAEI_FLAGS flags) override {
+        if (!pidl) return E_INVALIDARG;
+        if (Frame* f = App::Get().FindFrame(m_id)) f->OnNewItem(pidl, (flags & NMCSAEI_EDIT) != 0);
+        return S_OK;
+    }
+
+private:
+    LONG m_ref = 1;
+    int m_id;
+    HWND m_hwnd;
+};
 
 // DWM blur behind the window (SetWindowCompositionAttribute / WCA_ACCENT_POLICY).
 struct AccentPolicy { int state; int flags; DWORD gradient; int animation; };
@@ -809,6 +865,7 @@ void Frame::BeginLoad(bool newFolder) {
     if (!m_cur || !m_hwnd) return;
     ++m_navGen;
     if (newFolder) {
+        m_newItem = NewItem{};   // (made in the folder it showed before)
         ++m_folderGen;
         m_curName = shell::NameOf(m_cur.get(), SIGDN_NORMALDISPLAY);
         m_curPath = shell::NameOf(m_cur.get(), SIGDN_DESKTOPABSOLUTEEDITING);
@@ -1099,6 +1156,7 @@ void Frame::OnEnumResult(uint32_t navGen, HRESULT hr, std::vector<ItemInfo>& inf
     Layout();
     Invalidate();
     RequestFolderSizes();
+    ShowNewItem();   // an item New just made: selected, in view, its name typed
 }
 
 bool Frame::PassesFilters(const ItemInfo& info) const {
@@ -2903,7 +2961,7 @@ void Frame::EnsureLabel(Item& it, int width) {
     } else {
         fmt = DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
     }
-    App::Get().Text().Render(m_s.view == ViewMode::Tiles ? m_fontLabelBold : m_fontLabel, it.name, width, maxH, fmt, it.label);
+    App::Get().Text().Render(LabelFont(), it.name, width, maxH, fmt, it.label);
     MakeShadowMask(it.label, it.labelShadow);
 }
 
@@ -3780,6 +3838,7 @@ void Frame::OnKeyDown(WPARAM vk) {
     case 'C': if (ctrl) InvokeOnSelection("copy"); return;
     case 'X': if (ctrl) InvokeOnSelection("cut"); return;
     case 'V': if (ctrl) InvokeOnBackground("paste"); return;
+    case 'N': if (ctrl && shift) InvokeOnBackground("NewFolder"); return;   // a new folder, its name typed (as in Explorer)
     case VK_OEM_PLUS: case VK_ADD: if (ctrl) Zoom(1); return;
     case VK_OEM_MINUS: case VK_SUBTRACT: if (ctrl) Zoom(-1); return;
     case '0': case VK_NUMPAD0:
@@ -4316,6 +4375,7 @@ void Frame::ShowContextMenu(POINT screen, bool onSelection) {
     m_cm2.Reset();
     m_cm3.Reset();
     if (cmd) HandleMenuCommand(cmd, cm.Get(), screen, itemMenu);
+    if (cm && !itemMenu) IUnknown_SetSite(cm.Get(), nullptr);   // (the background menu's site: done)
     DestroyMenu(menu);
     for (HBITMAP b : bitmaps) DeleteObject(b);
     if (m_hwnd) {
@@ -4353,13 +4413,13 @@ void Frame::BuildFrameMenu(HMENU menu, ComPtr<IContextMenu>& cm, std::vector<HBI
 
     // Shell background items: New, Paste, Paste shortcut, Undo, Properties, extensions...
     // (A desktop item frame offers those of the Desktop folder: new and pasted items land on the desktop.)
-    IShellFolder* bg = BackgroundFolder();
-    if (hasFolder && bg && SUCCEEDED(bg->CreateViewObject(m_hwnd, IID_PPV_ARGS(&cm)))) {
+    if (hasFolder && SUCCEEDED(BackgroundMenu(cm))) {
         const int pos = GetMenuItemCount(menu);
         if (SUCCEEDED(cm->QueryContextMenu(menu, pos, kShellFirst, kShellLast, CMF_NORMAL | (shift ? CMF_EXTENDEDVERBS : 0)))) {
             SetMenuDefaultItem(menu, (UINT)-1, FALSE);   // a shell extension's default makes no sense here
             if (GetMenuItemCount(menu) > pos) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         } else {
+            IUnknown_SetSite(cm.Get(), nullptr);
             cm.Reset();
         }
     }
@@ -4591,6 +4651,7 @@ void Frame::InvokeShellCommand(IContextMenu* cm, UINT offset, POINT pt, bool ite
     const std::wstring dir = m_cur ? shell::NameOf(m_cur.get(), SIGDN_FILESYSPATH) : std::wstring();
     if (!dir.empty()) ici.lpDirectoryW = dir.c_str();
     cm->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&ici));
+    if (!itemMenu) AfterNewItem();   // New → ...: the item it made (if the frame was told of one)
 }
 
 void Frame::InvokeVerb(IContextMenu* cm, const char* verb, DWORD mask) {
@@ -4624,13 +4685,76 @@ void Frame::InvokeOnSelection(const char* verb) {
 }
 
 void Frame::InvokeOnBackground(const char* verb) {
-    IShellFolder* bg = BackgroundFolder();
-    if (!bg || !m_folder) return;
+    if (!m_folder) return;
     ComPtr<IContextMenu> cm;
-    if (SUCCEEDED(bg->CreateViewObject(m_hwnd, IID_PPV_ARGS(&cm)))) {
-        if (KeepsFilesOnDesktop() && IsItemsView()) OpenAdoptWindow();   // pasted files land on the desktop and stay in this frame
+    if (SUCCEEDED(BackgroundMenu(cm))) {
+        if (KeepsFilesOnDesktop() && IsItemsView()) OpenAdoptWindow();   // pasted / new files land on the desktop and stay in this frame
         InvokeVerb(cm.Get(), verb, 0);
+        IUnknown_SetSite(cm.Get(), nullptr);
+        AfterNewItem();   // (NewFolder: Ctrl+Shift+N)
     }
+}
+
+HRESULT Frame::BackgroundMenu(ComPtr<IContextMenu>& out) {
+    out.Reset();
+    IShellFolder* bg = BackgroundFolder();
+    if (!bg || !m_hwnd) return E_FAIL;
+    const HRESULT hr = bg->CreateViewObject(m_hwnd, IID_PPV_ARGS(&out));
+    if (FAILED(hr) || !out) return FAILED(hr) ? hr : E_FAIL;
+    NewMenuSite* site = new NewMenuSite(m_s.id, m_hwnd);
+    IUnknown_SetSite(out.Get(), static_cast<IServiceProvider*>(site));   // (set back to none when the menu is done)
+    site->Release();
+    return S_OK;
+}
+
+void Frame::OnNewItem(PCIDLIST_ABSOLUTE pidl, bool edit) {
+    // (called while the New menu runs - from InvokeCommand: only noted here, shown by AfterNewItem / OnEnumResult)
+    std::wstring path = shell::NameOf(pidl, SIGDN_FILESYSPATH);
+    if (path.empty()) path = shell::NameOf(pidl, SIGDN_DESKTOPABSOLUTEPARSING);
+    if (path.empty()) return;
+    if (!fileops::SamePath(m_newItem.path, path)) m_newItem = NewItem{};   // (it says "select", then "and edit")
+    m_newItem.path = path;
+    m_newItem.edit = m_newItem.edit || edit;
+    m_newItem.until = GetTickCount64() + kNewItemWaitMs;
+}
+
+void Frame::AfterNewItem() {
+    if (m_newItem.path.empty() || !m_hwnd) return;
+    // A desktop item frame keeps what New made on the desktop for it: taken in now, not when Windows reports the new
+    // desktop item (that lists the frame again: OnEnumResult shows it).
+    if (KeepsFilesOnDesktop() && IsItemsView() && shell::IsDesktopItem(m_newItem.path) && !HoldsItem(shell::FoldKey(m_newItem.path))) {
+        App::Get().AssignDesktopItems(this, {m_newItem.path});
+        return;
+    }
+    if (!ShowNewItem()) Refresh();   // listed now (Windows' change notification comes a moment later)
+}
+
+bool Frame::ShowNewItem() {
+    if (m_newItem.path.empty()) return false;
+    if (GetTickCount64() > m_newItem.until || m_state != State::Normal) {
+        m_newItem = NewItem{};
+        return false;
+    }
+    const std::wstring name = fileops::FileNameOf(m_newItem.path);
+    const auto isNew = [&](const Item& it) {
+        if (_wcsicmp(fileops::FileNameOf(it.key).c_str(), name.c_str()) != 0) return false;
+        const std::wstring p = ItemPath(it);
+        return p.empty() ? m_curFsPath.empty() : fileops::SamePath(p, m_newItem.path);   // (a virtual folder: by its name)
+    };
+    // Hidden by what was typed to filter the frame: the filter goes.
+    if (TypeFilterActive() && std::any_of(m_typeHidden.begin(), m_typeHidden.end(), [&](const auto& it) { return isNew(*it); }))
+        SetTypeFilter(std::wstring());
+    for (int i = 0; i < (int)m_items.size(); ++i) {
+        if (!isNew(*m_items[i])) continue;
+        const bool edit = m_newItem.edit;
+        m_newItem = NewItem{};
+        CancelClickRename();
+        SelectOnly(i);
+        if (edit && !m_renameEdit) BeginRename(i);   // (scrolls it into view)
+        else EnsureVisible(i);
+        return true;
+    }
+    return false;
 }
 
 void Frame::BeginRename(int index, bool note) {
@@ -4676,24 +4800,14 @@ void Frame::BeginRename(int index, bool note) {
     }
     MapWindowPoints(m_hwnd, nullptr, reinterpret_cast<POINT*>(&er), 2);
 
-    LOGFONTW lf{};
-    if (!SystemParametersInfoForDpi(SPI_GETICONTITLELOGFONT, sizeof(lf), &lf, 0, m_dpi)) {
-        lf.lfHeight = -MulDiv(9, (int)m_dpi, 72);
-        wcscpy_s(lf.lfFaceName, L"Segoe UI");
-    }
-    m_renameFont = CreateFontIndirectW(&lf);
-
     m_renameEdit = CreateWindowExW(WS_EX_TOOLWINDOW, L"EDIT", name.c_str(), WS_POPUP | WS_BORDER | ES_AUTOHSCROLL,
                                    er.left, er.top, RcW(er), RcH(er), m_hwnd, nullptr, App::Get().Inst(), nullptr);
-    if (!m_renameEdit) {
-        if (m_renameFont) { DeleteObject(m_renameFont); m_renameFont = nullptr; }
-        return;
-    }
-    SendMessageW(m_renameEdit, WM_SETFONT, reinterpret_cast<WPARAM>(m_renameFont), FALSE);
+    if (!m_renameEdit) return;
     m_renameUid = it.uid;
     m_renameTitle = false;
     m_renameNote = note;
     m_notePath = path;
+    UpdateRenameFont();   // (the label's font, as the name is shown)
     if (note) SendMessageW(m_renameEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"A note on this item"));
     ++m_renameSession;
     SetWindowSubclass(m_renameEdit, &Frame::RenameEditProc, 1, reinterpret_cast<DWORD_PTR>(this));
@@ -4768,6 +4882,28 @@ LRESULT CALLBACK Frame::RenameEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
+void Frame::UpdateRenameFont() {
+    if (!m_renameEdit) return;
+    const int len = GetWindowTextLengthW(m_renameEdit);
+    std::wstring text((size_t)len + 1, L'\0');
+    GetWindowTextW(m_renameEdit, text.data(), len + 1);
+    text.resize((size_t)len);
+    // The font the text is shown in: the title's, an item note's (the label font) or the name's (its label's) - or the
+    // font standing in for letters it lacks (canvas.h), so typed Cyrillic looks as it will in the frame.
+    const HFONT base = m_renameTitle ? m_fontTitle : (m_renameNote ? m_fontLabel : LabelFont());
+    const HFONT shown = base ? App::Get().Text().FontFor(base, text) : nullptr;
+    if (m_renameFont && shown == m_renameFontOf) return;
+    LOGFONTW lf{};
+    if (!shown || !GetObjectW(shown, sizeof(lf), &lf)) lf = App::Get().IconTitleFont(m_dpi);
+    lf.lfQuality = DEFAULT_QUALITY;   // (an edit box: drawn as Windows draws its text)
+    HFONT f = CreateFontIndirectW(&lf);
+    if (!f) return;
+    SendMessageW(m_renameEdit, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
+    if (m_renameFont) DeleteObject(m_renameFont);
+    m_renameFont = f;
+    m_renameFontOf = shown;
+}
+
 void Frame::BeginTitleRename() {
     if (!m_hwnd || m_state == State::NeedsFolder) return;
     EndRename(false);
@@ -4790,13 +4926,6 @@ void Frame::BeginTitleRename() {
     }
     MapWindowPoints(m_hwnd, nullptr, reinterpret_cast<POINT*>(&er), 2);
 
-    LOGFONTW lf{};
-    if (!m_fontTitle || !GetObjectW(m_fontTitle, sizeof(lf), &lf)) {
-        lf.lfHeight = -MulDiv(9, (int)m_dpi, 72);
-        wcscpy_s(lf.lfFaceName, L"Segoe UI");
-    }
-    lf.lfQuality = DEFAULT_QUALITY;
-    m_renameFont = CreateFontIndirectW(&lf);
     std::wstring text = m_s.title;
     if (text.empty()) {
         if (IsDesktopFrame()) text = kDesktopItemsTitle;
@@ -4807,14 +4936,12 @@ void Frame::BeginTitleRename() {
                       : m_s.titleAlign == TitleAlign::Center ? ES_CENTER : (m_s.titleAlign == TitleAlign::Right ? ES_RIGHT : ES_LEFT);
     m_renameEdit = CreateWindowExW(WS_EX_TOOLWINDOW, L"EDIT", text.c_str(), WS_POPUP | WS_BORDER | ES_AUTOHSCROLL | align,
                                    er.left, er.top, RcW(er), RcH(er), m_hwnd, nullptr, App::Get().Inst(), nullptr);
-    if (!m_renameEdit) {
-        if (m_renameFont) { DeleteObject(m_renameFont); m_renameFont = nullptr; }
-        return;
-    }
-    SendMessageW(m_renameEdit, WM_SETFONT, reinterpret_cast<WPARAM>(m_renameFont), FALSE);
+    if (!m_renameEdit) return;
     SendMessageW(m_renameEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Frame name"));
     m_renameUid = 0;
     m_renameTitle = true;
+    m_renameNote = false;
+    UpdateRenameFont();   // (the title's font)
     ++m_renameSession;
     SetWindowSubclass(m_renameEdit, &Frame::RenameEditProc, 1, reinterpret_cast<DWORD_PTR>(this));
     ShowWindow(m_renameEdit, SW_SHOW);
@@ -4837,6 +4964,7 @@ void Frame::EndRename(bool commit) {
     const bool hadFocus = GetFocus() == edit;
     DestroyWindow(edit);
     if (m_renameFont) { DeleteObject(m_renameFont); m_renameFont = nullptr; }
+    m_renameFontOf = nullptr;
     if (hadFocus && m_hwnd) SetFocus(m_hwnd);
     const uint32_t uid = m_renameUid;
     m_renameUid = 0;
@@ -4886,8 +5014,17 @@ void Frame::EndRename(bool commit) {
         it.subKey = -1;
         const std::wstring newPath = ItemPath(it);   // its label and note go with it
         if (!oldPath.empty() && !newPath.empty() && newPath != oldPath) App::Get().MoveLabel(oldPath, newPath);
+        const uint32_t renamed = it.uid;
+        const bool wasSelected = it.selected;   // (not when the rename ended with a click on another item)
         SortItems();
         Layout();
+        // Its new name may put it elsewhere in the order: it stays the focused item, in view (not left to be found).
+        for (int i = 0; wasSelected && i < (int)m_items.size(); ++i)
+            if (m_items[i]->uid == renamed) {
+                m_focus = m_anchor = i;
+                EnsureVisible(i);
+                break;
+            }
         Invalidate();
     } else if (newChild) {
         CoTaskMemFree(newChild);
@@ -5225,6 +5362,13 @@ LRESULT Frame::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DF_RENAMEDONE:
         if ((uint32_t)lp == m_renameSession) EndRename(wp != 0);
         return 0;
+    case WM_COMMAND:
+        // The name being typed: letters its font lacks switch the box to the font they are shown in.
+        if (m_renameEdit && reinterpret_cast<HWND>(lp) == m_renameEdit && HIWORD(wp) == EN_CHANGE) {
+            UpdateRenameFont();
+            return 0;
+        }
+        break;
     case WM_DPICHANGED: {
         const UINT newDpi = HIWORD(wp);
         const RECT* sug = reinterpret_cast<const RECT*>(lp);

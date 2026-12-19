@@ -17,6 +17,8 @@
 //                   (read-only: reads the desktop icons' positions many times)
 //   changes         only: files deleted or moved out of a frame's folder (also with its change notifications
 //                   lost) and slow clicks that rename - test folders, nothing on the desktop
+//   names           only: names with letters the label font lacks (a similar font), new items selected and named
+//                   (New, Ctrl+Shift+N) - test folders, nothing on the desktop
 // Mouse input is sent as window messages; the real mouse pointer never moves.
 #include "app.h"
 #include "frame.h"
@@ -299,6 +301,72 @@ public:
         const DWORD took = (DWORD)(GetTickCount64() - t0);
         SendMessageW(f->Hwnd(), WM_LBUTTONUP, keys, lp);
         return took;
+    }
+    // Round 15: label fonts, new items.
+    static HFONT LabelFont(Frame* f) { return f->LabelFont(); }
+    static int LineH(Frame* f) { return f->m_m.lineH; }
+    static const Mask& Label(Frame* f, int i) { return f->m_items[i]->label; }
+    static void BeginRename(Frame* f, int i) { f->BeginRename(i); }
+    static HWND RenameEdit(Frame* f) { return f->m_renameEdit; }
+    static LOGFONTW RenameFont(Frame* f) {   // the rename box's font
+        LOGFONTW lf{};
+        HFONT h = f->m_renameEdit ? reinterpret_cast<HFONT>(SendMessageW(f->m_renameEdit, WM_GETFONT, 0, 0)) : nullptr;
+        if (h) GetObjectW(h, sizeof(lf), &lf);
+        return lf;
+    }
+    static std::wstring RenamingKey(Frame* f) {   // the item whose name is being typed
+        auto it = f->m_byUid.find(f->m_renameUid);
+        return RenamingItem(f) && it != f->m_byUid.end() ? it->second->key : std::wstring();
+    }
+    static int Scroll(Frame* f) { return f->m_scrollTarget; }
+    static void ScrollTo(Frame* f, int y) { f->ScrollTo(y, false); }
+    static int MaxScroll(Frame* f) { return f->MaxScroll(); }
+    static bool InView(Frame* f, int i) {   // item i wholly in the frame's view (where it is scrolled to)
+        if (i < 0 || i >= (int)f->m_items.size()) return false;
+        const RECT& rc = f->m_items[i]->rc;
+        return rc.top >= f->m_scrollTarget && rc.bottom <= f->m_scrollTarget + RcH(f->ViewRect());
+    }
+    static bool Selected(Frame* f, int i) { return i >= 0 && i < (int)f->m_items.size() && f->m_items[i]->selected; }
+    static void NewFolderKey(Frame* f) { f->InvokeOnBackground("NewFolder"); }   // what Ctrl+Shift+N does
+    // The New menu said it made an item: as from the frame's New → (and the select / edit it asked for).
+    static void NewItem(Frame* f, PCIDLIST_ABSOLUTE pidl, bool edit) {
+        f->OnNewItem(pidl, edit);
+        f->AfterNewItem();
+    }
+    // A command of the frame's background menu - by its verb, also in the New submenu - as when it is clicked.
+    static bool BackgroundCommand(Frame* f, const wchar_t* verb) {
+        ComPtr<IContextMenu> cm;
+        if (FAILED(f->BackgroundMenu(cm))) return false;
+        HMENU menu = CreatePopupMenu();
+        constexpr UINT first = 1, last = 0x6FFF;   // (the frame's kShellFirst .. kShellLast)
+        UINT found = 0;
+        if (SUCCEEDED(cm->QueryContextMenu(menu, 0, first, last, CMF_NORMAL))) {
+            ComPtr<IContextMenu3> cm3;
+            cm.As(&cm3);
+            std::function<void(HMENU)> walk = [&](HMENU m) {
+                for (int i = 0; i < GetMenuItemCount(m) && !found; ++i) {
+                    MENUITEMINFOW mii{sizeof(mii)};
+                    mii.fMask = MIIM_ID | MIIM_SUBMENU;
+                    GetMenuItemInfoW(m, i, TRUE, &mii);
+                    if (mii.hSubMenu) {   // (opened: the New menu fills its submenu then)
+                        LRESULT r = 0;
+                        if (cm3) cm3->HandleMenuMsg2(WM_INITMENUPOPUP, reinterpret_cast<WPARAM>(mii.hSubMenu), MAKELPARAM(i, FALSE), &r);
+                        walk(mii.hSubMenu);
+                        continue;
+                    }
+                    wchar_t v[128] = {};
+                    if (mii.wID >= first && mii.wID <= last &&
+                        SUCCEEDED(cm->GetCommandString(mii.wID - first, GCS_VERBW, nullptr, reinterpret_cast<LPSTR>(v), ARRAYSIZE(v))) &&
+                        _wcsicmp(v, verb) == 0)
+                        found = mii.wID;
+                }
+            };
+            walk(menu);
+            if (found) f->HandleMenuCommand(found, cm.Get(), POINT{0, 0}, false);
+        }
+        IUnknown_SetSite(cm.Get(), nullptr);
+        DestroyMenu(menu);
+        return found != 0;
     }
 };
 
@@ -2339,6 +2407,249 @@ static void TestClickRename(const std::wstring& data) {
     Pump(300);
 }
 
+// Ink in a mask: its sum, and the first and last rows with ink (-1: none).
+struct Ink {
+    long long sum = 0;
+    int top = -1, bottom = -1;
+};
+static Ink InkOf(const Mask& m) {
+    Ink r;
+    for (int y = 0; y < m.h; ++y)
+        for (int x = 0; x < m.w; ++x) {
+            const uint8_t v = m.a[(size_t)y * m.w + x];
+            r.sum += v;
+            if (v > 96) {
+                if (r.top < 0) r.top = y;
+                r.bottom = y;
+            }
+        }
+    return r;
+}
+
+// What GDI alone draws (DrawText in the font, Windows' own fallback for letters it lacks): the ink of it.
+static long long GdiInk(HFONT font, const std::wstring& text) {
+    HDC dc = CreateCompatibleDC(nullptr);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = 600;
+    bi.bmiHeader.biHeight = -80;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ ob = SelectObject(dc, bmp), of = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    RECT rc{1, 1, 599, 79};
+    DrawTextW(dc, text.c_str(), (int)text.size(), &rc, DT_SINGLELINE | DT_LEFT | DT_NOPREFIX);
+    GdiFlush();
+    long long sum = 0;
+    const uint32_t* px = static_cast<const uint32_t*>(bits);
+    for (int i = 0; i < 600 * 80; ++i) sum += (px[i] >> 8) & 0xFF;
+    SelectObject(dc, of);
+    SelectObject(dc, ob);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    return sum;
+}
+
+static bool FontInstalled(const wchar_t* face) {
+    LOGFONTW lf{};
+    lf.lfCharSet = DEFAULT_CHARSET;
+    wcscpy_s(lf.lfFaceName, face);
+    bool found = false;
+    HDC dc = GetDC(nullptr);
+    EnumFontFamiliesExW(dc, &lf, [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM lp) -> int {
+        *reinterpret_cast<bool*>(lp) = true;
+        return 0;
+    }, reinterpret_cast<LPARAM>(&found), 0);
+    ReleaseDC(nullptr, dc);
+    return found;
+}
+
+// Names with letters the label font does not have (the user's "Arial Rounded MT Bold" has no Cyrillic): drawn in a
+// similar font that has them - as heavy and as large, on the same baseline - not in Windows' thin, smaller fallback;
+// the rename box types them in the font they are shown in.
+static void TestLabelFonts(const std::wstring& data) {
+    wprintf(L"\n== letters the label font lacks: a similar font, as heavy and as large ==\n");
+    const wchar_t* face = L"Arial Rounded MT Bold";
+    if (!FontInstalled(face) || !FontInstalled(L"Arial")) {
+        wprintf(L"  (skipped: %s or Arial is not installed)\n", face);
+        return;
+    }
+    const std::wstring dir = data + L"\\Fonts";
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    const wchar_t* latin = L"Maiet Code.txt";
+    const wchar_t* mixed = L"Подобрения-KBM.xlsx";
+    const wchar_t* cyrLong = L"Списък на Проектите 2026.xlsx";
+    for (const wchar_t* n : {latin, mixed, cyrLong, L"3 Software.txt", L"Ελληνικά.txt"}) WriteText(dir + L"\\" + n, "x");
+    Frame* f = A().CreateFrame(RECT{260, 300, 760, 560}, dir);
+    if (!f) return;
+    A().UpdateFrames(f->Id(), [&](FrameSettings& s) {
+        s.labelFont = face;
+        s.labelSize = 10;
+    });
+    const bool loaded = PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 5; }, 5000);
+    Check(loaded, L"a frame in %s with Latin, Cyrillic and Greek names", face);
+    if (!loaded) return;
+    Pump(300);
+    TextRenderer& tr = A().Text();
+    const HFONT label = FrameTest::LabelFont(f);
+    const HFONT forLatin = tr.FontFor(label, latin), forMixed = tr.FontFor(label, mixed), forGreek = tr.FontFor(label, L"Ελληνικά.txt");
+    LOGFONTW own{}, si{};
+    GetObjectW(label, sizeof(own), &own);
+    GetObjectW(forMixed, sizeof(si), &si);
+    Check(forLatin == label && forMixed != label && forGreek != label && _wcsicmp(own.lfFaceName, face) == 0 &&
+              _wcsicmp(si.lfFaceName, L"Arial") == 0 && si.lfWeight == FW_BOLD,
+          L"Latin names in %s; a name with Cyrillic - all of it - in %s, weight %ld (it looks bold: weight %ld), Greek too (%d)",
+          own.lfFaceName, si.lfFaceName, si.lfWeight, own.lfWeight, forGreek != label);
+
+    // As large and on the same baseline: a Latin x and a Cyrillic х.
+    Mask xl, xc;
+    tr.Render(label, L"x", 200, 0, DT_SINGLELINE | DT_LEFT | DT_NOPREFIX, xl);
+    tr.Render(label, L"\x0445", 200, 0, DT_SINGLELINE | DT_LEFT | DT_NOPREFIX, xc);
+    const Ink il = InkOf(xl), ic = InkOf(xc);
+    const int hl = il.bottom - il.top + 1, hc = ic.bottom - ic.top + 1;
+    Check(il.top >= 0 && ic.top >= 0 && std::abs(hl - hc) <= 1 && std::abs(il.bottom - ic.bottom) <= 1,
+          L"as large, on the same baseline: x %d px tall (baseline %d), the Cyrillic one %d px (baseline %d)", hl, il.bottom, hc, ic.bottom);
+    // As heavy: the stand-in's own letters weigh what the font's do (n, the same letters in both).
+    Mask nl, nc;
+    tr.Render(label, L"nnnnnnnnnn", 400, 0, DT_SINGLELINE | DT_LEFT | DT_NOPREFIX, nl);
+    tr.Render(forMixed, L"nnnnnnnnnn", 400, 0, DT_SINGLELINE | DT_LEFT | DT_NOPREFIX, nc);
+    const double weight = (double)InkOf(nc).sum / std::max(1LL, InkOf(nl).sum);
+    // What Windows alone drew (the screenshot): the same Cyrillic word much lighter.
+    Mask cw;
+    tr.Render(label, L"Подобрения", 400, 0, DT_SINGLELINE | DT_LEFT | DT_NOPREFIX, cw);
+    const long long now = InkOf(cw).sum, before = GdiInk(label, L"Подобрения");
+    Check(weight > 0.8 && weight < 1.25 && now > before * 13 / 10,
+          L"as heavy: its n's have %.2f of the ink of the font's own; the Cyrillic word has %.2f of the ink Windows' fallback gave it",
+          weight, (double)now / std::max(1LL, before));
+    // A long Cyrillic name still gets its two lines.
+    const int li = FrameTest::IndexOfKey(f, cyrLong);
+    const Ink two = li >= 0 ? InkOf(FrameTest::Label(f, li)) : Ink{};
+    Check(two.top >= 0 && two.bottom - two.top + 1 > FrameTest::LineH(f) * 3 / 2,
+          L"a long Cyrillic name in two lines (%d px of text, lines of %d px)", two.bottom - two.top + 1, FrameTest::LineH(f));
+    FrameTest::Capture(f, g_work + L"\\17_label_fonts.png");
+
+    // The rename box: the name's own font - and the stand-in as soon as such letters are typed.
+    const int lat = FrameTest::IndexOfKey(f, latin), cyr = FrameTest::IndexOfKey(f, mixed);
+    FrameTest::SetInUse(f, true);
+    FrameTest::BeginRename(f, lat);
+    const LOGFONTW e1 = FrameTest::RenameFont(f);
+    FrameTest::SetRenameText(f, L"Тест.txt");
+    const LOGFONTW e2 = FrameTest::RenameFont(f);
+    FrameTest::EndRename(f, false);
+    FrameTest::BeginRename(f, cyr);
+    const LOGFONTW e3 = FrameTest::RenameFont(f);
+    FrameTest::EndRename(f, false);
+    Check(_wcsicmp(e1.lfFaceName, face) == 0 && e1.lfHeight == own.lfHeight && _wcsicmp(e2.lfFaceName, L"Arial") == 0 &&
+              _wcsicmp(e3.lfFaceName, L"Arial") == 0 && FileExists(dir + L"\\" + latin),
+          L"the rename box: %s (%ld) for a Latin name, %s once Cyrillic is typed, %s for a Cyrillic name", e1.lfFaceName, e1.lfHeight,
+          e2.lfFaceName, e3.lfFaceName);
+    A().RemoveFrame(f, false);
+    Pump(300);
+}
+
+// New → Folder, New → Text Document and Ctrl+Shift+N: the new item is selected, scrolled into view and its name can be
+// typed, as in Explorer (Windows' New menu tells the frame which item it made); its new name keeps it in view.
+static void TestNewItems(const std::wstring& data) {
+    wprintf(L"\n== a new folder or file: selected, in view, its name typed ==\n");
+    const std::wstring dir = data + L"\\NewItems";
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    for (int i = 1; i <= 40; ++i) {
+        wchar_t n[32];
+        swprintf_s(n, L"file %02d.txt", i);
+        WriteText(dir + L"\\" + n, "x");
+    }
+    Frame* f = A().CreateFrame(RECT{260, 300, 700, 520}, dir);   // (small: it scrolls)
+    if (!f) return;
+    A().UpdateFrames(f->Id(), [](FrameSettings& s) { s.foldersFirst = false; });   // a new folder sorts by its name
+    const bool loaded = PumpUntil([&] { return FrameTest::Loaded(f) && FrameTest::ItemCount(f) == 40; }, 5000);
+    Check(loaded && FrameTest::MaxScroll(f) > 0, L"a frame with 40 files that scrolls (%d)", FrameTest::MaxScroll(f));
+    if (!loaded) return;
+    Pump(300);
+
+    // Ctrl+Shift+N, scrolled to the top: "New folder" goes after "file 40.txt" - out of view. (What the key does: the
+    // keys held can't be faked here - the frames share their input state with Explorer's desktop.)
+    FrameTest::ScrollTo(f, 0);
+    FrameTest::SetInUse(f, true);
+    FrameTest::NewFolderKey(f);
+    bool renaming = PumpUntil([&] { return FrameTest::RenamingItem(f); }, 5000);
+    int ni = FrameTest::IndexOfKey(f, L"New folder");
+    Check(FileExists(dir + L"\\New folder") && renaming && FrameTest::RenamingKey(f) == L"New folder" &&
+              FrameTest::RenameText(f) == L"New folder" && ni == 40 && FrameTest::Focus(f) == ni && FrameTest::Selected(f, ni) &&
+              FrameTest::SelectedCount(f) == 1 && FrameTest::InView(f, ni) && FrameTest::Scroll(f) > 0 &&
+              GetFocus() == FrameTest::RenameEdit(f),
+          L"Ctrl+Shift+N: \"New folder\" made, selected (%d of %d), focused, scrolled into view (%d, scroll %d), its name typed (%d: \"%s\")",
+          FrameTest::Selected(f, ni), FrameTest::SelectedCount(f), FrameTest::InView(f, ni), FrameTest::Scroll(f), renaming,
+          FrameTest::RenameText(f).c_str());
+    // Its new name puts it at the top: still the selected, focused item - in view there.
+    FrameTest::SetRenameText(f, L"a Software 3");
+    FrameTest::EndRename(f, true);
+    const bool moved = PumpUntil([&] { return FileExists(dir + L"\\a Software 3") && FrameTest::IndexOfKey(f, L"a Software 3") == 0; }, 5000);
+    Pump(300);
+    ni = FrameTest::IndexOfKey(f, L"a Software 3");
+    Check(moved && ni == 0 && FrameTest::Focus(f) == 0 && FrameTest::Selected(f, 0) && FrameTest::InView(f, 0) && FrameTest::Scroll(f) == 0,
+          L"named \"a Software 3\": first in the order, still selected and focused, scrolled back to it (scroll %d)", FrameTest::Scroll(f));
+
+    // New → Text Document from the frame's menu (scrolled away from where it lands): its name without the extension.
+    FrameTest::ScrollTo(f, FrameTest::MaxScroll(f));
+    const bool invoked = FrameTest::BackgroundCommand(f, L".txt");
+    renaming = PumpUntil([&] { return FrameTest::RenamingItem(f); }, 5000);
+    DWORD s0 = 0, s1 = 0;
+    if (FrameTest::RenameEdit(f)) SendMessageW(FrameTest::RenameEdit(f), EM_GETSEL, reinterpret_cast<WPARAM>(&s0), reinterpret_cast<LPARAM>(&s1));
+    ni = FrameTest::IndexOfKey(f, L"New Text Document.txt");
+    Check(invoked && renaming && FrameTest::RenamingKey(f) == L"New Text Document.txt" && s0 == 0 && s1 == 17 && FrameTest::InView(f, ni) &&
+              FrameTest::Focus(f) == ni,
+          L"New → Text Document: its name typed, the name without .txt selected (%lu-%lu), in view (%d)", s0, s1, FrameTest::InView(f, ni));
+    FrameTest::EndRename(f, false);   // (Esc: it keeps its name)
+    Pump(200);
+    Check(FileExists(dir + L"\\New Text Document.txt") && FrameTest::Selected(f, FrameTest::IndexOfKey(f, L"New Text Document.txt")),
+          L"Esc: \"New Text Document.txt\" stays, selected");
+
+    // Only "select it" (a new shortcut - its wizard names it): selected and in view, its name not typed.
+    WriteText(dir + L"\\made by a wizard.txt", "x");
+    PIDLIST_ABSOLUTE made = ILCreateFromPathW((dir + L"\\made by a wizard.txt").c_str());
+    FrameTest::ScrollTo(f, 0);
+    if (made) FrameTest::NewItem(f, made, false);
+    ILFree(made);
+    const bool selected = PumpUntil([&] {
+        const int i = FrameTest::IndexOfKey(f, L"made by a wizard.txt");
+        return i >= 0 && FrameTest::Focus(f) == i && FrameTest::Selected(f, i);
+    }, 5000);
+    Pump(200);
+    Check(selected && !FrameTest::RenamingItem(f) && FrameTest::InView(f, FrameTest::IndexOfKey(f, L"made by a wizard.txt")),
+          L"told only to select it: selected and in view, not renamed (%d)", FrameTest::RenamingItem(f));
+    A().RemoveFrame(f, false);
+    Pump(300);
+
+    // A desktop item frame with a folder of its own: New → Folder goes into its folder, at the end of its order.
+    const DesktopStore store = A().Global().desktopStore;
+    A().Global().desktopStore = DesktopStore::Folder;
+    Frame* o = A().CreateFrame(RECT{300, 650, 760, 930}, L"", FrameKind::DesktopItems);
+    A().Global().desktopStore = store;
+    if (!o || !o->HasOwnFolder()) {
+        Check(false, L"a desktop item frame with a folder of its own");
+        return;
+    }
+    const std::wstring folder = o->Settings().folder;
+    WriteText(folder + L"\\DFTEST-one.txt", "x");
+    PumpUntil([&] { return FrameTest::Loaded(o) && FrameTest::ItemCount(o) == 1; }, 6000);
+    FrameTest::SetInUse(o, true);
+    const bool viaMenu = FrameTest::BackgroundCommand(o, L"NewFolder");
+    renaming = PumpUntil([&] { return FrameTest::RenamingItem(o); }, 5000);
+    Check(viaMenu && renaming && FrameTest::RenamingKey(o) == L"New folder" && FrameTest::Shown(o) == L"DFTEST-one.txt | New folder",
+          L"its own folder: New → Folder at the end of its order, its name typed (%s)", FrameTest::Shown(o).c_str());
+    FrameTest::SetRenameText(o, L"DFTEST-folder");
+    FrameTest::EndRename(o, true);
+    const bool kept = PumpUntil([&] { return fileops::FolderExists(folder + L"\\DFTEST-folder") && FrameTest::Shown(o) == L"DFTEST-one.txt | DFTEST-folder"; }, 5000);
+    Check(kept, L"named: it keeps its place (%s)", FrameTest::Shown(o).c_str());
+    DeleteFileW((folder + L"\\DFTEST-one.txt").c_str());   // (an empty frame folder goes with its frame)
+    RemoveDirectoryW((folder + L"\\DFTEST-folder").c_str());
+    AppTest::RemoveNow(o->Id(), false);
+    Pump(300);
+}
+
 // Desktop item frames that keep their files in a folder of their own - with stand-ins for desktop files (files in
 // a test folder): nothing on the real desktop changes.
 static void TestOwnFolders() {
@@ -3097,7 +3408,7 @@ static void TestAddin() {
 int wmain(int argc, wchar_t** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (argc < 2) {
-        wprintf(L"usage: features_test <empty work folder> [safe|desktop|windows|addin|explorer|changes]\n");
+        wprintf(L"usage: features_test <empty work folder> [safe|desktop|windows|addin|explorer|changes|names]\n");
         return 2;
     }
     g_work = argv[1];
@@ -3149,6 +3460,14 @@ int wmain(int argc, wchar_t** argv) {
         wprintf(L"\nRESULT: %d passed, %d failed\n", g_pass, g_fail);
         return g_fail ? 1 : 0;
     }
+    if (phase == L"names") {   // only: letters the label font lacks, new items named
+        TestLabelFonts(data);
+        TestNewItems(data);
+        app.Shutdown();
+        OleUninitialize();
+        wprintf(L"\nRESULT: %d passed, %d failed\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
     TestCrashMarker(marker);
     TestQuickHide();
     TestPeek();
@@ -3174,6 +3493,8 @@ int wmain(int argc, wchar_t** argv) {
     TestDrawMenu();
     TestMoveMenu();
     TestOwnFolders();
+    TestLabelFonts(data);
+    TestNewItems(data);
     TestSettingsPages();
     if (phase == L"windows") TestOpenWindows(data);
     if (phase == L"addin") TestAddin();

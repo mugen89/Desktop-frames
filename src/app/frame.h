@@ -156,6 +156,11 @@ public:
     void OnTitleIconResult(uint32_t folderGen, ImagePtr img);
     void OnInfoTipResult(uint32_t folderGen, uint32_t uid, const std::wstring& tip);
 
+    // Windows' New menu made an item where the frame's New / Ctrl+Shift+N put it (it says so while it runs, through
+    // the menu's site - see NewMenuSite in frame.cpp): once listed, it is selected, scrolled into view and - `edit`, as
+    // for a new folder or file but not a shortcut (its wizard names it) - its name can be typed, as in Explorer.
+    void OnNewItem(PCIDLIST_ABSOLUTE pidl, bool edit);
+
     // drag & drop target support (used by FrameDropTarget)
     bool AcceptsDrops() const { return m_state == State::Normal && m_folder; }
     int DropIndexAt(POINT screenPt) const;          // item index that accepts drops, or -1 = background
@@ -341,6 +346,17 @@ private:
     void OpenAdoptWindow();                                // keep desktop items created in the next seconds
     void PruneMissingItems(const std::unordered_set<std::wstring>& present);
     IShellFolder* BackgroundFolder() const;                // where New / Paste / drops on the background go
+    // The background's shell menu (New, Paste ...), with the site that hears from the New menu (OnNewItem).
+    HRESULT BackgroundMenu(ComPtr<IContextMenu>& out);
+    // A new item (OnNewItem) waiting to be listed; ShowNewItem: selected (and renamed) once it is - false: not yet.
+    struct NewItem {
+        std::wstring path;
+        bool edit = false;
+        ULONGLONG until = 0;
+    };
+    NewItem m_newItem;
+    void AfterNewItem();                                   // right after the command that made it
+    bool ShowNewItem();
 
     // shell operations
     void OpenSelection();
@@ -354,6 +370,9 @@ private:
     void InvokeOnBackground(const char* verb);
     void InvokeVerb(IContextMenu* cm, const char* verb, DWORD mask);
     void BeginRename(int index, bool note = false);   // note: edits the item's note instead of its name
+    // Names are typed in the font they are shown in (the label's, or the font standing in for letters it lacks).
+    HFONT LabelFont() const { return m_s.view == ViewMode::Tiles ? m_fontLabelBold : m_fontLabel; }
+    void UpdateRenameFont();                          // the text typed so far: its font
     std::wstring ItemPath(const Item& it) const;      // full path (labels and notes are kept by it); "" = none
     void UpdateTag(Item& it);
     void RenderTag(Canvas& c, const Item& it, int ix, int iy, int icon);
@@ -473,6 +492,7 @@ private:
     uint32_t m_renameSession = 0;
     std::wstring m_renameOriginal;
     HFONT m_renameFont = nullptr;
+    HFONT m_renameFontOf = nullptr;   // an item's name or note: the shown font m_renameFont was made from
 
     ComPtr<IContextMenu2> m_cm2;
     ComPtr<IContextMenu3> m_cm3;

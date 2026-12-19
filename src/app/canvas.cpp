@@ -309,12 +309,240 @@ Image Canvas::Snapshot() const {
 // ---------------------------------------------------------------------------------------------
 // TextRenderer
 // ---------------------------------------------------------------------------------------------
+namespace {
+
+// The letters that count when looking for a font that has them: not spaces, controls, joiners or direction marks, not
+// symbols, arrows and emoji (no text font has those - Windows draws them, as it always did), not private use (icons).
+bool CountsAsLetter(wchar_t c) {
+    if (c <= 0x20 || (c >= 0x7F && c <= 0xA0) || c == 0xAD) return false;
+    if ((c >= 0x2000 && c <= 0x200F) || (c >= 0x2028 && c <= 0x202F) || (c >= 0x205F && c <= 0x206F)) return false;
+    if (c >= 0x2190 && c <= 0x2BFF) return false;   // arrows, math, technical, shapes, symbols, dingbats
+    if (c >= 0xD800 && c <= 0xF8FF) return false;   // surrogates (emoji ...), private use
+    if ((c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF || c >= 0xFFF0) return false;
+    return true;
+}
+
+std::wstring LogFontKey(const LOGFONTW& lf) {
+    wchar_t buf[160];
+    swprintf_s(buf, L"%ls|%ld|%ld|%ld|%d|%d|%d", lf.lfFaceName, lf.lfHeight, lf.lfWidth, lf.lfWeight, (int)lf.lfItalic,
+               (int)lf.lfQuality, (int)lf.lfCharSet);
+    return buf;
+}
+
+int CALLBACK FaceFoundProc(const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM lp) {
+    *reinterpret_cast<bool*>(lp) = true;
+    return 0;
+}
+
+bool FontInstalled(HDC dc, const std::wstring& face) {
+    static std::unordered_map<std::wstring, bool> known;   // (UI thread)
+    std::wstring key = face;
+    for (wchar_t& c : key) c = (wchar_t)towlower(c);
+    auto it = known.find(key);
+    if (it != known.end()) return it->second;
+    bool found = false;
+    if (face.size() < LF_FACESIZE) {
+        LOGFONTW lf{};
+        lf.lfCharSet = DEFAULT_CHARSET;
+        wcscpy_s(lf.lfFaceName, face.c_str());
+        EnumFontFamiliesExW(dc, &lf, &FaceFoundProc, reinterpret_cast<LPARAM>(&found), 0);
+    }
+    return known[key] = found;
+}
+
+// How a font looks, per em: how thick its strokes are ('l' across its middle) and how tall its small letters ('x').
+// Measured large, from the outlines GDI draws (with its own bolding, when it makes a font bolder). 0 = not known.
+struct Shape {
+    float stem = 0.f, xh = 0.f;
+};
+constexpr int kShapeEm = 256;
+
+Shape MeasureShape(HDC dc, LOGFONTW lf) {
+    lf.lfHeight = -kShapeEm;
+    lf.lfWidth = 0;
+    Shape s;
+    HFONT f = CreateFontIndirectW(&lf);
+    if (!f) return s;
+    HGDIOBJ old = SelectObject(dc, f);
+    const MAT2 m{{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+    GLYPHMETRICS gm{};
+    const DWORD n = GetGlyphOutlineW(dc, L'l', GGO_GRAY8_BITMAP, &gm, 0, nullptr, &m);
+    if (n != GDI_ERROR && n > 0) {
+        std::vector<uint8_t> buf(n);
+        if (GetGlyphOutlineW(dc, L'l', GGO_GRAY8_BITMAP, &gm, n, buf.data(), &m) != GDI_ERROR && gm.gmBlackBoxY > 0) {
+            const size_t pitch = (gm.gmBlackBoxX + 3) & ~3u, row = gm.gmBlackBoxY / 2;
+            if ((row + 1) * pitch <= buf.size()) {
+                int sum = 0;   // (levels 0..64)
+                for (size_t x = 0; x < gm.gmBlackBoxX; ++x) sum += buf[row * pitch + x];
+                s.stem = sum / 64.f / kShapeEm;
+            }
+        }
+    }
+    GLYPHMETRICS gx{};
+    if (GetGlyphOutlineW(dc, L'x', GGO_METRICS, &gx, 0, nullptr, &m) != GDI_ERROR) s.xh = (float)gx.gmBlackBoxY / kShapeEm;
+    SelectObject(dc, old);
+    DeleteObject(f);
+    return s;
+}
+
+// How many of `chars` the font selected into `dc` has (-1: it cannot tell).
+int GlyphsFound(HDC dc, const std::wstring& chars) {
+    std::vector<WORD> idx(chars.size());
+    if (GetGlyphIndicesW(dc, chars.c_str(), (int)chars.size(), idx.data(), GGI_MARK_NONEXISTING_GLYPHS) == GDI_ERROR) return -1;
+    return (int)std::count_if(idx.begin(), idx.end(), [](WORD g) { return g != 0xFFFF; });
+}
+
+} // namespace
+
 TextRenderer::~TextRenderer() {
+    for (auto& kv : m_looks)
+        for (auto& s : kv.second.standIns)
+            if (s.font) DeleteObject(s.font);
     if (m_dc) {
         if (m_oldBmp) SelectObject(m_dc, m_oldBmp);
         DeleteDC(m_dc);
     }
     if (m_bmp) DeleteObject(m_bmp);
+}
+
+TextRenderer::Look& TextRenderer::LookOf(HFONT font) {
+    LOGFONTW lf{};
+    GetObjectW(font, sizeof(lf), &lf);
+    const std::wstring key = LogFontKey(lf);
+    auto it = m_looks.find(key);
+    if (it != m_looks.end()) return it->second;
+    Look& look = m_looks[key];
+    HGDIOBJ old = SelectObject(m_dc, font);
+    TEXTMETRICW tm{};
+    if (GetTextMetricsW(m_dc, &tm)) {
+        look.ascent = tm.tmAscent;
+        look.lineH = tm.tmHeight;
+    }
+    SelectObject(m_dc, old);
+    return look;
+}
+
+void TextRenderer::MakeStandIns(HFONT font, Look& look) {
+    look.standInsMade = true;
+    LOGFONTW lf{};
+    if (!GetObjectW(font, sizeof(lf), &lf)) return;
+    HGDIOBJ old = SelectObject(m_dc, font);
+    TEXTMETRICW tm{};
+    GetTextMetricsW(m_dc, &tm);
+    wchar_t face[LF_FACESIZE] = {};
+    GetTextFaceW(m_dc, LF_FACESIZE, face);
+    SelectObject(m_dc, old);
+    const int em = lf.lfHeight < 0 ? -lf.lfHeight : std::max(1, (int)(tm.tmHeight - tm.tmInternalLeading));
+    const Shape own = MeasureShape(m_dc, lf);
+
+    // The fonts that may stand in, the most similar first: its family without its last words ("Arial Rounded MT Bold"
+    // -> "Arial"), a common font of its kind, the desktop's icon font (Segoe UI: Windows links it to the fonts of
+    // further scripts), a font with many scripts.
+    std::vector<std::wstring> faces;
+    const auto add = [&](const std::wstring& f) {
+        if (f.empty() || _wcsicmp(f.c_str(), face) == 0) return;
+        for (const auto& x : faces)
+            if (_wcsicmp(x.c_str(), f.c_str()) == 0) return;
+        if (FontInstalled(m_dc, f)) faces.push_back(f);
+    };
+    std::wstring base = face;
+    for (size_t sp = base.rfind(L' '); sp != std::wstring::npos && sp > 0; sp = base.rfind(L' ')) {
+        base.resize(sp);
+        add(base);
+    }
+    const BYTE kind = tm.tmPitchAndFamily & 0xF0;
+    const bool monospace = !(tm.tmPitchAndFamily & TMPF_FIXED_PITCH);   // (the bit set means a variable pitch)
+    if (monospace || kind == FF_MODERN) {
+        add(L"Consolas");
+        add(L"Courier New");
+    } else if (kind == FF_ROMAN) {
+        add(L"Times New Roman");
+    } else {
+        add(L"Arial");
+    }
+    LOGFONTW icon{};
+    std::wstring iconFace = L"Segoe UI";
+    if (SystemParametersInfoW(SPI_GETICONTITLELOGFONT, sizeof(icon), &icon, 0) && icon.lfFaceName[0]) iconFace = icon.lfFaceName;
+    add(iconFace);
+    add(L"Microsoft Sans Serif");
+
+    for (const auto& f : faces) {
+        LOGFONTW s = lf;
+        wcsncpy_s(s.lfFaceName, f.c_str(), _TRUNCATE);
+        s.lfCharSet = DEFAULT_CHARSET;
+        s.lfPitchAndFamily = 0;
+        s.lfWidth = 0;
+        // As heavy as the font looks - its weight number can say otherwise ("Arial Rounded MT Bold" is "regular").
+        // Its own weights first: a made-bolder one only when it is clearly closer.
+        int weight = lf.lfWeight >= FW_SEMIBOLD ? FW_BOLD : FW_NORMAL;
+        Shape shape{};
+        if (own.stem > 0.f) {
+            float best = 1e9f;
+            for (int w : {FW_NORMAL, FW_BOLD, FW_SEMIBOLD}) {
+                s.lfWeight = w;
+                const Shape c = MeasureShape(m_dc, s);
+                if (c.stem <= 0.f) continue;
+                const float d = std::fabs(c.stem - own.stem);
+                if (d < best - 0.004f) {
+                    best = d;
+                    weight = w;
+                    shape = c;
+                }
+            }
+        }
+        s.lfWeight = weight;
+        if (shape.xh <= 0.f) shape = MeasureShape(m_dc, s);
+        // As large as it looks: its small letters as tall.
+        float size = (float)em;
+        if (own.xh > 0.f && shape.xh > 0.f) size = std::clamp(em * own.xh / shape.xh, em * 0.8f, em * 1.25f);
+        s.lfHeight = -std::max(1, (int)std::lround(size));
+        StandIn si;
+        si.face = f;
+        si.font = CreateFontIndirectW(&s);
+        if (!si.font) continue;
+        HGDIOBJ o = SelectObject(m_dc, si.font);
+        TEXTMETRICW st{};
+        GetTextMetricsW(m_dc, &st);
+        SelectObject(m_dc, o);
+        si.ascent = st.tmAscent;
+        si.lineH = st.tmHeight;
+        if (_wcsicmp(f.c_str(), iconFace.c_str()) == 0) look.lastResort = (int)look.standIns.size();
+        look.standIns.push_back(std::move(si));
+    }
+}
+
+HFONT TextRenderer::FontFor(HFONT font, const std::wstring& text) {
+    if (!font || text.empty()) return font;
+    // The letters to look up, each once (every text font has the plain ASCII ones).
+    std::wstring need;
+    for (wchar_t c : text)
+        if (c > 0x7E && CountsAsLetter(c) && need.find(c) == std::wstring::npos) need += c;
+    if (need.empty() || !Ensure(1, 1)) return font;
+    Look& look = LookOf(font);
+    HGDIOBJ old = SelectObject(m_dc, font);
+    std::wstring missing;
+    std::vector<WORD> idx(need.size());
+    const bool known = GetGlyphIndicesW(m_dc, need.c_str(), (int)need.size(), idx.data(), GGI_MARK_NONEXISTING_GLYPHS) != GDI_ERROR;
+    SelectObject(m_dc, old);
+    if (!known) return font;   // (not an outline font: it cannot tell)
+    for (size_t i = 0; i < need.size(); ++i)
+        if (idx[i] == 0xFFFF) missing += need[i];
+    if (missing.empty()) return font;
+    if (!look.standInsMade) MakeStandIns(font, look);
+    // The first that has them all; else the one with the most of them; none: the icon font (Windows links it on).
+    int best = -1, bestCount = 0;
+    for (size_t i = 0; i < look.standIns.size(); ++i) {
+        HGDIOBJ o = SelectObject(m_dc, look.standIns[i].font);
+        const int found = GlyphsFound(m_dc, missing);
+        SelectObject(m_dc, o);
+        if (found == (int)missing.size()) return look.standIns[i].font;
+        if (found > bestCount) {
+            best = (int)i;
+            bestCount = found;
+        }
+    }
+    if (best >= 0) return look.standIns[best].font;
+    return look.lastResort >= 0 ? look.standIns[look.lastResort].font : font;
 }
 
 bool TextRenderer::Ensure(int w, int h) {
@@ -357,7 +585,7 @@ int TextRenderer::LineHeight(HFONT font) {
 
 int TextRenderer::TextWidth(HFONT font, const std::wstring& text, int charExtra) {
     if (text.empty() || !Ensure(1, 1)) return 0;
-    HGDIOBJ o = SelectObject(m_dc, font);
+    HGDIOBJ o = SelectObject(m_dc, FontFor(font, text));
     SetTextCharacterExtra(m_dc, charExtra);
     SIZE sz{};
     GetTextExtentPoint32W(m_dc, text.c_str(), (int)text.size(), &sz);
@@ -370,6 +598,18 @@ void TextRenderer::Render(HFONT font, const std::wstring& text, int layoutW, int
     out.w = out.h = 0;
     out.a.clear();
     if (text.empty() || layoutW <= 0 || !Ensure(1, 1)) return;
+    // A font standing in (letters the font lacks): on the font's baseline, with as many lines as the font would have.
+    int shift = 0;
+    if (const HFONT use = FontFor(font, text); use != font) {
+        const Look& own = LookOf(font);
+        for (const StandIn& s : own.standIns)
+            if (s.font == use) {
+                if (maxH > 0 && own.lineH > 0 && s.lineH > 0 && maxH >= own.lineH) maxH = maxH / own.lineH * s.lineH;
+                shift = std::clamp(own.ascent - s.ascent, -2, 3);
+                break;
+            }
+        font = use;
+    }
     HGDIOBJ oldFont = SelectObject(m_dc, font);
     SetTextCharacterExtra(m_dc, charExtra);   // (reset below: the DC is shared)
     struct ResetExtra {
@@ -389,11 +629,12 @@ void TextRenderer::Render(HFONT font, const std::wstring& text, int layoutW, int
     const int w = (fmt & (DT_CENTER | DT_RIGHT)) ? layoutW : std::min<int>(textW, layoutW);
     int h = rc.bottom;
     if (maxH > 0) h = std::min(h, maxH);
-    if (w <= 0 || h <= 0) { SelectObject(m_dc, oldFont); return; }
-    const int bw = w + 2, bh = h + 2;
+    if (w <= 0 || h <= 0 || h + shift <= 0) { SelectObject(m_dc, oldFont); return; }
+    // (shift < 0: the stand-in's top rows - its room above the capitals - are left out)
+    const int bw = w + 2, bh = h + shift + 2;
     if (!Ensure(bw, bh)) { SelectObject(m_dc, oldFont); return; }
     for (int y = 0; y < bh; ++y) memset(m_px + (size_t)y * m_w, 0, (size_t)bw * 4);
-    RECT dr{1, 1, 1 + w, 1 + h};
+    RECT dr{1, 1 + shift, 1 + w, 1 + shift + h};
     DrawTextW(m_dc, text.c_str(), (int)text.size(), &dr, fmt & ~DT_CALCRECT);
     GdiFlush();
     out.w = bw; out.h = bh;

@@ -992,3 +992,76 @@ Not verified / notes:
   covered (Desktop + Public Desktop are in their folder watch).
 - Explorer's refusals: restarting Explorer (or signing out) may well clear them - not tried here.
 - Committed with this round: the v1.10.0 release line and the wrap-up note above, and `feature-ideas.md`.
+
+Published on the user's request ("once done commit and publish"): committed as `c296857` on `round14`,
+fast-forwarded into `main`, pushed and released as **v1.10.1** with `tools\release.ps1` and hand-written notes
+(`DeskFramesSetup.exe` 2,183,168 bytes, SHA-256 `f9031444…`, the same as the local build). `update_test online` 25/25
+against the release. Not committed yet: this line.
+
+## Session 12 – 2026-12-19 (home, round 15)
+
+### User testing notes (round 15 input)
+
+1. A screenshot of a frame (*Seed*, `G:\Seed`) in the label font *Arial Rounded MT Bold* 10 pt: "we need to fix
+   inconsistent fonts" – Cyrillic names (and the Cyrillic half of "Подобрения-KBM.xlsx") came thin and smaller next
+   to the bold Latin names.
+2. "upon creating new file/folder it should be automatically selected for rename and focused. currently when i create
+   new folder it goes in the fold and i need to find it" – and: "after you are done commit and publish a release".
+
+### Round 15 – one font per name, new items named at once (version 1.10.2)
+
+**What was wrong (1)**: *Arial Rounded MT Bold* has no Cyrillic letters (and calls itself weight 400, "regular",
+though it looks bold). GDI drew the letters it lacks in a font of Windows' choosing (font fallback) – regular and
+smaller – so a name could change fonts in the middle of a word.
+
+**The fix**: `TextRenderer::FontFor` (`canvas.*`): a text with letters its font lacks (`GetGlyphIndicesW`; spaces,
+symbols, emoji and private-use icons don't count) is drawn – all of it, so a name never mixes two fonts – in a
+similar font that has them: the family without its last words ("Arial Rounded MT Bold" → "Arial"), a common font
+of its kind (Arial; Times New Roman for serif fonts, Consolas / Courier New for monospaced ones), the desktop's icon
+font (Segoe UI – Windows links it to the fonts of further scripts; also the last resort), Microsoft Sans Serif. Each
+stand-in is made as heavy as the font looks (the width of the stroke of `l`, measured from the outline at 256 px:
+the regular, bold or GDI-bolded weight that comes closest – Arial Bold for Arial Rounded MT Bold), as large (its `x`
+as tall) and on the font's baseline; a label keeps its number of lines. It covers every text the frames draw (names,
+titles, tabs, notes, group headings, the type-filter strip) and `TextWidth`. The box in which a name is typed now has
+the font the name is shown in (it had the system icon font) – the stand-in as soon as such letters are typed
+(`Frame::UpdateRenameFont`, on `EN_CHANGE`).
+
+**New items (2)**: Windows' *New* menu tells its *site* which item it made – `INewMenuClient::SelectAndEditItem`
+(asked for through `IServiceProvider`, `SID_SNewMenuClient`): "select it" and, for a folder or a file, "and edit its
+name" (a new shortcut: select only – its wizard names it). Explorer's folder windows and the file dialogs are such
+sites; a frame's background menu had none, so the new item just appeared somewhere in the sorted order. Found with a
+probe: both calls come synchronously inside `InvokeCommand`, the item already on disk. Now `NewMenuSite`
+(`frame.cpp`) is the site of the background menu (`Frame::BackgroundMenu`, for the frame menu and
+`InvokeOnBackground`); `Frame::OnNewItem` notes the item, right after the command it is listed (`AfterNewItem`: a
+refresh unless it is listed already; a desktop item frame that keeps its files on the desktop takes it in), and once
+listed it is selected, focused, scrolled into view and – unless "select only" – its name is open for typing
+(`ShowNewItem`, also from `OnEnumResult`; a type filter that hides it goes; given up after 10 s). **Ctrl+Shift+N**
+makes a new folder (the menu's `NewFolder` verb), as in Explorer. A renamed item stays the focused item and is
+scrolled into view wherever its new name sorts it (it could leave the view).
+
+Verified: `features_test names` (new phase: only these tests) 46/46 – a frame in Arial Rounded MT Bold: Latin names
+keep it; a name with Cyrillic, all of it, in Arial weight 700 (Greek too); a Latin `x` and a Cyrillic `х` equally
+tall on the same baseline; the stand-in's strokes have 1.05 of the ink of the font's own, the Cyrillic word 2.67
+times the ink Windows' fallback gave it; a long Cyrillic name in two lines; the rename box in the label font, in
+Arial once Cyrillic is typed (the frame saved as a picture and looked at); new items in a scrolled frame of 40 files
+(`foldersFirst` off, so the new folder sorts last, out of view): Ctrl+Shift+N's command → "New folder" made, the
+only selected item, focused, scrolled into view, its name open with the keyboard focus; named "a Software 3" → first
+in the order, still selected and focused, scrolled back up to it; *New → Text Document* through the frame's real
+background menu (its *New* submenu opened) → its name open with "New Text Document" selected (not `.txt`), `Esc`
+keeps it, selected; told "select it" only (as for a shortcut) → selected and in view, not renamed; a desktop item
+frame with a folder of its own: *New → Folder* at the end of its order, its name open, the new name keeps its place.
+On the final build also `features_test safe` 280/280 (the new tests are in it too), `features_test changes`
+57/57, `tabs_test tabs` 69/69, `update_test local` 48/48 (it says "current version is 1.10.2").
+
+Not verified / notes:
+- The keys of Ctrl+Shift+N: the test runs the command the key runs – held keys can't be faked there (the frames share
+  their input state with Explorer's desktop window: `SetKeyboardState` was undone; a separate probe showed it works
+  in a plain process).
+- *New* in a desktop item frame that keeps its files on the desktop: not run (it makes a folder on the real desktop);
+  the path: the adopt window, `AssignDesktopItems`, the listing then selects it.
+- *New → Shortcut*: its wizard was not run in the tests (the probe saw "select" only for it).
+- Fonts: tried with the user's Arial Rounded MT Bold; other fonts that lack letters take the same way. Letters that
+  none of the stand-ins has are left to Windows, as before.
+- A name with such letters shows its Latin part in the stand-in too (Arial Bold, not Arial Rounded): one font per
+  name.
+- Committed with this round: the v1.10.1 release line above.

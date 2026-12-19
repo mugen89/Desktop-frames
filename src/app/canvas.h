@@ -71,6 +71,9 @@ private:
 };
 
 // Renders text into coverage masks using a shared scratch DIB.
+// A text with letters its font does not have (a Cyrillic name in a font with Latin letters only) is drawn - all of it,
+// so a name never mixes two fonts - in a similar font that has them, as heavy and as large as the font looks, on its
+// baseline. (Left to GDI, just those letters came in a thin, smaller font.) What no such font has is left to Windows.
 class TextRenderer {
 public:
     ~TextRenderer();
@@ -81,13 +84,30 @@ public:
     void Render(HFONT font, const std::wstring& text, int layoutW, int maxH, UINT fmt, Mask& out, int charExtra = 0);
     int TextWidth(HFONT font, const std::wstring& text, int charExtra = 0);
     int LineHeight(HFONT font);
+    // The font `text` is drawn in: `font` - or, when `font` lacks some of its letters, the font standing in for it.
+    // (Owned by the renderer, like the stand-ins.)
+    HFONT FontFor(HFONT font, const std::wstring& text);
 private:
+    struct StandIn {
+        std::wstring face;
+        HFONT font = nullptr;
+        int ascent = 0, lineH = 0;
+    };
+    struct Look {                        // a font (by its LOGFONT) and the fonts that can stand in for it
+        int ascent = 0, lineH = 0;
+        bool standInsMade = false;
+        std::vector<StandIn> standIns;   // the most similar first
+        int lastResort = -1;             // the desktop's icon font: for letters none of them has (Windows' font linking)
+    };
+    Look& LookOf(HFONT font);
+    void MakeStandIns(HFONT font, Look& look);
     bool Ensure(int w, int h);
     HDC m_dc = nullptr;
     HBITMAP m_bmp = nullptr;
     HGDIOBJ m_oldBmp = nullptr;
     uint32_t* m_px = nullptr;
     int m_w = 0, m_h = 0;
+    std::unordered_map<std::wstring, Look> m_looks;
 };
 
 // Conversions / processing

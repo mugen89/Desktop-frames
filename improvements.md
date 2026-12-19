@@ -5,6 +5,16 @@
 
 Effort is a rough guess: **S** = an evening, **M** = a round, **L** = several rounds.
 
+## Done in round 15 (fixes from testing 1.10.1)
+
+- **One font per name**: a name with letters the label font does not have (Cyrillic, Greek … in *Arial Rounded MT
+  Bold*) is drawn – all of it – in a similar font that has them, as heavy and as large as the label font looks, on
+  its baseline; before, just those letters came in a thin, smaller font. Titles, tabs and notes too, and the box
+  where a name is typed.
+- **New folder / New file**: the new item is selected, scrolled into view and its name can be typed at once, as in
+  Explorer (a new shortcut: selected, its wizard names it); **Ctrl+Shift+N** makes a new folder. A renamed item
+  stays selected and in view wherever its new name puts it.
+
 ## Done in round 14 (fixes from testing 1.10.0)
 
 - **Frames always follow their folders**: files deleted or moved out of a frame's folder leave the frame even when
